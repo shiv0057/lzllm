@@ -1,0 +1,416 @@
+/**
+ * lzllm Lightweight Bilingual Switcher (JA / EN)
+ * Supports ?lang=en|ja query param and localStorage persistence.
+ */
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'lzllm_lang';
+
+  const DICT = {
+    ja: {
+      page_title: 'lzllm — 無損失圧縮 LLM ランタイム（Bit-Exact BF16）',
+      nav_about: '概要',
+      nav_install: 'インストール',
+      nav_usage: '使い方',
+      nav_benchmarks: '性能比較',
+      nav_models: '対応モデル',
+
+      hero_h1: 'フルモデルを、1ビットも削らず圧縮・推論。',
+      hero_lead: '<strong>lzllm</strong> は BF16 の重みを<strong>無損失のまま圧縮して VRAM に常駐させ、その形式のまま推論する</strong> LLM ランタイムです。',
+      hero_cta_install: 'インストールガイド',
+      hero_cta_bench: '性能比較を見る',
+      hero_meta_err: '精度誤差 <strong>Δ = 0.000000（ビット完全一致）</strong>',
+      hero_meta_dec: 'デコード <strong>最大 2.05×（オフロード時 2.65×）</strong>',
+      hero_meta_gpu: 'GPU <strong>AMD ROCm &amp; NVIDIA CUDA</strong>',
+
+      tui_tab_braille: 'Braille 折畳',
+      tui_tab_glyph: '記号グリフ (·∘•◉✦)',
+      tui_tab_inline: 'インライン',
+      tui_slider_label: '圧縮率',
+      tui_pause: '❚❚ 一時停止',
+      tui_play: '▶ 自動再生',
+      tui_legend_sm: '<code>sm</code> 符号＋仮数 (8bit そのまま保持)',
+      tui_legend_nib: '<code>nib</code> 指数部 (4bit 高密度化)',
+      tui_legend_csr: '<code>CSR Escape</code> 外れ値指数 (100% 無欠損保存)',
+
+      about_h2: 'lzllm とは？',
+      about_desc: '通常の量子化（INT4 / INT8 など）は重みの情報を間引いてモデルサイズを縮めるため、わずかな精度劣化や外れ値の丸めが発生します。<code>lzllm</code> は BF16 モデルの指数部の偏りだけを利用し、<strong>元の重みとビット単位で完全一致する無損失圧縮</strong>のまま GPU 上で直接推論を行います。',
+      about_c1_h3: '量子化なし・劣化ゼロ',
+      about_c1_p: '伸長した重みは元の BF16 とビット単位で完全一致。非融合経路では Hugging Face <code>transformers</code> と貪欲デコード出力が1文字も違わず一致します。',
+      about_c2_h3: '用途で選べる 2 つの圧縮形式',
+      about_c2_p: '速度重視の <code>ZN4-RS</code>（約 1.30×、16×256 タイル配置）と、容量重視の <code>EH v2</code>（約 1.43×、正準ハフマン符号）を用意。混合の <code>balanced</code> にも対応。',
+      about_c3_h3: '変換ゼロで即ロード',
+      about_c3_p: 'ディスク上の safetensors と VRAM 上のメモリ配置が同一のためロード時の再変換が不要。複数 GPU への自動分割やホストメモリへのオフロードにも対応します。',
+
+      why_h3: 'なぜ伸長処理が増えてもトークン出力が速くなるのか？',
+      why_p: 'LLM のトークン生成（Decode）は <strong>VRAM 帯域が 100% ボトルネック</strong>で、GPU 演算コアの 90% 以上はデータ待ちで遊んでいます。<code>lzllm</code> はその空きコアの中で軽量な ZN4-RS 伸長を並列実行するため計算律速にならず、VRAM から読み込むバイト数が減った分だけ出力が高速化します。',
+      why_base_label: '非圧縮 BF16（16.6 GiB）',
+      why_base_ms: '約 35 ms / tok',
+      why_base_mem: 'VRAM 読み込み 16.6 GiB（帯域 100% 飽和・ボトルネック）',
+      why_base_comp: '演算',
+      why_base_note: '← 演算コアの 90% 以上がデータ到着待ち（アイドル）',
+      why_lz_label: 'ZN4-RS（14.2 GiB）',
+      why_lz_ms: '<strong>約 19 ms / tok（最大 2.05×）</strong>',
+      why_lz_mem: '圧縮データ読込（-23% + タイル最適化）',
+      why_lz_comp: 'オンザフライ伸長 + 融合 GEMV（空きコアで隠蔽）',
+      why_lz_saved: '待ち時間短縮 → 最大 2.05× 高速化',
+
+      install_h2: 'インストール',
+      install_desc: 'Python 環境の管理には <code>uv</code> を使用します。AMD（ROCm）と NVIDIA（CUDA）の両方に対応し、より軽快な Rust 製 CLI / インライン TUI もビルドできます。',
+      install_copy: 'コピー',
+      install_copied: 'コピー済み ✓',
+      install_code_rocm: `<span class="c-dim"># 1. 依存パッケージを導入（初回のみ・AMD ROCm 7.2）</span>
+<span class="c-prompt">$</span> uv sync <span class="c-flag">--extra rocm</span>
+
+<span class="c-dim"># 2. 合成重みでカーネルのビット一致を確認（モデル不要）</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+
+<span class="c-dim"># 3. 対話 TUI を起動</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm`,
+      install_code_cuda: `<span class="c-dim"># 1. 依存パッケージを導入（Ampere sm_80 以降の NVIDIA GPU が必須）</span>
+<span class="c-prompt">$</span> uv sync <span class="c-flag">--extra cuda</span>
+<span class="c-dim"># ※ R580 未満のドライバでは pyproject.toml の pytorch-cuda URL を cu126 に変更して uv lock</span>
+
+<span class="c-dim"># 2. カーネル検証と GPU ごとの自動チューニング（~/.lzllm/tuning.json に保存）</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+<span class="c-prompt">$</span> .venv/bin/lzllm tune
+
+<span class="c-dim"># 3. 対話 TUI を起動</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm`,
+      install_code_rust: `<span class="c-dim"># Rust 製フロントエンドをビルド（画面を占有しないインライン TUI・高速な list 等）</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span>
+<span class="c-dim"># -> rust/target/release/lzllm</span>
+
+<span class="c-dim"># エンジンデーモンを常駐させて使う場合（gpus / plan が約 0.1 秒）</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm serve &amp;
+<span class="c-prompt">$</span> ./rust/target/release/lzllm`,
+      install_note: 'データ保存先は <code>$LZLLM_HOME</code>（既定 <code>~/.lzllm</code>）。VRAM 利用上限は既定 85%（<code>LZLLM_GPU_MEM_FRACTION</code> で変更可能、画面出力なしのサーバーでは <code>0.95</code> 程度まで引き上げ可能）。',
+
+      usage_h2: '使い方ガイド',
+      usage_desc: '<code>lzllm</code> を引数なしで起動すると対話 TUI が開きます。通常の文章はロード中のモデルへ送信され、<code>/</code> で始まる行がコマンド（<code>/help</code>）として実行されます。',
+      usage_tui_rust_h3: '画面を占有しないインライン TUI',
+      usage_tui_rust_p: '会話ログは端末本来のスクロールバックへ流れ、終了後も検索・コピーが可能。画面下部 7 行（進捗／回答行・角丸入力枠・GPU 負荷＆ステータス行）だけを再描画します。<code>Ctrl+A/E/U/K/W</code> 編集・貼り付け対応。',
+      usage_tui_exp_h3: '元チェックポイントの完全復元と安全な削除',
+      usage_tui_exp_p: '<code>/export --check</code> で圧縮モデルから元 safetensors をバイト単位で再構築し SHA-256 を検証可能。<code>/rm</code> は復元可能なソースのみ安全に削除し、ディスク容量を節約できます。',
+      usage_wf_title: '基本ワークフロー（TUI）',
+      usage_wf_keys: 'Tab / →: 補完 · ↑↓: 履歴 · Esc / Ctrl+C: 停止 · Ctrl+D: 終了',
+      usage_wf_code: `<span class="c-prompt">&gt;</span> /pull Qwen/Qwen3-8B
+  <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
+<span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B
+<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-8B <span class="c-flag">speed</span>          <span class="c-dim"># speed (ZN4-RS) | balanced --budget GiB | capacity (EH v2) | none</span>
+<span class="c-prompt">&gt;</span> /export Qwen--Qwen3-8B-speed <span class="c-flag">--check</span>    <span class="c-dim"># SHA-256 で元チェックポイントとのバイト完全一致を検証</span>
+  <span class="c-ok">✓ identical to the source (sha256 verified)</span>
+<span class="c-prompt">&gt;</span> /load Qwen--Qwen3-8B-speed <span class="c-flag">--gpus 1,0 --ctx 8192</span>
+  <span class="c-dim">cuda:1   36 layers + embed, head          14.9 / 20.4 GiB</span>
+  <span class="c-ok">✓ loaded Qwen--Qwen3-8B-speed (12s)</span>
+<span class="c-prompt">&gt;</span> /set template.enable_thinking <span class="c-flag">false</span>
+<span class="c-prompt">&gt;</span> 富士山の高さは？
+富士山の高さは約3,776メートルです。…
+<span class="c-dim">12 prompt tok @ 310 Tok/s · 45 tok @ </span><span class="c-sky">55.1 Tok/s</span>`,
+      usage_th_tui: 'TUI コマンド',
+      usage_th_desc: '内容',
+      usage_tui_4: 'ソース・圧縮済みモデル一覧、GPU・利用可能 VRAM、コマンド一覧を表示',
+      usage_tui_1: 'Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完）',
+      usage_tui_2: '各方式のサイズ見積もり・圧縮（<code>speed</code> / <code>balanced</code> / <code>capacity</code> / <code>none</code>）',
+      usage_tui_export: '元チェックポイントをバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証）',
+      usage_tui_rm: '圧縮／ソースモデルを削除（復元不能なソースは <code>--force</code> なしでは保護）',
+      usage_tui_3: '配置計画の確認・指定順での GPU ロード・アンロード',
+      usage_tui_5: '<code>temperature</code>・<code>max_tokens</code>・<code>top_p</code>・<code>top_k</code>・<code>seed</code>・<code>system</code>・<code>template.&lt;var&gt;</code> の設定、履歴消去、終了',
+      usage_th_cli: 'CLI サブコマンド',
+      usage_th_use: '用途',
+      usage_cli_0: 'TUI 起動（既定）、モデル一覧（Rust 版はデーモン不要で約 10 ms）、GPU 確認',
+      usage_cli_prep: 'モデル取得・ローカル登録・無損失圧縮（<code>--policy</code> / <code>--budget-gb</code> / <code>--name</code>）',
+      usage_cli_export: '元 safetensors のバイト完全再構築・SHA-256 検証、モデル削除',
+      usage_cli_gguf: 'llama.cpp の GGUF（llama 系・Q4_K / Q5_K / Q6_K / Q8_0）を登録し、そのまま実行（無損失圧縮の対象外）',
+      usage_cli_1: 'GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行',
+      usage_cli_2: 'Prefill / Decode（256 トークン連続）の実測ベンチマーク',
+      usage_cli_4: 'カーネルのビット一致検証（モデル不要）と GPU ごとの最適パラメータ探索',
+      usage_cli_5: 'Rust フロントエンド用常駐デーモン起動、<code>transformers</code> とのテンプレート一致検証',
+
+      bench_h2: '性能比較（実測値）',
+      bench_desc: '<code>lzllm bench</code> による AMD（ROCm 7.2）および NVIDIA（CUDA 13.4）実機での定量比較です。すべて元の BF16 重みとビット単位で無損失一致しています。',
+      bench_th_model: 'モデル（条件）',
+      bench_th_gpu: 'GPU',
+      bench_th_fmt: '方式',
+      bench_grp_size: 'モデルサイズ (GiB)',
+      bench_grp_tok: 'Decode (Tok/s)',
+      bench_th_raw: '非圧縮',
+      bench_th_comp: '圧縮後',
+      bench_th_ratio: '倍率',
+      bench_sec_single: '単一 GPU · 非圧縮 BF16 vs 圧縮 比較',
+      bench_sec_more: '追加アーキテクチャ · MoE 実モデル実測値（圧縮実行）',
+      bench_sub_off1024: 'ctx 1024 · オフロード',
+      bench_sub_off4096: 'ctx 4096 · オフロード',
+      bench_sub_tiny: '超小型参考値',
+      bench_th_model2: 'モデル',
+      bench_sub_q35_eh: 'Ornith-1.5 · 全40層 VRAM',
+      bench_sub_q35_zn4: 'Ornith-1.5 · 4層オフロード',
+      bench_sub_t3: '長文品質検証（WikiText-2 · 2,048 トークン）',
+      bench_sub_t3_note: '既定の融合カーネル実行で GPU 変更差（HF-B）と同水準を確認',
+      bench_th_cfg: '実行構成',
+      bench_th_kl: 'KL 平均 (nats)',
+      bench_th_top1: 'top-1 一致率',
+      bench_ppl_hfa: 'HF BF16 基準（R9700）',
+      bench_ppl_hfb: 'HF BF16 別GPU参考（RX 7900 XTX）',
+      bench_ppl_q35_zn4: '<code>ZN4-RS</code>（2 GPU · オフロード）',
+      bench_ppl_q35_eh: '<code>EH v2</code>（2 GPU · 全層 VRAM）',
+      bench_pill_205: '2.05× 高速化',
+      bench_pill_168: '1.68× 高速化',
+      bench_pill_265: '2.65× 高速化',
+      bench_rtx_title: 'NVIDIA RTX 3070 (8 GiB) · Qwen3-4B（ctx 1024 · オフロード込み）',
+      bench_raw_bf16_166: '非圧縮 BF16（16.6 GiB）',
+      bench_rtx_zn4: 'ZN4-RS（5.8 GiB · 6層オフロード）',
+      bench_rtx_eh: 'EH v2（5.3 GiB · 3層オフロード）',
+      bench_rtx_raw: '非圧縮 BF16（7.5 GiB · 14層オフロード）',
+      bench_note: '※ サイズ倍率は表内の実測 VRAM（Embedding 層・KV キャッシュ等を含む総量）に対する比です（重み単体の ZN4-RS 圧縮率は Qwen3-8B で 1.30×）。Tok/s は GPU 単体・256 トークン連続デコード時の代表値（最大値）で、RX 7900 XTX は電力上限により温度で 49.2〜57.9 Tok/s の幅があります。非圧縮では R9700 1 枚に収まらない Qwen2.5-14B（ctx 16384）も ZN4-RS では単体稼働し 26.7 Tok/s（2 枚構成・ctx 8192 では 34.8 Tok/s）で動作します。プロンプト処理（Prefill）は伸長後に GEMM を行うため非圧縮比で約 0.6× となり、0.6B 級の極小モデルはカーネル起動コストが支配的になるため非圧縮の方が速くなります。',
+
+      models_h2: '対応モデルと制限事項',
+      models_desc: '主要な Dense モデルに加え、Qwen3-MoE / Qwen3.5-MoE（Gated DeltaNet + MoE）/ Mixtral の MoE モデル（BF16 重み）に対応しています。',
+      models_c1_h3: '対応アーキテクチャ（Dense 8系統 + MoE 3系統）',
+      models_c1_p: 'Dense モデルと MoE モデル（専門家ホストオフロード・grouped GEMV 対応）をロード・無損失圧縮できます。',
+      models_c2_h3: '実モデルの重みで推論・一致検証済み',
+      models_c2_p: '実モデルの重みを用いて HF <code>transformers</code> とのビット一致（<code>FUSED_MAX_M=0</code>）・長文 PPL/KL・オフロードを検証済みです。',
+      models_c3_h3: '全アーキテクチャ単体テスト &amp; テンプレート一致',
+      models_c3_p: '小型モデルによる HF ビット一致テスト（9 構成・計 87 項目：Llama・Qwen3・Granite・SmolLM3・OLMo-2・Qwen3-MoE・Mixtral・Gemma 3）を通過。Rust フロントエンドのテンプレート展開も 17 構成で <code>transformers</code> と完全一致しています。',
+      models_c4_h3: '動作要件・現在の制限',
+      models_lim_1: '<strong>GPU 要件：</strong>AMD ROCm 7.2（gfx1100 / gfx1201 検証済）、または NVIDIA Ampere（sm_80）以降の BF16 対応 GPU',
+      models_lim_2: '<strong>追加アーキテクチャ：</strong>Gemma 3 / OLMo-2 / Granite / SmolLM3 は融合 ops 未適用のため既存 4 系統より低速。Granite・SmolLM3・Mixtral・Gemma 3 (4B+) は小型モデルでの検証のみ',
+      models_lim_3: '<strong>未対応・備考：</strong><code>llama3</code> / Gemma 3 linear 以外の RoPE スケーリング（YaRN 等）と API サーバーは未実装。Embedding 層は幅が 256 の倍数なら <code>ZN4-RS</code> で圧縮（それ以外は非圧縮）',
+      models_lim_4: '<strong>GGUF（llama.cpp）：</strong>llama 系の Q4_K_M / Q5_K_M / Q6_K / Q8_0 を <code>lzllm import-gguf</code> で登録し、量子化済みのまま実行（無損失圧縮の対象外）。Llama 3.3 70B Q4_K_M が R9700 + RX 7900 XTX の VRAM に収まり 8.2 Tok/s',
+    },
+
+    en: {
+      page_title: 'lzllm — Lossless Compressed LLM Runtime (Bit-Exact BF16)',
+      nav_about: 'Overview',
+      nav_install: 'Install',
+      nav_usage: 'Usage',
+      nav_benchmarks: 'Benchmarks',
+      nav_models: 'Models',
+
+      hero_h1: 'Compress full models without dropping a single bit.',
+      hero_lead: '<strong>lzllm</strong> is an LLM runtime that <strong>losslessly compresses BF16 weights directly in VRAM and runs inference in that compressed format</strong>—with zero quantization loss.',
+      hero_cta_install: 'Install Guide',
+      hero_cta_bench: 'View Benchmarks',
+      hero_meta_err: 'Bit Error <strong>Δ = 0.000000 (Bit-Exact)</strong>',
+      hero_meta_dec: 'Decode <strong>up to 2.05× (2.65× w/ offload)</strong>',
+      hero_meta_gpu: 'GPUs <strong>AMD ROCm &amp; NVIDIA CUDA</strong>',
+
+      tui_tab_braille: 'Braille Fold',
+      tui_tab_glyph: 'Glyph Matrix (·∘•◉✦)',
+      tui_tab_inline: 'Inline',
+      tui_slider_label: 'Compress',
+      tui_pause: '❚❚ Pause',
+      tui_play: '▶ Auto Play',
+      tui_legend_sm: '<code>sm</code> Sign + Mantissa (8-bit kept untouched)',
+      tui_legend_nib: '<code>nib</code> Exponent (4-bit packed)',
+      tui_legend_csr: '<code>CSR Escape</code> Outlier exponents (100% preserved)',
+
+      about_h2: 'What is lzllm?',
+      about_desc: 'Conventional quantization (INT4 / INT8) shrinks models by discarding precision and clipping outliers. <code>lzllm</code> exploits exponent locality in BF16 weights to achieve <strong>100% bit-exact lossless compression</strong> and runs fused GPU kernels directly on the compressed representation.',
+      about_c1_h3: 'Zero Quantization, Zero Degradation',
+      about_c1_p: 'Decompressed weights match original BF16 bit-for-bit. On the non-fused path, greedy decode output matches Hugging Face <code>transformers</code> identically.',
+      about_c2_h3: 'Two Lossless Formats',
+      about_c2_p: 'Choose <code>ZN4-RS</code> for speed (~1.30×, 16×256 tiled layout) or <code>EH v2</code> for capacity (~1.43×, canonical Huffman). Mixed <code>balanced</code> mode fits exact VRAM budgets.',
+      about_c3_h3: 'Zero-Copy Disk = VRAM',
+      about_c3_p: 'On-disk safetensors match the exact VRAM layout, eliminating load-time conversion. Supports automatic multi-GPU pipeline split and pinned host memory offloading.',
+
+      why_h3: 'Why is token generation faster even with decompression?',
+      why_p: 'LLM token generation (Decode) is <strong>100% memory-bandwidth bound</strong>—over 90% of GPU compute cores sit idle waiting for weights from VRAM. <code>lzllm</code> hides lightweight ZN4-RS bit-decoding inside those idle cores, so compute never bottlenecks while reading fewer bytes from VRAM speeds up token output directly.',
+      why_base_label: 'Uncompressed BF16 (16.6 GiB)',
+      why_base_ms: '~35 ms / tok',
+      why_base_mem: 'VRAM Read 16.6 GiB (100% Bandwidth Bottleneck)',
+      why_base_comp: 'Compute',
+      why_base_note: '← 90%+ of GPU compute cores sit idle waiting for VRAM',
+      why_lz_label: 'ZN4-RS (14.2 GiB)',
+      why_lz_ms: '<strong>~19 ms / tok (up to 2.05×)</strong>',
+      why_lz_mem: 'Compressed Read (-23% + Tiled Layout)',
+      why_lz_comp: 'On-the-fly Decode + Fused GEMV (Hidden in idle cores)',
+      why_lz_saved: 'Saved wait time → up to 2.05× faster',
+
+      install_h2: 'Installation',
+      install_desc: 'Python dependencies are managed with <code>uv</code>. Both AMD (ROCm) and NVIDIA (CUDA) are supported, along with a fast Rust CLI and inline TUI frontend.',
+      install_copy: 'Copy',
+      install_copied: 'Copied ✓',
+      install_code_rocm: `<span class="c-dim"># 1. Install dependencies (first time only, AMD ROCm 7.2)</span>
+<span class="c-prompt">$</span> uv sync <span class="c-flag">--extra rocm</span>
+
+<span class="c-dim"># 2. Verify bit-exact kernel correctness on synthetic weights (no model needed)</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+
+<span class="c-dim"># 3. Launch interactive TUI</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm`,
+      install_code_cuda: `<span class="c-dim"># 1. Install dependencies (NVIDIA Ampere sm_80 or newer required)</span>
+<span class="c-prompt">$</span> uv sync <span class="c-flag">--extra cuda</span>
+<span class="c-dim"># Note: On drivers older than R580, change pytorch-cuda URL in pyproject.toml to cu126 and run uv lock</span>
+
+<span class="c-dim"># 2. Verify kernels and auto-tune per GPU (saved to ~/.lzllm/tuning.json)</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+<span class="c-prompt">$</span> .venv/bin/lzllm tune
+
+<span class="c-dim"># 3. Launch interactive TUI</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm`,
+      install_code_rust: `<span class="c-dim"># Build the Rust frontend (non-fullscreen inline TUI, ~10ms list)</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span>
+<span class="c-dim"># -> rust/target/release/lzllm</span>
+
+<span class="c-dim"># Optional: keep the Python engine daemon running (~0.1s gpus / plan)</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm serve &amp;
+<span class="c-prompt">$</span> ./rust/target/release/lzllm`,
+      install_note: 'Models are stored under <code>$LZLLM_HOME</code> (default <code>~/.lzllm</code>). Default VRAM cap is 85% (override via <code>LZLLM_GPU_MEM_FRACTION</code>, e.g., <code>0.95</code> on headless servers).',
+
+      usage_h2: 'Usage Guide',
+      usage_desc: 'Running <code>lzllm</code> with no arguments opens the interactive TUI. Plain text goes to the loaded model; lines starting with <code>/</code> execute commands (<code>/help</code>).',
+      usage_tui_rust_h3: 'Non-Fullscreen Inline TUI (Rust)',
+      usage_tui_rust_p: 'Transcripts flow into your terminal\'s native scrollback so you can scroll, search, and copy even after exit. Only the bottom 7 rows (live output, rounded input box, GPU load &amp; status) are redrawn, with <code>Ctrl+A/E/U/K/W</code> and bracketed paste.',
+      usage_tui_exp_h3: 'Byte-for-Byte Export & Safe Removal',
+      usage_tui_exp_p: '<code>/export --check</code> rebuilds original safetensors byte-for-byte and verifies SHA-256 checksums. <code>/rm</code> safely frees disk space by protecting non-restorable source checkpoints unless <code>--force</code> is given.',
+      usage_wf_title: 'Basic Workflow (TUI)',
+      usage_wf_keys: 'Tab / →: Complete · ↑↓: History · Esc / Ctrl+C: Stop · Ctrl+D: Quit',
+      usage_wf_code: `<span class="c-prompt">&gt;</span> /pull Qwen/Qwen3-8B
+  <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
+<span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B
+<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-8B <span class="c-flag">speed</span>          <span class="c-dim"># speed (ZN4-RS) | balanced --budget GiB | capacity (EH v2) | none</span>
+<span class="c-prompt">&gt;</span> /export Qwen--Qwen3-8B-speed <span class="c-flag">--check</span>    <span class="c-dim"># Verify byte-for-byte SHA-256 match with source checkpoint</span>
+  <span class="c-ok">✓ identical to the source (sha256 verified)</span>
+<span class="c-prompt">&gt;</span> /load Qwen--Qwen3-8B-speed <span class="c-flag">--gpus 1,0 --ctx 8192</span>
+  <span class="c-dim">cuda:1   36 layers + embed, head          14.9 / 20.4 GiB</span>
+  <span class="c-ok">✓ loaded Qwen--Qwen3-8B-speed (12s)</span>
+<span class="c-prompt">&gt;</span> /set template.enable_thinking <span class="c-flag">false</span>
+<span class="c-prompt">&gt;</span> How tall is Mount Fuji?
+Mount Fuji is approximately 3,776 meters tall...
+<span class="c-dim">12 prompt tok @ 310 Tok/s · 45 tok @ </span><span class="c-sky">55.1 Tok/s</span>`,
+      usage_th_tui: 'TUI Command',
+      usage_th_desc: 'Description',
+      usage_tui_4: 'List source/compressed models, available GPU VRAM, or command help',
+      usage_tui_1: 'Download from Hugging Face or register a local directory (fetches missing tokenizer)',
+      usage_tui_2: 'Estimate compressed sizes or compress (<code>speed</code> / <code>balanced</code> / <code>capacity</code> / <code>none</code>)',
+      usage_tui_export: 'Rebuild source checkpoint byte-for-byte (<code>--check</code> verifies SHA-256 without writing)',
+      usage_tui_rm: 'Delete compressed or source models (protects non-restorable sources without <code>--force</code>)',
+      usage_tui_3: 'Inspect placement plan, load across GPUs in fill order, or unload',
+      usage_tui_5: 'Configure <code>temperature</code>, <code>max_tokens</code>, <code>top_p</code>, <code>top_k</code>, <code>seed</code>, <code>system</code>, <code>template.&lt;var&gt;</code>; reset/clear/quit',
+      usage_th_cli: 'CLI Subcommand',
+      usage_th_use: 'Purpose',
+      usage_cli_0: 'Launch TUI (default), list models (~10 ms in Rust without daemon), inspect GPUs',
+      usage_cli_prep: 'Download, register local models, or compress (<code>--policy</code> / <code>--budget-gb</code> / <code>--name</code>)',
+      usage_cli_export: 'Rebuild original safetensors byte-for-byte with SHA-256 check, or safely remove models',
+      usage_cli_gguf: 'Register a llama.cpp GGUF file (llama family; Q4_K / Q5_K / Q6_K / Q8_0) and run it as is (not losslessly compressed)',
+      usage_cli_1: 'Inspect GPU/offload placement, or run interactive chat / one-shot prompt',
+      usage_cli_2: 'Benchmark prefill & continuous 256-token decode throughput',
+      usage_cli_4: 'Verify bit-exact kernel correctness (no model files needed) and auto-tune per GPU',
+      usage_cli_5: 'Run background engine daemon for Rust frontend, or verify <code>transformers</code> template parity',
+
+      bench_h2: 'Benchmarks (Measured)',
+      bench_desc: 'Quantitative comparison from <code>lzllm bench</code> on AMD (ROCm 7.2) and NVIDIA (CUDA 13.4) hardware. All compressed runs are bit-exact lossless against original BF16 weights.',
+      bench_th_model: 'Model (Config)',
+      bench_th_gpu: 'GPU',
+      bench_th_fmt: 'Format',
+      bench_grp_size: 'Model Size (GiB)',
+      bench_grp_tok: 'Decode (Tok/s)',
+      bench_th_raw: 'Raw',
+      bench_th_comp: 'Compressed',
+      bench_th_ratio: 'Ratio',
+      bench_sec_single: 'Single-GPU · Uncompressed BF16 vs Compressed',
+      bench_sec_more: 'Additional Architectures & MoE Real-Model Runs (Compressed)',
+      bench_sub_off1024: 'ctx 1024 · offload',
+      bench_sub_off4096: 'ctx 4096 · offload',
+      bench_sub_tiny: 'tiny model ref.',
+      bench_th_model2: 'Model',
+      bench_sub_q35_eh: 'Ornith-1.5 · All 40 layers VRAM',
+      bench_sub_q35_zn4: 'Ornith-1.5 · 4 layers offloaded',
+      bench_sub_t3: 'Long-Context Quality (WikiText-2 · 2,048 Tokens)',
+      bench_sub_t3_note: 'Default fused kernels match standard cross-GPU BF16 variance (HF-B)',
+      bench_th_cfg: 'Configuration',
+      bench_th_kl: 'Mean KL (nats)',
+      bench_th_top1: 'Top-1 Match',
+      bench_ppl_hfa: 'HF BF16 Baseline (R9700)',
+      bench_ppl_hfb: 'HF BF16 Cross-GPU Ref (RX 7900 XTX)',
+      bench_ppl_q35_zn4: '<code>ZN4-RS</code> (2 GPUs · offload)',
+      bench_ppl_q35_eh: '<code>EH v2</code> (2 GPUs · all VRAM)',
+      bench_pill_205: '2.05× Faster',
+      bench_pill_168: '1.68× Faster',
+      bench_pill_265: '2.65× Faster',
+      bench_rtx_title: 'NVIDIA RTX 3070 (8 GiB) · Qwen3-4B (ctx 1024 · w/ Host Offload)',
+      bench_raw_bf16_166: 'Uncompressed BF16 (16.6 GiB)',
+      bench_rtx_zn4: 'ZN4-RS (5.8 GiB · 6 layers offloaded)',
+      bench_rtx_eh: 'EH v2 (5.3 GiB · 3 layers offloaded)',
+      bench_rtx_raw: 'Uncompressed BF16 (7.5 GiB · 14 layers offloaded)',
+      bench_note: 'Note: Size Ratio is total measured VRAM ratio including uncompressed embeddings &amp; KV cache (weights-only ZN4-RS ratio is 1.30× on Qwen3-8B). Tok/s values are single-GPU 256-token continuous decode peak/typical results (RX 7900 XTX ranges 49.2–57.9 Tok/s under sustained thermal power limit). Qwen2.5-14B (ctx 16384), which overflows a single R9700 uncompressed, fits on one GPU with ZN4-RS at 26.7 Tok/s (34.8 Tok/s across 2 GPUs at ctx 8192). Prefill runs decompress-then-GEMM (~0.6× raw), and tiny 0.6B models are launch-overhead bound rather than bandwidth bound.',
+
+      models_h2: 'Supported Models & Limitations',
+      models_desc: 'Supports major dense models plus MoE architectures including Qwen3-MoE, Qwen3.5-MoE (Gated DeltaNet + MoE), and Mixtral in BF16 precision.',
+      models_c1_h3: 'Supported Architectures (8 Dense + 3 MoE Families)',
+      models_c1_p: 'Load and losslessly compress dense and MoE models (with grouped GEMV and pinned host-memory expert offloading).',
+      models_c2_h3: 'Real-Weight Hardware-Verified Models',
+      models_c2_p: 'Verified on real model checkpoints for bit-exact HF <code>transformers</code> parity (<code>FUSED_MAX_M=0</code>), long-context PPL/KL, and offloading.',
+      models_c3_h3: 'Architecture Parity & Rust Template Tests',
+      models_c3_p: 'Passed 87 bit-exact HF parity checks across 9 synthetic model architectures (Llama, Qwen3, Granite, SmolLM3, OLMo-2, Qwen3-MoE, Mixtral, Gemma 3). Rust frontend chat templates match <code>transformers</code> across 17 configurations.',
+      models_c4_h3: 'Requirements & Current Limits',
+      models_lim_1: '<strong>GPU Requirements:</strong> AMD ROCm 7.2 (verified on gfx1100 / gfx1201) or NVIDIA Ampere (sm_80+) with BF16 support',
+      models_lim_2: '<strong>Added Architectures:</strong> Gemma 3, OLMo-2, Granite, and SmolLM3 do not yet use fused RMSNorm/RoPE ops. Granite, SmolLM3, Mixtral, and Gemma 3 (4B+) are verified on synthetic models only so far',
+      models_lim_3: '<strong>Not Yet Supported:</strong> RoPE scaling beyond <code>llama3</code> &amp; Gemma 3 linear (e.g., YaRN), and OpenAI-compatible API server. Embedding layers are compressed with <code>ZN4-RS</code> when their width is a multiple of 256 (otherwise kept uncompressed)',
+      models_lim_4: '<strong>GGUF (llama.cpp):</strong> Llama-family Q4_K_M / Q5_K_M / Q6_K / Q8_0 files register with <code>lzllm import-gguf</code> and run quantized as is (not losslessly compressed). Llama 3.3 70B Q4_K_M fits in R9700 + RX 7900 XTX VRAM at 8.2 Tok/s',
+    },
+  };
+
+  function getInitialLang() {
+    const param = new URLSearchParams(window.location.search).get('lang');
+    if (param === 'en' || param === 'ja') return param;
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved === 'en' || saved === 'ja') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'ja';
+  }
+
+  let currentLang = getInitialLang();
+
+  function applyLang(lang) {
+    currentLang = lang === 'en' ? 'en' : 'ja';
+    const table = DICT[currentLang];
+    document.documentElement.lang = currentLang;
+    document.title = table.page_title;
+
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const key = el.dataset.i18n;
+      if (table[key] !== undefined) el.textContent = table[key];
+    });
+
+    document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+      const key = el.dataset.i18nHtml;
+      if (table[key] !== undefined) el.innerHTML = table[key];
+    });
+
+    document.querySelectorAll('[data-lang-btn]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.langBtn === currentLang);
+    });
+
+    try {
+      localStorage.setItem(STORAGE_KEY, currentLang);
+    } catch {
+      // ignore
+    }
+
+    window.lzllmI18n = {
+      lang: currentLang,
+      t: (key) => (DICT[currentLang] && DICT[currentLang][key]) || key,
+      setLang: applyLang,
+    };
+    window.dispatchEvent(new CustomEvent('lzllm:langchange', { detail: { lang: currentLang } }));
+  }
+
+  window.lzllmI18n = {
+    lang: currentLang,
+    t: (key) => (DICT[currentLang] && DICT[currentLang][key]) || key,
+    setLang: applyLang,
+  };
+
+  window.addEventListener('DOMContentLoaded', () => {
+    document.querySelectorAll('[data-lang-btn]').forEach((btn) => {
+      btn.addEventListener('click', () => applyLang(btn.dataset.langBtn));
+    });
+    applyLang(currentLang);
+  });
+})();

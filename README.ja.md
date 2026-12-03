@@ -1,0 +1,239 @@
+# lzllm
+
+[English](README.md) | **日本語**
+
+**BF16 フルモデルの重みを無損失のまま圧縮して VRAM に載せ、その形式のまま高速推論する LLM ランタイム（ZN4-RS / EH v2）**
+
+シンプルな対話 TUI / CLI で、量子化による精度劣化を一切起こさずにモデルサイズを削減し、メモリ帯域律速となるトークン生成（Decode）を非圧縮 BF16 より最大 **2.05×**（オフロード時は最大 **2.65×**）高速化します。
+
+---
+
+## 目的
+
+従来の INT4 / INT8 量子化は重みの精度を削ることで VRAM 使用量を減らすため、わずかな品質劣化や外れ値の丸めが避けられません。`lzllm` は次の両立を目的としています。
+
+* **完全無損失（Bit-Exact BF16）**：伸長した重みは元の BF16 チェックポイントとビット単位で完全一致します。`lzllm export --check` で元の safetensors ファイルをバイト単位で再構築し、SHA-256 の一致を検証できます。
+* **非圧縮より速い推論**：重みの転送バイト数を減らし、融合 Triton カーネル内でオンザフライ伸長しながら計算することで、非圧縮 BF16 を上回るトークン生成速度を実現します。
+* **ゼロコピーロード＆軽快な操作性**：ディスク上の形式と VRAM 上のメモリ配置が同一のためロード時の変換が不要です。AMD（ROCm）と NVIDIA（CUDA）の両方、マルチ GPU 分割、ホストメモリへのオフロードに対応します。
+
+### 対応モデル
+
+| 種別 | 対応アーキテクチャ | 実モデル検証済み |
+| :--- | :--- | :--- |
+| **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
+| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Mixtral | Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B) |
+| **GGUF**（llama.cpp、そのまま実行） | Llama 系 · `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`（`Q4_K_M`、`Q5_K_M`、`Q6_K`、`Q8_0` のファイル） | Llama-3.2-1B-Instruct `Q4_K_M`、Llama-3.3-70B-Instruct `Q4_K_M` |
+
+> GGUF の重みはすでに（非可逆に）量子化されています。`lzllm import-gguf` はファイルをコピーせずに登録し、ブロックはそのまま（ゼロコピーで）ロードしてカーネルの中で展開します。無損失の保証（`export --check`、BF16 チェックポイントとのビット一致）は対象外です。`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では、同じ `.gguf` を読み込んだ `transformers` と隠れ状態・logits がビット単位で一致します（[spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)）。
+>
+> Granite 3.x・SmolLM3・Mixtral・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3` および Gemma 3 の `linear` に対応しています（YaRN 等および API サーバーは未実装）。
+
+---
+
+## 動作原理
+
+### 1. BF16 の無損失圧縮フォーマット（`ZN4-RS` / `EH v2`）
+
+BF16 重み（16 bit = 符号 1 + 指数 8 + 仮数 7）は、行ごとに指数部が狭い範囲に集中する性質があります。`lzllm` は **`sm`（符号 1 + 仮数 7 = 8 bit）を無変換で保持**し、指数部だけを無損失圧縮します。
+
+* **`ZN4-RS`（速度重視・`--policy speed`、重み圧縮率 約 1.30×）**
+  行ごとの基準指数 `rbase` からの差分を 4 bit ニブル（`nib`）で格納し、15 段階のウィンドウ外に出た外れ値指数は CSR 形式のエスケープ配列（`ecol` / `eexp`）で 100% 無欠損保存します。メモリは `16×256` タイル連続配置（`layout: "t16"`）で保持し、エスケープ先読みと融合 GEMV カーネルで高速に読み出します。
+* **`EH v2`（容量重視・`--policy capacity`、重み圧縮率 約 1.43×）**
+  指数部を長さ制限付き正準ハフマン符号（最大 12 bit）でエントロピー符号化し、1 行を 32 並列のビットストリームへ分割して GPU 上で並列伸長します。
+* **バランス配置（`--policy balanced --budget-gb <GiB>`）**
+  指定予算に収まるまで節約効果の大きいテンソルから順に `EH v2` へ切り替え、残りを `ZN4-RS` にします（埋め込み層は非圧縮のまま保持）。
+
+### 2. なぜ伸長処理が増えてもトークン出力が速くなるのか
+
+LLM のトークン生成（Decode, batch=1）は、1 トークンごとに全層の重みを VRAM から読み出す必要があるため **VRAM メモリ帯域が 100% ボトルネック**になり、GPU の演算コアは大半がデータ到着待ち（アイドル状態）になります。
+
+`lzllm` は、その**余っている空き演算コア上で軽量な `ZN4-RS` のビット伸長をメモリ読み込みと並列実行**します。伸長コストが計算律速にならないため表に出ず、VRAM から読み込むバイト数が減った分（および融合カーネル・タイル配置による帯域効率向上分、理論帯域の約 87%）だけトークン出力が高速化します。
+
+```text
+非圧縮 BF16 (16.6 GiB): [██████████████████████ VRAM 読込 (律速) ██████████████████████] ~35 ms/tok
+                        [▓ 演算] ← 演算コアの 90% 以上が待機（アイドル）
+
+ZN4-RS      (14.2 GiB): [████████████ 圧縮読込 (-23%) ████████████]                     ~19 ms/tok
+                        [▓▓ オンザフライ伸長 + 融合GEMV ▓▓] ← 空きコアで隠蔽（最大 2.05×）
+```
+
+---
+
+## インストール手順
+
+Python 環境の管理には [`uv`](https://docs.astral.sh/uv/) を使用します。
+
+### 要件
+
+* **AMD GPU**：ROCm 7.2（RX 7900 XTX `gfx1100` / Radeon AI PRO R9700 `gfx1201` で検証済み）
+* **NVIDIA GPU**：Ampere 以降（compute capability `sm_80+`、BF16 `tl.dot` 対応が必要。RTX 3070 `sm_86` で検証済み）
+
+### 1. Python ランタイムの導入
+
+**AMD (ROCm 7.2):**
+
+```bash
+uv sync --extra rocm
+.venv/bin/lzllm selftest   # 合成重みでカーネルのビット一致を確認（モデル不要）
+.venv/bin/lzllm            # TUI を起動
+```
+
+**NVIDIA (CUDA):**
+
+```bash
+uv sync --extra cuda
+.venv/bin/lzllm selftest   # カーネルのビット一致を確認
+.venv/bin/lzllm tune       # GPU ごとの最適カーネル設定を ~/.lzllm/tuning.json に保存
+.venv/bin/lzllm            # TUI を起動
+```
+
+> CUDA 13 未対応のドライバ（R580 未満）では、`pyproject.toml` の `pytorch-cuda` URL を `cu126` に変更してから `uv lock && uv sync --extra cuda` を実行してください。
+
+### 2. Rust 製 CLI / インライン TUI（任意）
+
+会話ログが端末本来のスクロールバックへ流れ、下部 7 行（進捗・角丸入力枠・GPU 負荷＆ステータス）だけを再描画する軽快なフロントエンドです。
+
+```bash
+cd rust && cargo build --release   # -> rust/target/release/lzllm
+.venv/bin/lzllm serve &            # エンジンデーモンを常駐（任意：gpus/plan が約 0.1 秒に短縮）
+./rust/target/release/lzllm        # インライン TUI を起動
+```
+
+### 主な環境変数
+
+| 環境変数 | 既定値 | 内容 |
+| :--- | :--- | :--- |
+| `LZLLM_HOME` | `~/.lzllm` | ダウンロード済みモデル（`hf/`）と圧縮済みモデル（`models/`）の保存先 |
+| `LZLLM_GPU_MEM_FRACTION` | `0.85` | VRAM 使用上限の割合（画面出力なしのサーバーでは `0.95` 等に引き上げ可能） |
+| `LZLLM_FUSED_MAX_M` | `8` | `0` にすると融合 GEMV を無効化（HF ビット一致検証用、`LZLLM_FUSED_OPS=0` と併用） |
+| `LZLLM_KQ_MM` | `1` | `0` にすると GGUF の k-quant の融合 GEMM（prefill）を使わない（decode は GEMV、`LZLLM_FUSED_MAX_M` を超える M は伸長 + GEMM） |
+
+---
+
+## 使い方
+
+### 基本ワークフロー（TUI）
+
+引数なしで `lzllm` を起動すると対話 TUI が開きます。通常の文章はロード中のモデルへ送信され、`/` で始まる行がコマンドとして実行されます（`Tab / →` で補完、`↑↓` で履歴、`Esc / Ctrl+C` で生成停止、`Ctrl+D` で終了）。
+
+```text
+> /pull Qwen/Qwen3-8B
+  ━━━━━━━━━━━━━━━━━━──────────  64%  9.80 GiB / 15.26 GiB  412 MiB/s
+> /estimate Qwen--Qwen3-8B
+> /compress Qwen--Qwen3-8B speed          # speed (ZN4-RS) | balanced --budget GiB | capacity (EH v2) | none
+> /export Qwen--Qwen3-8B-speed --check    # SHA-256 で元チェックポイントとのバイト完全一致を検証
+  ✓ identical to the source (sha256 verified)
+> /load Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192
+  cuda:1   36 layers + embed, head          14.9 / 20.4 GiB
+  ✓ loaded Qwen--Qwen3-8B-speed (12s)
+> /set template.enable_thinking false
+> 富士山の高さは？
+富士山の高さは約3,776メートルです。…
+12 prompt tok @ 310 Tok/s · 45 tok @ 55.1 Tok/s
+```
+
+### TUI コマンド一覧
+
+| コマンド | 内容 |
+| :--- | :--- |
+| `/list` / `/gpus` / `/help` | モデル一覧、GPU と利用可能 VRAM、コマンド一覧の表示 |
+| `/pull <org/name>` / `/import <dir> [org/name]` | Hugging Face から取得、またはローカルディレクトリを登録 |
+| `/estimate <src>` / `/compress <src> [policy] [--budget GiB] [--name N]` | 圧縮後サイズの見積もり・圧縮（`speed` / `balanced` / `capacity` / `none`） |
+| `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証） |
+| `/rm <name>... [-y] [--force]` | 圧縮／ソースモデルを削除（復元不能なソースは `--force` なしでは保護） |
+| `/plan` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | 配置計画の確認・指定順での GPU ロード・アンロード |
+| `/set [key] [value]` / `/reset` / `/clear` / `/quit` | `temperature` / `max_tokens` / `top_p` / `top_k` / `seed` / `system` / `template.<var>` の設定、履歴消去、終了 |
+
+### CLI サブコマンド一覧
+
+```bash
+lzllm                                                      # TUI を起動（既定）
+lzllm pull Qwen/Qwen3-8B                                   # HF からモデルを取得
+lzllm import /path/to/model --repo Qwen/Qwen3-8B           # ローカルディレクトリを登録
+lzllm list                                                 # ソース・圧縮済みモデル一覧
+lzllm compress Qwen--Qwen3-8B --policy speed               # speed | balanced --budget-gb X | capacity | none
+lzllm import-gguf model-Q4_K_M.gguf --hf unsloth/Llama-3.3-70B-Instruct   # GGUF を登録（config とトークナイザーは --hf から）
+lzllm export Qwen--Qwen3-8B-speed --check                  # 元チェックポイントとのバイト一致検証（--out で復元）
+lzllm rm <name>... [-y] [--force]                          # モデル削除
+lzllm plan Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192      # GPU 配置・オフロード見積もり
+lzllm run Qwen--Qwen3-8B-speed --prompt "..." [--seed N]   # 端末チャット / 単発実行
+lzllm bench Qwen--Qwen3-8B-speed --gpus 0 --ctx 4096       # Prefill / Decode (256 tok) 実測
+lzllm selftest [--gpus 0,1]                                # カーネルのビット一致検証
+lzllm tune [--gpus 0] [--keys zn4.m1 eh.m1]                # GPU ごとのカーネル最適化
+lzllm serve [--socket PATH]                                # Rust フロントエンド用エンジンデーモン
+```
+
+---
+
+## ベンチマーク結果
+
+すべて `lzllm bench`（256 トークン連続デコード）による実機計測値です。単位は `GiB` と `Tok/s` に統一しています。
+
+### 1. 単一 GPU 比較（非圧縮 BF16 vs `ZN4-RS`）
+
+| モデル（条件） | GPU | 方式 | 非圧縮 (GiB) | 圧縮後 (GiB) | サイズ倍率 | 非圧縮 (Tok/s) | 圧縮後 (Tok/s) | Tok/s 倍率 |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Qwen3-8B** (`ctx 4096`) | AMD RX 7900 XTX | `ZN4-RS` | 16.6 | **14.2** | 1.17× | 28.3 | **57.9** | **2.05×** |
+| **Qwen3-8B** (`ctx 4096`) | AMD R9700 | `ZN4-RS` | 16.6 | **14.2** | 1.17× | 28.9 | **48.6** | **1.68×** |
+| **Qwen3-4B** (`ctx 1024`, オフロード) | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 7.5 | **5.8** | 1.29× | 8.9 | **23.6** | **2.65×** |
+| **Qwen3-4B** (`ctx 4096`, オフロード) | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 7.5 | **5.8** | 1.29× | 7.8 | **16.8** | **2.15×** |
+| **Qwen3-0.6B**（超小型参考値） | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 1.4 | **1.1** | 1.24× | 117.5 | 100.0 | 0.85× |
+
+* サイズ倍率は表内の実測 VRAM（非圧縮の Embedding 層・KV キャッシュ含む）に対する比です（重み単体の `ZN4-RS` 圧縮率は Qwen3-8B で `1.30×`）。
+* `EH v2`（容量重視）では Qwen3-8B が `13.1 GiB`（RX 7900 XTX `17.0 Tok/s` / R9700 `16.8 Tok/s`）、RTX 3070 の Qwen3-4B が `5.3 GiB`（オフロード 3 層・`15.8 Tok/s`・`1.78×`）となります。
+* 非圧縮では R9700 1 枚に収まらない **Qwen2.5-14B**（`ctx 16384`）も `ZN4-RS` では単体稼働し `26.7 Tok/s`（2 枚構成・`ctx 8192` では `34.8 Tok/s`）で動作します。
+* Prefill は「伸長後に GEMM」を行うため非圧縮比で約 `0.6×` となります。0.6B 級の極小モデルはメモリ帯域よりカーネル起動コストが支配的になるため非圧縮の方が速くなります。
+
+### 2. 追加アーキテクチャ・MoE 実モデル実測値
+
+| モデル（条件） | GPU | 方式 | 圧縮後 (GiB) | 重み圧縮率 | Decode (Tok/s) | Prefill (Tok/s) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| **OLMo-2-1B-Instruct** (16層, Dense) | AMD R9700 | `ZN4-RS` | — | 1.27× | **62.4** | 15,362 |
+| **Gemma-3-1B-it** (26層, Dense) | AMD R9700 | `ZN4-RS` | — | 1.25× | **29.4** | 9,045 |
+| **Qwen3-30B-A3B** (48層, MoE) | R9700 + 7900 XTX | `ZN4-RS` | 43.0 | 1.33× | **17.5** | 344 |
+| **Qwen3-30B-A3B** (48層, MoE) | R9700 + 7900 XTX | `EH v2` | 40.0 | 1.44× | **17.5** | 335 |
+| **Qwen3.5-MoE (35B-A3B)** (全40層 VRAM, grouped) | R9700 + 7900 XTX | `EH v2` | — | — | **15.1** | 74 |
+| **Qwen3.5-MoE (35B-A3B)** (4層オフロード, grouped) | R9700 + 7900 XTX | `ZN4-RS` | — | — | **12.9** | 78 |
+
+> Qwen3.5-MoE では選択された 8 個の専門家を 1 回のカーネル起動にまとめる grouped GEMV により、`EH v2` で `1.93×`（`7.85 → 15.1 Tok/s`）、`ZN4-RS` で `1.69×`（`7.63 → 12.9 Tok/s`）の高速化を達成しています。
+
+### 3. 長文品質検証（WikiText-2 · 2,048 トークン）
+
+既定の融合カーネル実行時でも、パープレキシティ（PPL）および KL ダイバージェンスは「通常の BF16 推論で別 GPU に替えただけの差（HF-B）」と同水準であり、系統的な品質劣化はありません（`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では同一 GPU 上で HF とビット単位で完全一致します）。
+
+| モデル | 実行構成 | PPL | KL 平均 (nats) | top-1 一致率 |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3-8B** | HF BF16 基準（R9700） | 6.8693 | 0 | 100.00% |
+| **Qwen3-8B** | HF BF16 別 GPU 参考（RX 7900 XTX） | 6.8663 | 6.40e-4 | 98.88% |
+| **Qwen3-8B** | `ZN4-RS`（R9700） | **6.8610** | 8.11e-4 | **98.94%** |
+| **Qwen3-8B** | `EH v2`（R9700） | **6.8636** | 6.46e-4 | **98.83%** |
+| **Qwen3.5-MoE (35B-A3B)** | HF BF16 基準（R9700） | 4.9795 | 0 | 100.00% |
+| **Qwen3.5-MoE (35B-A3B)** | HF BF16 別 GPU 参考（RX 7900 XTX） | 4.9997 | 1.34e-2 | 95.76% |
+| **Qwen3.5-MoE (35B-A3B)** | `ZN4-RS`（2 GPU · オフロード） | **4.9780** | 1.37e-2 | **96.37%** |
+| **Qwen3.5-MoE (35B-A3B)** | `EH v2`（2 GPU · 全層 VRAM） | **4.9672** | 1.35e-2 | **95.70%** |
+
+---
+
+### 4. GGUF モデル（llama.cpp の k-quant をそのまま実行）
+
+| モデル（条件） | GPU | 形式 | 重み (GiB) | ロード (s) | Decode (Tok/s) | Prefill (Tok/s) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| **Llama-3.3-70B-Instruct**（80層、`ctx 4096`、全層 VRAM） | R9700 + RX 7900 XTX | `GGUF Q4_K_M` | 39.6 | 41 | **8.2** | 157 |
+
+* 配置：R9700 に 50 層 + 埋め込み（26.9 / 27.1 GiB）、RX 7900 XTX に 30 層 + 出力層（17.2 / 20.4 GiB）。`MemoryMax=18G` の下で動作。日本語・英語の回答、簡単な計算（`17 × 23 = 391`）が正しく、TUI でもチャットできる。
+* Prefill は 734 トークンのプロンプト（最初のトークンまで 4.7 秒）。Decode は GGUF のブロックをレジスタ内で展開する GEMV（約 300〜450 GB/s）。Prefill は GPU・型・M ごとに、GEMV、展開 + `tl.dot` の融合 GEMM、展開 + BF16 GEMM を選ぶ（`lzllm/kernels/kquant.py`、`tests/bench_kquant.py` で測定）。
+* 正しさ：`tests/test_kquant.py`（全型を llama.cpp の参照の逆量子化と比較）と `tests/test_gguf_vs_hf.py`（Llama-3.2-1B-Instruct `Q4_K_M` を `transformers` と比較：`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` で全層ビット一致、両モード・両 GPU で greedy 32/32 トークン一致）。
+
+---
+
+## 関連ドキュメント
+
+* [spec/SPEC_rust_frontend.md](spec/SPEC_rust_frontend.md) — Rust 製 CLI / インライン TUI とエンジンデーモンの設計仕様
+* [spec/SPEC_cuda_validation.md](spec/SPEC_cuda_validation.md) — NVIDIA CUDA 環境での検証記録
+* [AGENTS.md](AGENTS.md) — 開発・テスト手順および仕様作成ルール（`spec/`）
+
+---
+
+## ライセンス
+
+[Apache License, Version 2.0](LICENSE) のもとで公開しています。

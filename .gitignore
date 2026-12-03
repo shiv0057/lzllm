@@ -1,0 +1,55 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.lock
+
+# Rust
+rust/target/
+**/*.rs.bk
+
+# lzllm local data, weights, and benchmark artifacts
+.lzllm/
+results/
+tuning.json
+engine.sock
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.log
+*.tmp
+
+# Personal environment & secrets
+.env
+.env.*
+!.env.example
+.direnv/
+*.local
+*.local.*
+
+# Editors, IDEs & local AI tool state
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.claude/
+.codex/
+.cursor/
+.gemini/
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.Trash-*

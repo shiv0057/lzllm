@@ -1,0 +1,1061 @@
+//! Terminal UI (spec/SPEC_rust_frontend.md stage 3): the same command-line design as the Python TUI, but
+//! *inline*: the transcript is printed into the terminal's own scrollback (it stays after exit and is
+//! scrolled / searched / copied with the terminal), and only the bottom seven rows are redrawn (the cursor is
+//! moved to the last row at start, so they sit at the bottom of the terminal from the beginning):
+//!
+//!   live row     progress bar of the running job, or the not-yet-finished line of the answer
+//!   input box    `> ` line editor in a rounded box (Tab / → completes, ↑↓ history)
+//!   status (3)   model · ctx · GPUs / sampling · last tok/s / running jobs, or the main keys
+//!
+//! Plain text goes to the loaded model, `/…` lines are commands (/help). Esc or Ctrl+C stops a generation;
+//! Ctrl+C on an empty idle prompt or Ctrl+D quits.
+
+use std::collections::HashMap;
+use std::io::Stdout;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+                       KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Layout, Margin, Position};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
+use ratatui::{Terminal, TerminalOptions, Viewport};
+use serde_json::{json, Map, Value};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::chat::{Chat, Detok};
+use crate::engine::Engine;
+use crate::store::{self, gib};
+use crate::gpustat;
+use crate::table;
+
+const POLICIES: [&str; 4] = ["speed", "balanced", "capacity", "none"];
+const SETTINGS: [&str; 7] = ["temperature", "max_tokens", "top_p", "top_k", "seed", "system", "template.enable_thinking"];
+const HELP: &[(&str, &str)] = &[
+    ("/list", "sources and compressed models"),
+    ("/gpus", "GPUs and usable VRAM"),
+    ("/pull <org/name>", "download from the Hugging Face Hub"),
+    ("/import <dir> [org/name]", "register a local HF model directory"),
+    ("/estimate <source>", "compressed size of each policy"),
+    ("/compress <source> [speed|balanced|capacity|none] [--budget GiB] [--name N]", ""),
+    ("/plan <model> [--gpus 1,0] [--ctx 8192] [--no-offload]", "placement only"),
+    ("/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]", ""),
+    ("/unload", ""),
+    ("/set [key] [value]", "temperature max_tokens top_p top_k seed system template.<var>"),
+    ("/reset", "forget the conversation"),
+    ("/clear", "clear the screen"),
+    ("/quit", "exit (also Ctrl+D)"),
+];
+const COMMANDS: [&str; 15] = ["list", "gpus", "pull", "import", "estimate", "compress", "plan", "load", "unload", "set",
+                              "reset", "clear", "help", "quit", "exit"];
+
+enum Ev {
+    Term(Event),
+    Eng(u64, Value),
+    EngineReady(Result<Engine>),
+    GpuLoad(Vec<gpustat::Load>),
+}
+
+enum Job {
+    Plan { then_load: Option<Value> },
+    Load { model: String },
+    Generate { rid: u64, detok: Detok, out: String, partial: String },
+    Progress { what: String, unit_bytes: bool, started: Instant },
+    Simple,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Gpu,
+    Io,
+    Quick,
+}
+
+struct Loaded {
+    name: String,
+    ctx: u64,
+    devices: String,
+    chat: Chat,
+}
+
+struct App {
+    engine: Option<Arc<Engine>>,
+    engine_err: Option<String>,
+    tx: Sender<Ev>,
+    jobs: HashMap<u64, (Group, Job)>,
+    next_job: u64,
+    loaded: Option<Loaded>,
+    messages: Vec<Value>,
+    params: Map<String, Value>,
+    tvars: Map<String, Value>,
+    last_tps: String,
+    gpu_devs: Option<Vec<gpustat::Dev>>, // from the daemon's gpus reply
+    gpu_load: Vec<gpustat::Load>,       // sampled every second
+    live: Vec<Span<'static>>,
+    // line editor
+    input: String,
+    cursor: usize, // in chars
+    history: Vec<String>,
+    hpos: usize,
+    // completion candidates (refreshed after commands that change $LZLLM_HOME)
+    model_names: Vec<String>,
+    source_names: Vec<String>,
+    out: Vec<Vec<Span<'static>>>, // lines to print above the viewport
+    quit: bool,
+}
+
+// ------------------------------------------------------------------ text helpers
+fn dim(s: impl Into<String>) -> Span<'static> {
+    Span::styled(s.into(), Style::new().fg(Color::DarkGray))
+}
+fn err_line(msg: impl std::fmt::Display) -> Vec<Span<'static>> {
+    vec![Span::styled("error: ", Style::new().fg(Color::Red)), Span::raw(msg.to_string())]
+}
+fn ok_mark() -> Span<'static> {
+    Span::styled("✓ ", Style::new().fg(Color::Green))
+}
+
+fn bar(done: f64, total: f64) -> Vec<Span<'static>> {
+    const W: usize = 28;
+    let f = if total > 0.0 { (done / total).clamp(0.0, 1.0) } else { 0.0 };
+    let n = (f * W as f64) as usize;
+    vec![Span::styled("━".repeat(n), Style::new().fg(Color::Green)), dim("─".repeat(W - n)), Span::raw(format!(" {:3.0}%", f * 100.0))]
+}
+
+/// Split styled spans into terminal rows of at most `w` cells (CJK = 2 cells). Breaks after the last
+/// space that fits (the space itself is dropped); a word longer than a row, or CJK text, breaks anywhere.
+fn wrap(spans: &[Span<'static>], w: usize) -> Vec<Line<'static>> {
+    let w = w.max(1);
+    let mut rows: Vec<Vec<(char, Style)>> = vec![vec![]];
+    let mut cw = 0usize;
+    for sp in spans {
+        for ch in sp.content.replace('\t', "    ").chars() {
+            if ch == '\n' {
+                rows.push(vec![]);
+                cw = 0;
+                continue;
+            }
+            let chw = ch.width().unwrap_or(0);
+            if cw + chw > w && cw > 0 {
+                let row = rows.last_mut().unwrap();
+                // break at the last space of the row, if the word after it is not the whole row
+                let carry = match row.iter().rposition(|(c, _)| *c == ' ') {
+                    Some(k) if k > 0 && ch != ' ' => {
+                        let rest: Vec<(char, Style)> = row.drain(k + 1..).collect();
+                        row.pop(); // the space
+                        rest
+                    }
+                    _ => vec![],
+                };
+                cw = carry.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
+                rows.push(carry);
+                if ch == ' ' && cw == 0 {
+                    continue; // a space that would start a row
+                }
+            }
+            rows.last_mut().unwrap().push((ch, sp.style));
+            cw += chw;
+        }
+    }
+    rows.into_iter()
+        .map(|cells| {
+            let mut out: Vec<Span<'static>> = vec![];
+            for (c, st) in cells {
+                match out.last_mut() {
+                    Some(last) if last.style == st => last.content.to_mut().push(c),
+                    _ => out.push(Span::styled(c.to_string(), st)),
+                }
+            }
+            Line::from(out)
+        })
+        .collect()
+}
+
+fn f(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(0.0)
+}
+
+// ------------------------------------------------------------------ app
+impl App {
+    fn new(tx: Sender<Ev>) -> App {
+        let mut params = Map::new();
+        params.insert("temperature".into(), json!(0.7));
+        params.insert("max_tokens".into(), json!(1024));
+        params.insert("top_p".into(), json!(0.9));
+        params.insert("top_k".into(), json!(40));
+        params.insert("seed".into(), Value::Null);
+        params.insert("system".into(), json!(""));
+        let mut a = App {
+            engine: None, engine_err: None, tx, jobs: HashMap::new(), next_job: 1, loaded: None, messages: vec![],
+            params, tvars: Map::new(), last_tps: String::new(), gpu_devs: None, gpu_load: vec![], live: vec![], input: String::new(), cursor: 0,
+            history: vec![], hpos: 0, model_names: vec![], source_names: vec![], out: vec![], quit: false,
+        };
+        a.refresh_names();
+        a
+    }
+
+    fn print(&mut self, spans: Vec<Span<'static>>) {
+        self.out.push(spans);
+    }
+    fn say(&mut self, s: impl Into<String>) {
+        self.out.push(vec![Span::raw(s.into())]);
+    }
+
+    fn refresh_names(&mut self) {
+        self.model_names = store::models().into_iter().map(|m| m.name).collect();
+        self.source_names = store::sources().into_iter().map(|s| s.name).collect();
+    }
+
+    fn busy(&self, g: Group) -> Option<String> {
+        self.jobs.values().find(|(gg, _)| *gg == g).map(|(_, j)| match j {
+            Job::Generate { .. } => "generating (Esc stops)".to_string(),
+            Job::Load { model } => format!("load {model}"),
+            Job::Progress { what, .. } => what.clone(),
+            Job::Plan { .. } => "plan".to_string(),
+            Job::Simple => "busy".to_string(),
+        })
+    }
+
+    fn engine(&self) -> Result<Arc<Engine>> {
+        match (&self.engine, &self.engine_err) {
+            (Some(e), _) => Ok(e.clone()),
+            (None, Some(e)) => bail!("engine failed to start: {e}"),
+            (None, None) => bail!("engine is still starting (a few seconds: it imports torch)"),
+        }
+    }
+
+    /// Send a request; its events come back to the main loop tagged with a local job id.
+    fn start(&mut self, group: Group, op: &str, args: Value, job: Job) -> Result<u64> {
+        if group != Group::Quick {
+            if let Some(b) = self.busy(group) {
+                bail!("busy: {b}");
+            }
+        }
+        let eng = self.engine()?;
+        let (rid, rx) = eng.send(op, args)?;
+        let id = self.next_job;
+        self.next_job += 1;
+        let job = match job {
+            Job::Generate { detok, out, partial, .. } => Job::Generate { rid, detok, out, partial },
+            j => j,
+        };
+        self.jobs.insert(id, (group, job));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                let last = matches!(ev["ev"].as_str(), Some("done" | "error"));
+                if tx.send(Ev::Eng(id, ev)).is_err() || last {
+                    break;
+                }
+            }
+        });
+        Ok(id)
+    }
+
+    // -------------------------------------------------------------- engine events
+    fn on_engine(&mut self, id: u64, ev: Value, width: usize) {
+        let kind = ev["ev"].as_str().unwrap_or("").to_string();
+        let Some((group, mut job)) = self.jobs.remove(&id) else { return };
+        if kind == "error" {
+            if let Job::Generate { out, .. } = &job {
+                if !out.is_empty() {
+                    self.print(vec![Span::raw(out.clone())]);
+                }
+            }
+            self.live.clear();
+            self.print(err_line(ev["error"].as_str().unwrap_or("?")));
+            return;
+        }
+        let done = kind == "done";
+        match &mut job {
+            Job::Generate { detok, out, partial, .. } => {
+                if let Some(t) = ev["t"].as_u64() {
+                    let chat = &self.loaded.as_ref().unwrap().chat;
+                    let piece = detok.push(chat, t as u32).unwrap_or_default();
+                    out.push_str(&piece);
+                    partial.push_str(&piece);
+                }
+                if done {
+                    let chat = &self.loaded.as_ref().unwrap().chat;
+                    let tail = detok.flush(chat).unwrap_or_default();
+                    out.push_str(&tail);
+                    partial.push_str(&tail);
+                    partial.push('\n');
+                }
+                // completed lines go to the scrollback; an over-long partial line wraps there too
+                while let Some(i) = partial.find('\n') {
+                    let line: String = partial.drain(..=i).collect();
+                    self.out.push(vec![Span::raw(line.trim_end_matches('\n').to_string())]);
+                }
+                if partial.width() + 1 > width {
+                    let rows = wrap(&[Span::raw(partial.clone())], width);
+                    let keep: String = rows.last().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).unwrap_or_default();
+                    for r in &rows[..rows.len() - 1] {
+                        self.out.push(r.spans.clone());
+                    }
+                    *partial = keep;
+                }
+                self.live = vec![Span::raw(partial.clone()), dim("▌")];
+                if done {
+                    self.live.clear();
+                    let reason = ev["reason"].as_str().unwrap_or("");
+                    self.print(vec![dim(format!(
+                        "{} prompt tok @ {:.0} tok/s ({} cached) · {} tok @ {:.1} tok/s{}",
+                        ev["prompt_tokens"], f(&ev["prefill_tps"]), ev["cached_tokens"], ev["new_tokens"],
+                        f(&ev["decode_tps"]), if reason == "cancel" { " · stopped" } else { "" }))]);
+                    self.print(vec![]);
+                    self.last_tps = format!("{:.1} tok/s", f(&ev["decode_tps"]));
+                    self.messages.push(json!({"role": "assistant", "content": out.clone()}));
+                }
+            }
+            Job::Progress { what, unit_bytes, started } => {
+                if kind == "progress" {
+                    let (i, n) = (f(&ev["i"]), f(&ev["n"]));
+                    let mut s = bar(i, n);
+                    let secs = started.elapsed().as_secs_f64();
+                    if *unit_bytes {
+                        s.push(Span::raw(format!("  {} / {}  {:.0} MiB/s", gib(i as u64), gib(n as u64),
+                                                 i / 1048576.0 / secs.max(1e-3))));
+                    } else {
+                        s.push(Span::raw(format!("  {i:.0}/{n:.0}  ")));
+                        s.push(dim(format!("{}  {secs:.0}s", ev["msg"].as_str().unwrap_or("").chars().rev().take(48)
+                            .collect::<Vec<_>>().into_iter().rev().collect::<String>())));
+                    }
+                    self.live = s;
+                }
+                if done {
+                    self.live.clear();
+                    let w = what.clone();
+                    self.finish_progress(&w, &ev);
+                }
+            }
+            Job::Load { model } => {
+                if kind == "progress" {
+                    let n = f(&ev["n"]);
+                    self.live = if n > 0.0 {
+                        let mut s = bar(f(&ev["i"]), n);
+                        s.push(dim(format!("  {}", ev["msg"].as_str().unwrap_or(""))));
+                        s
+                    } else {
+                        vec![dim(ev["msg"].as_str().unwrap_or("").to_string())]
+                    };
+                }
+                if done {
+                    self.live.clear();
+                    let name = model.clone();
+                    match store::model(&name).and_then(|m| Chat::open(&m.path)) {
+                        Ok(chat) => {
+                            let layers: Vec<String> = serde_json::from_value(ev["plan"]["layers"].clone()).unwrap_or_default();
+                            let mut devs: Vec<String> = vec![];
+                            for l in layers {
+                                if !devs.contains(&l) {
+                                    devs.push(l);
+                                }
+                            }
+                            self.loaded = Some(Loaded { name: name.clone(), ctx: ev["ctx"].as_u64().unwrap_or(0),
+                                                        devices: devs.join("+"), chat });
+                            self.messages.clear();
+                            self.last_tps.clear();
+                            self.print(vec![Span::raw("  "), ok_mark(), Span::raw(format!("loaded {name} ({:.0}s)", f(&ev["seconds"])))]);
+                        }
+                        Err(e) => self.print(err_line(format!("{e:#}"))),
+                    }
+                }
+            }
+            Job::Plan { then_load } => {
+                if done {
+                    let p = &ev["plan"];
+                    let fits = p["fits"] == true;
+                    let t = table::plan_table(p);
+                    self.print_table(&t);
+                    if let (true, Some(args)) = (fits, then_load.take()) {
+                        let model = args["model"].as_str().unwrap_or("").to_string();
+                        self.loaded = None; // the daemon unloads the old model first
+                        self.live = vec![dim("loading…")];
+                        if let Err(e) = self.start(Group::Gpu, "load", args, Job::Load { model }) {
+                            self.print(err_line(e));
+                        }
+                    }
+                }
+            }
+            Job::Simple => {}
+        }
+        if !done {
+            self.jobs.insert(id, (group, job));
+        }
+    }
+
+    fn finish_progress(&mut self, what: &str, ev: &Value) {
+        if what.starts_with("estimate") {
+            let (raw, spd, cap) = (f(&ev["raw"]), f(&ev["speed"]), f(&ev["capacity"]));
+            self.say(format!("  none      {:>10}", gib(raw as u64)));
+            self.say(format!("  speed     {:>10}  {:.3}x", gib(spd as u64), raw / spd.max(1.0)));
+            self.say(format!("  capacity  {:>10}  {:.3}x", gib(cap as u64), raw / cap.max(1.0)));
+            self.print(vec![dim(format!("  balanced: --budget between {:.1} and {:.1}", spd / 1073741824.0, cap / 1073741824.0))]);
+        } else if what.starts_with("compress") {
+            self.print(vec![Span::raw("  "), ok_mark(), Span::raw(format!("{}  {:.3}x  {}  ({:.0}s)", ev["name"].as_str().unwrap_or(""),
+                                                                              f(&ev["ratio"]), gib(ev["size"].as_u64().unwrap_or(0)), f(&ev["seconds"])))]);
+            self.refresh_names();
+        } else if what.starts_with("pull") {
+            self.print(vec![Span::raw("  "), ok_mark(), Span::raw(ev["path"].as_str().unwrap_or("").to_string())]);
+            self.refresh_names();
+        }
+    }
+
+    // -------------------------------------------------------------- input
+    fn submit(&mut self) {
+        let line = self.input.trim().to_string();
+        self.input.clear();
+        self.cursor = 0;
+        if line.is_empty() {
+            return;
+        }
+        if self.history.last() != Some(&line) {
+            self.history.push(line.clone());
+        }
+        self.hpos = self.history.len();
+        if !line.starts_with('/') {
+            self.print(vec![Span::styled("> ", Style::new().fg(Color::Cyan).bold()), Span::raw(line.clone()).bold()]);
+            if let Err(e) = self.chat(&line) {
+                self.print(err_line(e));
+            }
+            return;
+        }
+        self.print(vec![Span::styled("> ", Style::new().fg(Color::Cyan).bold()), Span::raw(line.clone())]);
+        let words = match shlex::split(&line[1..]) {
+            Some(w) => w,
+            None => return self.print(err_line("unbalanced quotes")),
+        };
+        if let Err(e) = self.command(&words) {
+            self.print(err_line(format!("{e:#}")));
+        }
+    }
+
+    fn chat(&mut self, text: &str) -> Result<()> {
+        let Some(l) = &self.loaded else { bail!("no model loaded: /load <model> (/list shows the models)") };
+        if let Some(b) = self.busy(Group::Gpu) {
+            bail!("busy: {b}");
+        }
+        let sys = self.params["system"].as_str().unwrap_or("").to_string();
+        let mut msgs: Vec<Value> = if sys.is_empty() { vec![] } else { vec![json!({"role": "system", "content": sys})] };
+        msgs.extend(self.messages.iter().cloned());
+        msgs.push(json!({"role": "user", "content": text}));
+        let ids = l.chat.encode(&l.chat.render(&Value::Array(msgs), true, &self.tvars)?)?;
+        let args = json!({"token_ids": ids, "max_new_tokens": self.params["max_tokens"], "temperature": self.params["temperature"],
+                          "top_p": self.params["top_p"], "top_k": self.params["top_k"], "seed": self.params["seed"]});
+        self.start(Group::Gpu, "generate", args, Job::Generate { rid: 0, detok: Detok::new(), out: String::new(), partial: String::new() })?;
+        self.messages.push(json!({"role": "user", "content": text}));
+        self.live = vec![dim("▌")];
+        Ok(())
+    }
+
+    fn stop_generation(&mut self) -> bool {
+        let rid = self.jobs.values().find_map(|(_, j)| match j {
+            Job::Generate { rid, .. } => Some(rid.clone()),
+            _ => None,
+        });
+        if let (Some(rid), Some(e)) = (rid, &self.engine) {
+            let _ = e.cancel(rid);
+            return true;
+        }
+        false
+    }
+
+    fn load_args(&self, w: &[String]) -> Result<Value> {
+        let mut model = None;
+        let (mut gpus, mut ctx, mut offload) = (Value::Null, 8192u64, true);
+        let mut it = w.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--gpus" => {
+                    let v = it.next().ok_or_else(|| anyhow!("--gpus needs a value, e.g. 1,0"))?;
+                    gpus = json!(v.split(',').map(|x| x.trim().parse::<u32>()).collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| anyhow!("--gpus: comma-separated GPU indices"))?);
+                }
+                "--ctx" => ctx = it.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("--ctx needs a number"))?,
+                "--no-offload" => offload = false,
+                s if s.starts_with("--") => bail!("unknown option {s}"),
+                s if model.is_none() => model = Some(s.to_string()),
+                s => bail!("unexpected argument {s}"),
+            }
+        }
+        let model = model.ok_or_else(|| anyhow!("usage: /load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]"))?;
+        store::model(&model)?;
+        Ok(json!({"model": model, "gpus": gpus, "ctx": ctx, "offload": offload}))
+    }
+
+    fn command(&mut self, w: &[String]) -> Result<()> {
+        let (cmd, args) = match w.split_first() {
+            Some((c, a)) => (c.as_str(), a),
+            None => ("help", &[][..]),
+        };
+        match cmd {
+            "help" => {
+                let width = HELP.iter().filter(|(_, d)| !d.is_empty()).map(|(c, _)| c.len()).max().unwrap_or(0);
+                for (c, d) in HELP {
+                    let mut l = vec![Span::raw("  "), Span::raw(c.to_string()).bold()];
+                    if !d.is_empty() {
+                        l.push(Span::raw(" ".repeat(width.saturating_sub(c.len()) + 2)));
+                        l.push(dim(*d));
+                    }
+                    self.print(l);
+                }
+                self.print(vec![dim("  anything else is sent to the loaded model · Tab completes · Esc stops · Ctrl+D quits")]);
+            }
+            "quit" | "exit" | "bye" => self.quit = true,
+            "clear" => self.out.push(vec![Span::raw("\x00clear")]),
+            "list" => {
+                let loaded = self.loaded.as_ref().map(|l| l.name.clone());
+                for (i, t) in table::model_tables(loaded.as_deref()).iter().enumerate() {
+                    if i > 0 {
+                        self.say("");
+                    }
+                    self.print_table(t);
+                }
+                self.refresh_names();
+            }
+            "gpus" => {
+                let g = self.engine()?.call("gpus", json!({}))?;
+                self.print_gpus(&g);
+            }
+            "pull" => {
+                let repo = args.first().ok_or_else(|| anyhow!("usage: /pull <org/name>"))?;
+                self.live = vec![dim(format!("{repo}: fetching file list…"))];
+                self.start(Group::Io, "pull", json!({"repo": repo}),
+                           Job::Progress { what: format!("pull {repo}"), unit_bytes: true, started: Instant::now() })?;
+            }
+            "import" => {
+                let dir = args.first().ok_or_else(|| anyhow!("usage: /import <dir> [org/name]"))?;
+                let r = self.engine()?.call("import", json!({"dir": dir, "repo": args.get(1)}))?;
+                self.print(vec![Span::raw("  "), ok_mark(), Span::raw(format!("{}  {}  {}", r["name"].as_str().unwrap_or(""),
+                                                                                  r["arch"].as_str().unwrap_or(""), gib(r["size"].as_u64().unwrap_or(0))))]);
+                self.refresh_names();
+            }
+            "estimate" => {
+                let src = args.first().ok_or_else(|| anyhow!("usage: /estimate <source>"))?;
+                self.start(Group::Gpu, "estimate", json!({"source": src}),
+                           Job::Progress { what: format!("estimate {src}"), unit_bytes: false, started: Instant::now() })?;
+            }
+            "compress" => {
+                let mut pos = vec![];
+                let (mut budget, mut name) = (None, None);
+                let mut it = args.iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        "--budget" => budget = Some(it.next().and_then(|v| v.parse::<f64>().ok()).ok_or_else(|| anyhow!("--budget <GiB>"))?),
+                        "--name" => name = Some(it.next().ok_or_else(|| anyhow!("--name <name>"))?.clone()),
+                        s if s.starts_with("--") => bail!("unknown option {s}"),
+                        s => pos.push(s.to_string()),
+                    }
+                }
+                let src = pos.first().ok_or_else(|| anyhow!("usage: /compress <source> [speed|balanced|capacity|none] [--budget GiB] [--name N]"))?;
+                let policy = pos.get(1).cloned().unwrap_or("speed".into());
+                if !POLICIES.contains(&policy.as_str()) {
+                    bail!("policy must be one of {}", POLICIES.join(", "));
+                }
+                if policy == "balanced" && budget.is_none() {
+                    bail!("balanced needs --budget <GiB> (see /estimate)");
+                }
+                let what = format!("compress {}", name.clone().unwrap_or(format!("{src}-{policy}")));
+                self.start(Group::Gpu, "compress", json!({"source": src, "policy": policy, "name": name,
+                                                          "budget_bytes": budget.map(|b| (b * 1073741824.0) as u64)}),
+                           Job::Progress { what, unit_bytes: false, started: Instant::now() })?;
+            }
+            "plan" | "load" => {
+                let a = self.load_args(args)?;
+                if cmd == "load" {
+                    if let Some(b) = self.busy(Group::Gpu) {
+                        bail!("busy: {b}");
+                    }
+                }
+                let then_load = (cmd == "load").then(|| a.clone());
+                self.start(Group::Quick, "plan", a, Job::Plan { then_load })?;
+            }
+            "unload" => {
+                if let Some(b) = self.busy(Group::Gpu) {
+                    bail!("busy: {b}");
+                }
+                let Some(l) = self.loaded.take() else {
+                    self.print(vec![dim("  no model loaded")]);
+                    return Ok(());
+                };
+                self.start(Group::Gpu, "unload", json!({}), Job::Simple)?;
+                self.say(format!("  unloaded {}", l.name));
+                self.messages.clear();
+                self.last_tps.clear();
+            }
+            "reset" => {
+                self.messages.clear();
+                if self.loaded.is_some() {
+                    self.start(Group::Gpu, "reset", json!({}), Job::Simple)?;
+                }
+                self.print(vec![dim("  conversation cleared")]);
+            }
+            "set" => self.set(args)?,
+            c => bail!("unknown command /{c} (/help)"),
+        }
+        Ok(())
+    }
+
+    fn set(&mut self, args: &[String]) -> Result<()> {
+        let Some(key) = args.first() else {
+            for k in ["temperature", "max_tokens", "top_p", "top_k", "seed", "system"] {
+                self.say(format!("  {k:12} {}", self.params[k]));
+            }
+            for (k, v) in &self.tvars.clone() {
+                self.say(format!("  template.{k} {v}"));
+            }
+            return Ok(());
+        };
+        let val = args[1..].join(" ");
+        if let Some(var) = key.strip_prefix("template.") {
+            if val.is_empty() || val == "unset" {
+                self.tvars.remove(var);
+                self.say(format!("  template.{var} unset"));
+            } else {
+                let v: Value = serde_json::from_str(&val).unwrap_or(Value::String(val.clone()));
+                self.say(format!("  template.{var} = {v}"));
+                self.tvars.insert(var.to_string(), v);
+            }
+            return Ok(());
+        }
+        let v = match key.as_str() {
+            "temperature" | "top_p" => json!(val.parse::<f64>().map_err(|_| anyhow!("{key} needs a number"))?),
+            "max_tokens" | "top_k" => json!(val.parse::<u64>().map_err(|_| anyhow!("{key} needs an integer"))?),
+            "seed" => if val.is_empty() || val == "unset" { Value::Null } else { json!(val.parse::<u64>().map_err(|_| anyhow!("seed needs an integer"))?) },
+            "system" => json!(val),
+            k => bail!("unknown setting {k} ({})", SETTINGS.join(", ")),
+        };
+        self.say(format!("  {key} = {v}"));
+        self.params.insert(key.clone(), v);
+        Ok(())
+    }
+
+    fn print_gpus(&mut self, g: &Value) {
+        let t = table::gpu_table(g);
+        self.print_table(&t);
+    }
+
+    fn print_table(&mut self, t: &table::Table) {
+        let (title, lines) = t.render();
+        self.print(vec![Span::raw(title).bold()]);
+        for l in lines {
+            self.print(l.into_iter().map(|(s, tone)| match tone {
+                table::Tone::Plain => Span::raw(s),
+                table::Tone::Dim => dim(s),
+                table::Tone::Good => Span::styled(s, Style::new().fg(Color::Green)),
+                table::Tone::Warn => Span::styled(s, Style::new().fg(Color::Yellow)),
+                table::Tone::Bad => Span::styled(s, Style::new().fg(Color::Red)),
+            }).collect());
+        }
+    }
+
+    // -------------------------------------------------------------- completion
+    fn suggestion(&self) -> Option<String> {
+        let v = &self.input;
+        if !v.starts_with('/') || self.cursor != v.chars().count() {
+            return None;
+        }
+        let (head, word) = match v.rfind(' ') {
+            Some(i) => (&v[..=i], &v[i + 1..]),
+            None => ("", v.as_str()),
+        };
+        let cands: Vec<String> = if head.is_empty() {
+            COMMANDS.iter().map(|c| format!("/{c}")).collect()
+        } else {
+            let words: Vec<&str> = head.split_whitespace().collect();
+            let cmd = &words[0][1..];
+            let pos = words[1..].iter().filter(|w| !w.starts_with("--")).count();
+            let last = *words.last().unwrap();
+            if word.starts_with('-') {
+                match cmd {
+                    "compress" => vec!["--budget".into(), "--name".into()],
+                    "plan" | "load" => vec!["--gpus".into(), "--ctx".into(), "--no-offload".into()],
+                    _ => vec![],
+                }
+            } else if last.starts_with("--") && last != "--no-offload" {
+                return None;
+            } else {
+                match (cmd, pos) {
+                    ("estimate" | "compress", 0) => self.source_names.clone(),
+                    ("compress", 1) => POLICIES.iter().map(|s| s.to_string()).collect(),
+                    ("plan" | "load", 0) => self.model_names.clone(),
+                    ("set", 0) => SETTINGS.iter().map(|s| s.to_string()).collect(),
+                    _ => return None,
+                }
+            }
+        };
+        let mut c: Vec<&String> = cands.iter().filter(|c| c.starts_with(word) && c.as_str() != word).collect();
+        c.sort();
+        c.first().map(|c| format!("{head}{c}"))
+    }
+
+    fn byte_at(&self, ci: usize) -> usize {
+        self.input.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(self.input.len())
+    }
+
+    fn insert(&mut self, s: &str) {
+        let b = self.byte_at(self.cursor);
+        self.input.insert_str(b, s);
+        self.cursor += s.chars().count();
+    }
+
+    fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let n = self.input.chars().count();
+        match k.code {
+            KeyCode::Char('c') if ctrl => {
+                if !self.stop_generation() {
+                    if self.input.is_empty() {
+                        self.quit = true;
+                    } else {
+                        self.input.clear();
+                        self.cursor = 0;
+                    }
+                }
+            }
+            KeyCode::Char('d') if ctrl => {
+                if self.input.is_empty() {
+                    self.quit = true;
+                } else if self.cursor < n {
+                    let b = self.byte_at(self.cursor);
+                    self.input.remove(b);
+                }
+            }
+            KeyCode::Char('l') if ctrl => self.out.push(vec![Span::raw("\x00clear")]),
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = n,
+            KeyCode::Char('u') if ctrl => {
+                let b = self.byte_at(self.cursor);
+                self.input.drain(..b);
+                self.cursor = 0;
+            }
+            KeyCode::Char('k') if ctrl => {
+                let b = self.byte_at(self.cursor);
+                self.input.truncate(b);
+            }
+            KeyCode::Char('w') if ctrl => {
+                let chars: Vec<char> = self.input.chars().collect();
+                let mut i = self.cursor;
+                while i > 0 && chars[i - 1] == ' ' {
+                    i -= 1;
+                }
+                while i > 0 && chars[i - 1] != ' ' {
+                    i -= 1;
+                }
+                let (a, b) = (self.byte_at(i), self.byte_at(self.cursor));
+                self.input.drain(a..b);
+                self.cursor = i;
+            }
+            KeyCode::Char(c) if !ctrl => self.insert(&c.to_string()),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Esc => {
+                self.stop_generation();
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                let b = self.byte_at(self.cursor);
+                self.input.remove(b);
+            }
+            KeyCode::Delete if self.cursor < n => {
+                let b = self.byte_at(self.cursor);
+                self.input.remove(b);
+            }
+            KeyCode::Left if self.cursor > 0 => self.cursor -= 1,
+            KeyCode::Right | KeyCode::Tab | KeyCode::End if self.cursor == n => {
+                if let Some(s) = self.suggestion() {
+                    self.input = s;
+                    self.cursor = self.input.chars().count();
+                }
+            }
+            KeyCode::Right => self.cursor += 1,
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = n,
+            KeyCode::Up | KeyCode::Down if !self.history.is_empty() => {
+                let up = k.code == KeyCode::Up;
+                self.hpos = if up { self.hpos.saturating_sub(1) } else { (self.hpos + 1).min(self.history.len()) };
+                self.input = self.history.get(self.hpos).cloned().unwrap_or_default();
+                self.cursor = self.input.chars().count();
+            }
+            _ => {}
+        }
+    }
+
+    // -------------------------------------------------------------- drawing
+    /// Three lines under the input box: model and placement / sampling and speed / running jobs or keys.
+    fn status(&self) -> Vec<Line<'static>> {
+        fn row(label: &str, parts: Vec<Span<'static>>) -> Line<'static> {
+            let mut v = vec![dim(format!("{label:<8}"))];
+            for (i, x) in parts.into_iter().filter(|x| !x.content.is_empty()).enumerate() {
+                if i > 0 {
+                    v.push(dim(" · "));
+                }
+                v.push(x);
+            }
+            Line::from(v)
+        }
+        let pv = |k: &str| self.params[k].to_string();
+        let model = match &self.loaded {
+            Some(l) => row("model", vec![Span::raw(l.name.clone()).bold(), Span::raw(format!("ctx {}", l.ctx)),
+                                         Span::raw(l.devices.clone())]),
+            None if self.engine.is_none() && self.engine_err.is_some() => row("model", vec![Span::raw("engine failed").red()]),
+            None if self.engine.is_none() => row("model", vec![dim("starting engine…")]),
+            None => row("model", vec![dim("no model loaded"), dim("/load <model>")]),
+        };
+        let mut sp = vec![Span::raw(format!("temp {}", pv("temperature"))), Span::raw(format!("top_p {}", pv("top_p"))),
+                          Span::raw(format!("top_k {}", pv("top_k"))), Span::raw(format!("max {}", pv("max_tokens")))];
+        if !self.last_tps.is_empty() {
+            sp.push(Span::raw(format!("last {}", self.last_tps)).green());
+        }
+        let busy: Vec<Span<'static>> =
+            [Group::Gpu, Group::Io].into_iter().filter_map(|g| self.busy(g)).map(|b| Span::raw(format!("{b}…")).yellow()).collect();
+        let state = if busy.is_empty() {
+            row("keys", ["Enter send", "Tab complete", "↑↓ history", "/help", "Ctrl+D quit"].into_iter().map(dim).collect())
+        } else {
+            row("busy", busy.into_iter().chain([dim("Esc stops generation")]).collect())
+        };
+        let mut lines = vec![model, row("sample", sp), state];
+        let gpu: Vec<Vec<Span<'static>>> = match &self.gpu_devs {
+            None => vec![vec![dim(if self.engine_err.is_some() { "n/a" } else { "detecting…" })]],
+            Some(d) if d.is_empty() => vec![vec![dim("none")]],
+            Some(_) if self.gpu_load.is_empty() => vec![vec![dim("reading…")]],
+            Some(_) => {
+                let used: Vec<u64> = self.loaded.as_ref().map(|l| l.devices.split('+')
+                    .filter_map(|d| d.strip_prefix("cuda:")?.parse().ok()).collect()).unwrap_or_default();
+                gpustat::rows(&self.gpu_load, &used)
+            }
+        };
+        for (i, r) in gpu.into_iter().enumerate() {
+            lines.push(Line::from([vec![dim(if i == 0 { "gpu     " } else { "        " })], r].concat()));
+        }
+        lines
+    }
+
+    /// Rows of the inline viewport: live row, input box (3), status (3), GPU rows.
+    fn view_rows(&self) -> u16 {
+        let n = self.gpu_devs.as_ref().map_or(1, |d| d.len().clamp(1, gpustat::MAX_ROWS));
+        (1 + 3 + 3 + n) as u16
+    }
+
+    fn draw(&self, frame: &mut ratatui::Frame) {
+        let [live, boxed, status] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(3), Constraint::Fill(1)]).areas(frame.area());
+        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::DarkGray));
+        let prompt = block.inner(boxed).inner(Margin { horizontal: 1, vertical: 0 });
+        block.render(boxed, frame.buffer_mut());
+        let w = live.width as usize;
+        // live row: keep the tail if it does not fit
+        let mut spans = self.live.clone();
+        let total: usize = spans.iter().map(|s| s.content.width()).sum();
+        if total > w {
+            let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            let mut tail = String::new();
+            let mut tw = 0;
+            for ch in text.chars().rev() {
+                tw += ch.width().unwrap_or(0);
+                if tw + 1 > w {
+                    break;
+                }
+                tail.insert(0, ch);
+            }
+            spans = vec![dim("…"), Span::raw(tail)];
+        }
+        Paragraph::new(Line::from(spans)).render(live, frame.buffer_mut());
+
+        // prompt with dimmed completion; scrolled so the cursor stays visible
+        let pw = (prompt.width as usize).saturating_sub(3);
+        let before: String = self.input.chars().take(self.cursor).collect();
+        let after: String = self.input.chars().skip(self.cursor).collect();
+        let ghost = self.suggestion().map(|s| s[self.input.len()..].to_string()).unwrap_or_default();
+        let mut shown_before = before.clone();
+        while shown_before.width() > pw.saturating_sub(1) {
+            shown_before.remove(0);
+        }
+        let mut line = vec![Span::styled("> ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)), Span::raw(shown_before.clone()),
+                            Span::raw(after)];
+        if self.input.is_empty() {
+            line.push(dim("message, or /help"));
+        } else {
+            line.push(dim(ghost));
+        }
+        Paragraph::new(Line::from(line)).render(prompt, frame.buffer_mut());
+        frame.set_cursor_position(Position::new(prompt.x + 2 + shown_before.width() as u16, prompt.y));
+        let status = status.inner(Margin { horizontal: 2, vertical: 0 });
+        Paragraph::new(self.status()).render(status, frame.buffer_mut());
+    }
+}
+
+// ------------------------------------------------------------------ main loop
+type Term = Terminal<CrosstermBackend<Stdout>>;
+
+fn new_term(rows: u16) -> Result<Term> {
+    Ok(Terminal::with_options(CrosstermBackend::new(std::io::stdout()), TerminalOptions { viewport: Viewport::Inline(rows) })?)
+}
+
+/// Move the cursor to the last row first, so the input box sits at the bottom of the terminal from the start
+/// (as Claude Code does) and the transcript is inserted above it, instead of following the shell's last line.
+fn to_bottom() {
+    use std::io::Write;
+    if let (Ok((_, y)), Ok((_, h))) = (crossterm::cursor::position(), crossterm::terminal::size()) {
+        let n = h.saturating_sub(1).saturating_sub(y);
+        let mut o = std::io::stdout();
+        let _ = write!(o, "{}", "\r\n".repeat(n as usize));
+        let _ = o.flush();
+    }
+}
+
+fn flush_out(term: &mut Term, app: &mut App) -> Result<()> {
+    let w = term.size()?.width as usize;
+    for spans in std::mem::take(&mut app.out) {
+        if spans.len() == 1 && spans[0].content == "\x00clear" {
+            term.clear()?;
+            continue;
+        }
+        let rows = wrap(&spans, w);
+        term.insert_before(rows.len() as u16, |buf| {
+            for (i, r) in rows.iter().enumerate() {
+                let area = ratatui::layout::Rect { y: buf.area.y + i as u16, height: 1, ..buf.area };
+                r.clone().render(area, buf);
+            }
+            // insert_before writes every cell, including the one hidden behind a double-width character
+            // (normally " "), which would put a space after each CJK character. An empty symbol prints
+            // nothing, and the terminal cursor has already advanced two cells.
+            let n = buf.content.len();
+            let mut i = 0;
+            while i < n {
+                if buf.content[i].symbol().width() == 2 && i + 1 < n {
+                    buf.content[i + 1].set_symbol("");
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        })?;
+    }
+    Ok(())
+}
+
+pub fn run(socket: Option<PathBuf>) -> Result<()> {
+    let (tx, rx): (Sender<Ev>, Receiver<Ev>) = channel();
+    let mut app = App::new(tx.clone());
+    // engine: shared daemon or a private child (its stderr goes to a log, not over the UI)
+    let log = store::home().join("run").join(format!("engine-{}.log", std::process::id()));
+    {
+        let tx = tx.clone();
+        let log = log.clone();
+        let _ = std::fs::create_dir_all(log.parent().unwrap());
+        std::thread::spawn(move || {
+            let _ = tx.send(Ev::EngineReady(Engine::open_logged(socket.as_deref(), Some(&log))));
+        });
+    }
+    enable_raw_mode()?;
+    to_bottom();
+    let mut term = match execute!(std::io::stdout(), EnableBracketedPaste).map_err(anyhow::Error::from).and_then(|_| {
+        new_term(app.view_rows())
+    }) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+            let _ = disable_raw_mode();
+            return Err(e.context("terminal setup (lzllm needs an interactive terminal; use `lzllm run` for pipes)"));
+        }
+    };
+    let mut rows = app.view_rows();
+    let res = (|| -> Result<()> {
+        app.print(vec![Span::raw("lzllm").bold(), dim(format!(" lossless-compressed LLM runtime — {}", store::home().display()))]);
+        app.print(vec![dim(format!("{} sources, {} compressed models. /help for commands, Tab completes, Esc stops generation, Ctrl+D quits.",
+                                   app.source_names.len(), app.model_names.len()))]);
+        loop {
+            flush_out(&mut term, &mut app)?;
+            if app.view_rows() != rows {
+                // the GPU count is known: rebuild the viewport with one status row per GPU, from its top row
+                term.clear()?;
+                let top = term.get_frame().area().y;
+                term.set_cursor_position(Position::new(0, top))?;
+                rows = app.view_rows();
+                term = new_term(rows)?;
+            }
+            term.draw(|f| app.draw(f))?;
+            if app.quit {
+                break;
+            }
+            // Keys are read on this thread: the inline viewport asks the terminal for the cursor position
+            // (CSI 6n) while it inserts lines, and a reader thread blocked in event::read() would swallow
+            // the reply. Engine events arrive on the channel; poll both, shortly while something streams.
+            let mut evs: Vec<Ev> = Vec::new();
+            let wait = Duration::from_millis(if app.jobs.is_empty() { 100 } else { 10 });
+            if event::poll(wait)? {
+                evs.push(Ev::Term(event::read()?));
+                while evs.len() < 256 && event::poll(Duration::ZERO)? {
+                    evs.push(Ev::Term(event::read()?));
+                }
+            }
+            while evs.len() < 512 {
+                match rx.try_recv() {
+                    Ok(e) => evs.push(e),
+                    Err(_) => break,
+                }
+            }
+            if evs.is_empty() {
+                continue;
+            }
+            let width = term.size()?.width as usize;
+            for e in evs {
+                match e {
+                    Ev::Term(Event::Key(k)) if k.kind != KeyEventKind::Release => app.on_key(k),
+                    Ev::Term(Event::Paste(s)) => app.insert(&s.replace(['\r', '\n'], " ")),
+                    Ev::Term(Event::Resize(..)) => term.autoresize()?,
+                    Ev::Term(_) => {}
+                    Ev::Eng(id, v) => app.on_engine(id, v, width),
+                    Ev::EngineReady(Ok(e)) => {
+                        let e = Arc::new(e);
+                        app.engine = Some(e.clone());
+                        if let Ok(g) = e.call("gpus", json!({})) {
+                            app.print_gpus(&g);
+                            let devs = gpustat::devs(&g);
+                            app.gpu_devs = Some(devs.clone());
+                            if !devs.is_empty() {
+                                let tx = tx.clone();
+                                std::thread::spawn(move || loop {
+                                    if tx.send(Ev::GpuLoad(gpustat::sample(&devs))).is_err() {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_secs(1));
+                                });
+                            }
+                        }
+                    }
+                    Ev::GpuLoad(l) => app.gpu_load = l,
+                    Ev::EngineReady(Err(e)) => {
+                        app.print(err_line(format!("engine: {e:#}")));
+                        app.engine_err = Some(format!("{e:#}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    // leave the transcript in the scrollback; wipe only our rows and put the shell prompt there
+    let _ = term.draw(|f| {
+        let a = f.area();
+        ratatui::widgets::Clear.render(a, f.buffer_mut());
+    });
+    let vp = term.get_frame().area();
+    let _ = term.set_cursor_position(Position::new(0, vp.y));
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = disable_raw_mode();
+    let clean = res.is_ok() && app.engine_err.is_none();
+    drop(app); // drops the engine: a private daemon exits with us
+    if clean {
+        let _ = std::fs::remove_file(&log); // keep the engine log only when something went wrong
+    }
+    res
+}

@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>lzllm — 無損失圧縮 LLM ランタイム（Bit-Exact BF16）</title>
+  <meta name="description" content="Lossless BF16 LLM runtime (ZN4-RS / EH v2). Compress full models directly in VRAM and run faster without quantization loss." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- ======================================================================
+       HEADER
+       ====================================================================== -->
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a href="#top" class="brand" aria-label="lzllm">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="20" height="20" rx="5" stroke="#b4befe" stroke-width="1.4" />
+          <circle cx="8" cy="8" r="1.8" fill="#89dceb" />
+          <circle cx="12" cy="8" r="1.8" fill="#cba6f7" />
+          <circle cx="16" cy="8" r="1.8" fill="#89dceb" />
+          <circle cx="8" cy="12" r="1.8" fill="#cba6f7" />
+          <circle cx="12" cy="12" r="2.1" fill="#f5c2e7" />
+          <circle cx="16" cy="12" r="1.8" fill="#cba6f7" />
+          <circle cx="8" cy="16" r="1.8" fill="#89dceb" />
+          <circle cx="12" cy="16" r="1.8" fill="#cba6f7" />
+          <circle cx="16" cy="16" r="1.8" fill="#a6e3a1" />
+        </svg>
+        <span>lzllm</span>
+      </a>
+
+      <div class="nav-right">
+        <nav class="nav-links" aria-label="Navigation">
+          <a href="#about" data-i18n="nav_about">概要</a>
+          <a href="#install" data-i18n="nav_install">インストール</a>
+          <a href="#usage" data-i18n="nav_usage">使い方</a>
+          <a href="#benchmarks" data-i18n="nav_benchmarks">性能比較</a>
+          <a href="#models" data-i18n="nav_models">対応モデル</a>
+        </nav>
+
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button type="button" class="lang-btn is-active" data-lang-btn="ja">JP</button>
+          <button type="button" class="lang-btn" data-lang-btn="en">EN</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- ====================================================================
+         HERO + 2D QUANTUM-DOT TUI WINDOW
+         ==================================================================== -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-head">
+          <h1 data-i18n="hero_h1">フルモデルを、1ビットも削らず圧縮・推論。</h1>
+          <p class="hero-lead" data-i18n-html="hero_lead">
+            <strong>lzllm</strong> は BF16 の重みを<strong>無損失のまま圧縮して VRAM に常駐させ、その形式のまま推論する</strong> LLM ランタイムです。
+          </p>
+          <div class="hero-actions">
+            <a href="#install" class="btn btn-primary" data-i18n="hero_cta_install">インストールガイド</a>
+            <a href="#benchmarks" class="btn btn-secondary" data-i18n="hero_cta_bench">性能比較を見る</a>
+          </div>
+          <div class="hero-meta">
+            <span data-i18n-html="hero_meta_err">精度誤差 <strong>Δ = 0.000000（ビット完全一致）</strong></span>
+            <span data-i18n-html="hero_meta_dec">デコード <strong>最大 2.05×（オフロード時 2.65×）</strong></span>
+            <span data-i18n-html="hero_meta_gpu">GPU <strong>AMD ROCm &amp; NVIDIA CUDA</strong></span>
+          </div>
+        </div>
+
+        <!-- 2D Quantum-Dot Interactive Terminal (Catppuccin Mocha palette, ZN4-RS) -->
+        <div class="spf-window" aria-label="2D Quantum-Dot Lossless Compression">
+          <div class="spf-titlebar">
+            <div class="spf-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+
+            <div class="control-group" role="group" aria-label="2D Dot Pattern">
+              <button type="button" class="pill-btn is-active" data-tui-pattern="braille" data-i18n="tui_tab_braille">Braille 折畳</button>
+              <button type="button" class="pill-btn" data-tui-pattern="glyph" data-i18n="tui_tab_glyph">記号グリフ (·∘•◉✦)</button>
+              <button type="button" class="pill-btn" data-tui-pattern="inline" data-i18n="tui_tab_inline">インライン</button>
+            </div>
+
+            <span class="spf-badge">ZN4-RS (1.30×)</span>
+          </div>
+
+          <div class="tui-stage">
+            <pre id="tui-dot-screen" class="tui-pre" data-palette="quantum" aria-live="off"></pre>
+          </div>
+
+          <div class="spf-statusbar">
+            <span class="spf-status-note">BIT-EXACT BF16 · 0 BITS LOST</span>
+
+            <div class="control-group">
+              <label class="slider-wrap" for="tui-compression-slider">
+                <span data-i18n="tui_slider_label">圧縮率</span>
+                <input id="tui-compression-slider" class="quantum-slider" type="range" min="0" max="100" value="0" />
+              </label>
+              <button type="button" id="tui-toggle-play" class="pill-btn" data-i18n="tui_pause">❚❚ 一時停止</button>
+            </div>
+          </div>
+
+          <div class="dot-legend">
+            <span class="legend-item"><span class="swatch sky"></span><span data-i18n-html="tui_legend_sm"><code>sm</code> 符号＋仮数 (8bit そのまま保持)</span></span>
+            <span class="legend-item"><span class="swatch mauve"></span><span data-i18n-html="tui_legend_nib"><code>nib</code> 指数部 (4bit 高密度化)</span></span>
+            <span class="legend-item"><span class="swatch pink"></span><span data-i18n-html="tui_legend_csr"><code>CSR Escape</code> 外れ値指数 (100% 無欠損保存)</span></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         01. WHAT IS LZLLM
+         ==================================================================== -->
+    <section class="section" id="about">
+      <div class="container">
+        <span class="section-kicker">01 · Overview</span>
+        <h2 data-i18n="about_h2">lzllm とは？</h2>
+        <p class="section-desc" data-i18n-html="about_desc">
+          通常の量子化（INT4 / INT8 など）は重みの情報を間引いてモデルサイズを縮めるため、わずかな精度劣化や外れ値の丸めが発生します。
+          <code>lzllm</code> は BF16 モデルの指数部の偏りだけを利用し、<strong>元の重みとビット単位で完全一致する無損失圧縮</strong>のまま GPU 上で直接推論を行います。
+        </p>
+
+        <div class="grid-3">
+          <div class="card">
+            <span class="card-badge">BIT-EXACT LOSSLESS</span>
+            <h3 data-i18n="about_c1_h3">量子化なし・劣化ゼロ</h3>
+            <p data-i18n-html="about_c1_p">
+              伸長した重みは元の BF16 とビット単位で完全一致。非融合経路では Hugging Face <code>transformers</code> と貪欲デコード出力が1文字も違わず一致します。
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge mauve">ZN4-RS &amp; EH v2</span>
+            <h3 data-i18n="about_c2_h3">用途で選べる 2 つの圧縮形式</h3>
+            <p data-i18n-html="about_c2_p">
+              速度重視の <code>ZN4-RS</code>（約 1.30×、16×256 タイル配置）と、容量重視の <code>EH v2</code>（約 1.43×、正準ハフマン符号）を用意。混合の <code>balanced</code> にも対応。
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge green">DISK = VRAM FORMAT</span>
+            <h3 data-i18n="about_c3_h3">変換ゼロで即ロード</h3>
+            <p data-i18n="about_c3_p">
+              ディスク上の safetensors と VRAM 上のメモリ配置が同一のためロード時の再変換が不要。複数 GPU への自動分割やホストメモリへのオフロードにも対応します。
+            </p>
+          </div>
+        </div>
+
+        <!-- Large Timeline: Why decompression makes decode faster -->
+        <div class="why-box">
+          <h3 data-i18n="why_h3">なぜ伸長処理が増えてもトークン出力が速くなるのか？</h3>
+          <p data-i18n-html="why_p">
+            LLM のトークン生成（Decode）は <strong>VRAM 帯域が 100% ボトルネック</strong>で、GPU 演算コアの 90% 以上はデータ待ちで遊んでいます。
+            <code>lzllm</code> はその空きコアの中で軽量な ZN4-RS 伸長を並列実行するため計算律速にならず、VRAM から読み込むバイト数が減った分だけ出力が高速化します。
+          </p>
+          <div class="tl-item">
+            <div class="tl-head">
+              <span class="tl-label" data-i18n="why_base_label">非圧縮 BF16（16.6 GiB）</span>
+              <span class="tl-ms" data-i18n="why_base_ms">約 35 ms / tok</span>
+            </div>
+            <div class="tl-track">
+              <div class="tl-mem base" data-i18n="why_base_mem">VRAM 読み込み 16.6 GiB（帯域 100% 飽和・ボトルネック）</div>
+              <div class="tl-comp base" data-i18n="why_base_comp">演算</div>
+              <span class="tl-note" data-i18n="why_base_note">← 演算コアの 90% 以上がデータ到着待ち（アイドル）</span>
+            </div>
+          </div>
+          <div class="tl-item">
+            <div class="tl-head">
+              <span class="tl-label accent" data-i18n="why_lz_label">ZN4-RS（14.2 GiB）</span>
+              <span class="tl-ms" data-i18n-html="why_lz_ms"><strong>約 19 ms / tok（最大 2.05×）</strong></span>
+            </div>
+            <div class="tl-track">
+              <div class="tl-mem lz" data-i18n="why_lz_mem">圧縮データ読込（-23% + タイル最適化）</div>
+              <div class="tl-comp lz" data-i18n="why_lz_comp">オンザフライ伸長 + 融合 GEMV（空きコアで隠蔽）</div>
+              <div class="tl-saved" data-i18n="why_lz_saved">待ち時間短縮 → 最大 2.05× 高速化</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         02. INSTALLATION
+         ==================================================================== -->
+    <section class="section" id="install">
+      <div class="container">
+        <span class="section-kicker">02 · Installation</span>
+        <h2 data-i18n="install_h2">インストール</h2>
+        <p class="section-desc" data-i18n-html="install_desc">
+          Python 環境の管理には <code>uv</code> を使用します。AMD（ROCm）と NVIDIA（CUDA）の両方に対応し、より軽快な Rust 製 CLI / インライン TUI もビルドできます。
+        </p>
+
+        <div class="code-panel">
+          <div class="code-header">
+            <div class="control-group" role="group" aria-label="GPU Backend">
+              <button type="button" class="pill-btn is-active" data-install-tab="rocm">AMD (ROCm 7.2)</button>
+              <button type="button" class="pill-btn" data-install-tab="cuda">NVIDIA (CUDA)</button>
+              <button type="button" class="pill-btn" data-install-tab="rust">Rust CLI / TUI</button>
+            </div>
+            <button type="button" id="install-copy-btn" class="pill-btn" data-i18n="install_copy">コピー</button>
+          </div>
+
+          <!-- ROCm -->
+          <div class="code-pane is-active" data-install-pane="rocm">
+            <pre class="code-body" data-i18n-html="install_code_rocm"><span class="c-dim"># 1. 依存パッケージを導入（初回のみ・AMD ROCm 7.2）</span>
+<span class="c-prompt">$</span> uv sync <span class="c-flag">--extra rocm</span>
+
+<span class="c-dim"># 2. 合成重みでカーネルのビット一致を確認（モデル不要）</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+
+<span class="c-dim"># 3. 対話 TUI を起動</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm</pre>
+          </div>
+
+          <!-- CUDA -->
+          <div class="code-pane" data-install-pane="cuda">
+            <pre class="code-body" data-i18n-html="install_code_cuda"><span class="c-dim"># 1. 依存パッケージを導入（Ampere sm_80 以降の NVIDIA GPU が必須）</span>
+<span class="c-prompt">$</span> uv sync <span class="c-flag">--extra cuda</span>
+<span class="c-dim"># ※ R580 未満のドライバでは pyproject.toml の pytorch-cuda URL を cu126 に変更して uv lock</span>
+
+<span class="c-dim"># 2. カーネル検証と GPU ごとの自動チューニング（~/.lzllm/tuning.json に保存）</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+<span class="c-prompt">$</span> .venv/bin/lzllm tune
+
+<span class="c-dim"># 3. 対話 TUI を起動</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm</pre>
+          </div>
+
+          <!-- Rust Frontend -->
+          <div class="code-pane" data-install-pane="rust">
+            <pre class="code-body" data-i18n-html="install_code_rust"><span class="c-dim"># Rust 製フロントエンドをビルド（画面を占有しないインライン TUI・高速な list 等）</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span>
+<span class="c-dim"># -> rust/target/release/lzllm</span>
+
+<span class="c-dim"># エンジンデーモンを常駐させて使う場合（gpus / plan が約 0.1 秒）</span>
+<span class="c-prompt">$</span> .venv/bin/lzllm serve &amp;
+<span class="c-prompt">$</span> ./rust/target/release/lzllm</pre>
+          </div>
+        </div>
+
+        <p class="footnote" data-i18n-html="install_note">
+          データ保存先は <code>$LZLLM_HOME</code>（既定 <code>~/.lzllm</code>）。VRAM 利用上限は既定 85%（<code>LZLLM_GPU_MEM_FRACTION</code> で変更可能、画面出力なしのサーバーでは <code>0.95</code> 程度まで引き上げ可能）。
+        </p>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         03. USAGE GUIDE
+         ==================================================================== -->
+    <section class="section" id="usage">
+      <div class="container">
+        <span class="section-kicker">03 · Usage Guide</span>
+        <h2 data-i18n="usage_h2">使い方ガイド</h2>
+        <p class="section-desc" data-i18n-html="usage_desc">
+          <code>lzllm</code> を引数なしで起動すると対話 TUI が開きます。通常の文章はロード中のモデルへ送信され、<code>/</code> で始まる行がコマンド（<code>/help</code>）として実行されます。
+        </p>
+
+        <!-- TUI Highlights (Rust Inline TUI & Python TUI) -->
+        <div class="grid-2" style="margin-bottom: 18px;">
+          <div class="card">
+            <span class="card-badge mauve">RUST INLINE TUI</span>
+            <h3 data-i18n="usage_tui_rust_h3">画面を占有しないインライン TUI</h3>
+            <p data-i18n-html="usage_tui_rust_p">
+              会話ログは端末本来のスクロールバックへ流れ、終了後も検索・コピーが可能。画面下部 7 行（進捗／回答行・角丸入力枠・GPU 負荷＆ステータス行）だけを再描画します。<code>Ctrl+A/E/U/K/W</code> 編集・貼り付け対応。
+            </p>
+          </div>
+          <div class="card">
+            <span class="card-badge green">BYTE-FOR-BYTE EXPORT &amp; SAFE RM</span>
+            <h3 data-i18n="usage_tui_exp_h3">元チェックポイントの完全復元と安全な削除</h3>
+            <p data-i18n-html="usage_tui_exp_p">
+              <code>/export --check</code> で圧縮モデルから元 safetensors をバイト単位で再構築し SHA-256 を検証可能。<code>/rm</code> は復元可能なソースのみ安全に削除し、ディスク容量を節約できます。
+            </p>
+          </div>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-header">
+            <span style="font-family: var(--font-mono); font-size: 0.78rem; color: var(--subtext0);" data-i18n="usage_wf_title">基本ワークフロー（TUI）</span>
+            <span style="font-family: var(--font-mono); font-size: 0.74rem; color: var(--overlay0);" data-i18n="usage_wf_keys">Tab / →: 補完 · ↑↓: 履歴 · Esc / Ctrl+C: 停止 · Ctrl+D: 終了</span>
+          </div>
+          <pre class="code-body" data-i18n-html="usage_wf_code"><span class="c-prompt">&gt;</span> /pull Qwen/Qwen3-8B
+  <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
+<span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B
+<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-8B <span class="c-flag">speed</span>          <span class="c-dim"># speed (ZN4-RS) | balanced --budget GiB | capacity (EH v2) | none</span>
+<span class="c-prompt">&gt;</span> /export Qwen--Qwen3-8B-speed <span class="c-flag">--check</span>    <span class="c-dim"># SHA-256 で元チェックポイントとのバイト完全一致を検証</span>
+  <span class="c-ok">✓ identical to the source (sha256 verified)</span>
+<span class="c-prompt">&gt;</span> /load Qwen--Qwen3-8B-speed <span class="c-flag">--gpus 1,0 --ctx 8192</span>
+  <span class="c-dim">cuda:1   36 layers + embed, head          14.9 / 20.4 GiB</span>
+  <span class="c-ok">✓ loaded Qwen--Qwen3-8B-speed (12s)</span>
+<span class="c-prompt">&gt;</span> /set template.enable_thinking <span class="c-flag">false</span>
+<span class="c-prompt">&gt;</span> 富士山の高さは？
+富士山の高さは約3,776メートルです。…
+<span class="c-dim">12 prompt tok @ 310 Tok/s · 45 tok @ </span><span class="c-sky">55.1 Tok/s</span></pre>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 18px;">
+          <!-- TUI Commands -->
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="usage_th_tui">TUI コマンド</th>
+                  <th data-i18n="usage_th_desc">内容</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>/list</code> / <code>/gpus</code> / <code>/help</code></td>
+                  <td data-i18n="usage_tui_4">ソース・圧縮済みモデル一覧、GPU・利用可能 VRAM、コマンド一覧を表示</td>
+                </tr>
+                <tr>
+                  <td><code>/pull &lt;org/name&gt;</code> / <code>/import &lt;dir&gt; [org/name]</code></td>
+                  <td data-i18n="usage_tui_1">Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完）</td>
+                </tr>
+                <tr>
+                  <td><code>/estimate &lt;src&gt;</code> / <code>/compress &lt;src&gt; [policy] [--budget GiB] [--name N]</code></td>
+                  <td data-i18n-html="usage_tui_2">各方式のサイズ見積もり・圧縮（<code>speed</code> / <code>balanced</code> / <code>capacity</code> / <code>none</code>）</td>
+                </tr>
+                <tr>
+                  <td><code>/export &lt;model&gt; [--check] [--out DIR]</code></td>
+                  <td data-i18n-html="usage_tui_export">元チェックポイントをバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証）</td>
+                </tr>
+                <tr>
+                  <td><code>/rm &lt;name&gt;... [-y] [--force]</code></td>
+                  <td data-i18n-html="usage_tui_rm">圧縮／ソースモデルを削除（復元不能なソースは <code>--force</code> なしでは保護）</td>
+                </tr>
+                <tr>
+                  <td><code>/plan</code> / <code>/load &lt;model&gt; [--gpus 1,0] [--ctx 8192] [--no-offload]</code> / <code>/unload</code></td>
+                  <td data-i18n-html="usage_tui_3">配置計画の確認・指定順での GPU ロード・アンロード</td>
+                </tr>
+                <tr>
+                  <td><code>/set [key] [value]</code> / <code>/reset</code> / <code>/clear</code> / <code>/quit</code></td>
+                  <td data-i18n-html="usage_tui_5"><code>temperature</code>・<code>max_tokens</code>・<code>top_p</code>・<code>top_k</code>・<code>seed</code>・<code>system</code>・<code>template.&lt;var&gt;</code> の設定、履歴消去、終了</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- CLI Subcommands -->
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="usage_th_cli">CLI サブコマンド</th>
+                  <th data-i18n="usage_th_use">用途</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>lzllm</code> / <code>lzllm tui</code> / <code>lzllm list</code> / <code>lzllm gpus</code></td>
+                  <td data-i18n="usage_cli_0">TUI 起動（既定）、モデル一覧（Rust 版はデーモン不要で約 10 ms）、GPU 確認</td>
+                </tr>
+                <tr>
+                  <td><code>lzllm pull</code> / <code>import</code> / <code>compress</code></td>
+                  <td data-i18n-html="usage_cli_prep">モデル取得・ローカル登録・無損失圧縮（<code>--policy</code> / <code>--budget-gb</code> / <code>--name</code>）</td>
+                </tr>
+                <tr>
+                  <td><code>lzllm export &lt;model&gt; [--out DIR] [--check]</code> / <code>lzllm rm &lt;name&gt;...</code></td>
+                  <td data-i18n="usage_cli_export">元 safetensors のバイト完全再構築・SHA-256 検証、モデル削除</td>
+                </tr>
+                <tr>
+                  <td><code>lzllm import-gguf &lt;file.gguf&gt; --hf &lt;repo|dir&gt;</code></td>
+                  <td data-i18n-html="usage_cli_gguf">llama.cpp の GGUF（llama 系・Q4_K / Q5_K / Q6_K / Q8_0）を登録し、そのまま実行（無損失圧縮の対象外）</td>
+                </tr>
+                <tr>
+                  <td><code>lzllm plan &lt;model&gt;</code> / <code>lzllm run &lt;model&gt; [--prompt "..."] [--seed N] [--template-var k=v]</code></td>
+                  <td data-i18n="usage_cli_1">GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行</td>
+                </tr>
+                <tr>
+                  <td><code>lzllm bench &lt;model&gt; [--gpus 0] [--ctx 4096]</code></td>
+                  <td data-i18n="usage_cli_2">Prefill / Decode（256 トークン連続）の実測ベンチマーク</td>
+                </tr>
+                <tr>
+                  <td><code>lzllm selftest [--gpus 0,1]</code> / <code>lzllm tune [--gpus 0] [--keys ...]</code></td>
+                  <td data-i18n="usage_cli_4">カーネルのビット一致検証（モデル不要）と GPU ごとの最適パラメータ探索</td>
+                </tr>
+                <tr>
+                  <td><code>lzllm serve [--socket PATH]</code> / <code>lzllm check-template [model...]</code></td>
+                  <td data-i18n-html="usage_cli_5">Rust フロントエンド用常駐デーモン起動、<code>transformers</code> とのテンプレート一致検証</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         04. PERFORMANCE BENCHMARKS
+         ==================================================================== -->
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <span class="section-kicker">04 · Benchmarks</span>
+        <h2 data-i18n="bench_h2">性能比較（実測値）</h2>
+        <p class="section-desc" data-i18n-html="bench_desc">
+          <code>lzllm bench</code> による AMD（ROCm 7.2）および NVIDIA（CUDA 13.4）実機での定量比較です。すべて元の BF16 重みとビット単位で無損失一致しています。
+        </p>
+
+        <!-- Unified Quantitative Model x GPU Comparison Table (2-Tier Headers: Size GiB & Decode Tok/s) -->
+        <div class="table-wrap bench-table-wrap">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th rowspan="2" data-i18n="bench_th_model">モデル（条件）</th>
+                <th rowspan="2" data-i18n="bench_th_gpu">GPU</th>
+                <th rowspan="2" data-i18n="bench_th_fmt">方式</th>
+                <th colspan="3" class="group-head group-size group-sep" data-i18n="bench_grp_size">モデルサイズ (GiB)</th>
+                <th colspan="3" class="group-head group-tok group-sep" data-i18n="bench_grp_tok">Decode (Tok/s)</th>
+              </tr>
+              <tr>
+                <th class="num group-sep" data-i18n="bench_th_raw">非圧縮</th>
+                <th class="num" data-i18n="bench_th_comp">圧縮後</th>
+                <th class="num" data-i18n="bench_th_ratio">倍率</th>
+                <th class="num group-sep" data-i18n="bench_th_raw">非圧縮</th>
+                <th class="num" data-i18n="bench_th_comp">圧縮後</th>
+                <th class="num" data-i18n="bench_th_ratio">倍率</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="section-row">
+                <td colspan="9" data-i18n="bench_sec_single">単一 GPU · 非圧縮 BF16 vs 圧縮 比較</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub">ctx 4096</span></td>
+                <td>AMD RX 7900 XTX</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">16.6</td>
+                <td class="num comp-val">14.2</td>
+                <td class="num"><span class="delta-badge fit">1.17×</span></td>
+                <td class="num raw-val group-sep">28.3</td>
+                <td class="num speed-val">57.9</td>
+                <td class="num"><span class="delta-badge up">2.05×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub">ctx 4096</span></td>
+                <td>AMD R9700</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">16.6</td>
+                <td class="num comp-val">14.2</td>
+                <td class="num"><span class="delta-badge fit">1.17×</span></td>
+                <td class="num raw-val group-sep">28.9</td>
+                <td class="num speed-val">48.6</td>
+                <td class="num"><span class="delta-badge up">1.68×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-4B</strong><span class="sub" data-i18n="bench_sub_off1024">ctx 1024 · オフロード</span></td>
+                <td>NVIDIA RTX 3070</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">7.5</td>
+                <td class="num comp-val">5.8</td>
+                <td class="num"><span class="delta-badge fit">1.29×</span></td>
+                <td class="num raw-val group-sep">8.9</td>
+                <td class="num speed-val">23.6</td>
+                <td class="num"><span class="delta-badge up">2.65×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-4B</strong><span class="sub" data-i18n="bench_sub_off4096">ctx 4096 · オフロード</span></td>
+                <td>NVIDIA RTX 3070</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">7.5</td>
+                <td class="num comp-val">5.8</td>
+                <td class="num"><span class="delta-badge fit">1.29×</span></td>
+                <td class="num raw-val group-sep">7.8</td>
+                <td class="num speed-val">16.8</td>
+                <td class="num"><span class="delta-badge up">2.15×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-0.6B</strong><span class="sub" data-i18n="bench_sub_tiny">超小型参考値</span></td>
+                <td>NVIDIA RTX 3070</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">1.4</td>
+                <td class="num comp-val">1.1</td>
+                <td class="num"><span class="delta-badge fit">1.24×</span></td>
+                <td class="num raw-val group-sep">117.5</td>
+                <td class="num speed-val">100.0</td>
+                <td class="num"><span class="delta-badge down">0.85×</span></td>
+              </tr>
+
+              <tr class="section-row">
+                <td colspan="9" data-i18n="bench_sec_more">追加アーキテクチャ · MoE 実モデル実測値（圧縮実行）</td>
+              </tr>
+              <tr>
+                <td><strong>OLMo-2-1B-Instruct</strong><span class="sub">16 layers · Dense</span></td>
+                <td>AMD R9700</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">—</td>
+                <td class="num"><span class="delta-badge fit">1.27×</span></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">62.4</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
+                <td><strong>Gemma-3-1B-it</strong><span class="sub">26 layers · Dense</span></td>
+                <td>AMD R9700</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">—</td>
+                <td class="num"><span class="delta-badge fit">1.25×</span></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">29.4</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-30B-A3B</strong><span class="sub">48 layers · MoE</span></td>
+                <td>R9700 + 7900 XTX</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">43.0</td>
+                <td class="num"><span class="delta-badge fit">1.33×</span></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">17.5</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-30B-A3B</strong><span class="sub">48 layers · MoE</span></td>
+                <td>R9700 + 7900 XTX</td>
+                <td><code>EH v2</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">40.0</td>
+                <td class="num"><span class="delta-badge fit">1.44×</span></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">17.5</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3.5-MoE (35B-A3B)</strong><span class="sub" data-i18n="bench_sub_q35_eh">Ornith-1.5 · 全40層 VRAM</span></td>
+                <td>R9700 + 7900 XTX</td>
+                <td><code>EH v2</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">—</td>
+                <td class="num raw-val">—</td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">15.1</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3.5-MoE (35B-A3B)</strong><span class="sub" data-i18n="bench_sub_q35_zn4">Ornith-1.5 · 4層オフロード</span></td>
+                <td>R9700 + 7900 XTX</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">—</td>
+                <td class="num raw-val">—</td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">12.9</td>
+                <td class="num raw-val">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Long-Context Quality Verification (PPL & KL Divergence) -->
+        <h3 class="bench-subhead">
+          <span data-i18n="bench_sub_t3">長文品質検証（WikiText-2 · 2,048 トークン）</span>
+          <span class="sub-note" data-i18n="bench_sub_t3_note">既定の融合カーネル実行で GPU 変更差（HF-B）と同水準を確認</span>
+        </h3>
+        <div class="table-wrap bench-table-wrap">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th data-i18n="bench_th_model2">モデル</th>
+                <th data-i18n="bench_th_cfg">実行構成</th>
+                <th class="num group-sep">PPL</th>
+                <th class="num" data-i18n="bench_th_kl">KL 平均 (nats)</th>
+                <th class="num" data-i18n="bench_th_top1">top-1 一致率</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Qwen3-8B</strong></td>
+                <td data-i18n="bench_ppl_hfa">HF BF16 基準（R9700）</td>
+                <td class="num group-sep">6.8693</td>
+                <td class="num">0</td>
+                <td class="num">100.00%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong></td>
+                <td data-i18n="bench_ppl_hfb">HF BF16 別GPU参考（RX 7900 XTX）</td>
+                <td class="num group-sep">6.8663</td>
+                <td class="num">6.40e-4</td>
+                <td class="num">98.88%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong></td>
+                <td><code>ZN4-RS</code>（R9700）</td>
+                <td class="num group-sep speed-val">6.8610</td>
+                <td class="num">8.11e-4</td>
+                <td class="num"><span class="delta-badge up">98.94%</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong></td>
+                <td><code>EH v2</code>（R9700）</td>
+                <td class="num group-sep speed-val">6.8636</td>
+                <td class="num">6.46e-4</td>
+                <td class="num"><span class="delta-badge up">98.83%</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3.5-MoE (35B-A3B)</strong></td>
+                <td data-i18n="bench_ppl_hfa">HF BF16 基準（R9700）</td>
+                <td class="num group-sep">4.9795</td>
+                <td class="num">0</td>
+                <td class="num">100.00%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3.5-MoE (35B-A3B)</strong></td>
+                <td data-i18n="bench_ppl_hfb">HF BF16 別GPU参考（RX 7900 XTX）</td>
+                <td class="num group-sep">4.9997</td>
+                <td class="num">1.34e-2</td>
+                <td class="num">95.76%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3.5-MoE (35B-A3B)</strong></td>
+                <td data-i18n-html="bench_ppl_q35_zn4"><code>ZN4-RS</code>（2 GPU · オフロード）</td>
+                <td class="num group-sep speed-val">4.9780</td>
+                <td class="num">1.37e-2</td>
+                <td class="num"><span class="delta-badge up">96.37%</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3.5-MoE (35B-A3B)</strong></td>
+                <td data-i18n-html="bench_ppl_q35_eh"><code>EH v2</code>（2 GPU · 全層 VRAM）</td>
+                <td class="num group-sep speed-val">4.9672</td>
+                <td class="num">1.35e-2</td>
+                <td class="num"><span class="delta-badge up">95.70%</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 18px;">
+          <!-- RX 7900 XTX -->
+          <div class="bench-card">
+            <div class="bench-head">
+              <h3>AMD RX 7900 XTX · Qwen3-8B (ctx 4096)</h3>
+              <span class="bench-pill" data-i18n="bench_pill_205">2.05× 高速化</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span>ZN4-RS (14.2 GiB)</span>
+                <strong>57.9 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill speed" style="width: 100%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span data-i18n="bench_raw_bf16_166">非圧縮 BF16（16.6 GiB）</span>
+                <strong>28.3 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill base" style="width: 49%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span>EH v2 (13.1 GiB)</span>
+                <strong>17.0 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill cap" style="width: 29%;"></div></div>
+            </div>
+          </div>
+
+          <!-- R9700 -->
+          <div class="bench-card">
+            <div class="bench-head">
+              <h3>AMD R9700 · Qwen3-8B (ctx 4096)</h3>
+              <span class="bench-pill" data-i18n="bench_pill_168">1.68× 高速化</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span>ZN4-RS (14.2 GiB)</span>
+                <strong>48.6 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill speed" style="width: 100%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span data-i18n="bench_raw_bf16_166">非圧縮 BF16（16.6 GiB）</span>
+                <strong>28.9 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill base" style="width: 59%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span>EH v2 (13.1 GiB)</span>
+                <strong>16.8 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill cap" style="width: 35%;"></div></div>
+            </div>
+          </div>
+
+          <!-- RTX 3070 -->
+          <div class="bench-card">
+            <div class="bench-head">
+              <h3 data-i18n="bench_rtx_title">NVIDIA RTX 3070 (8 GiB) · Qwen3-4B（ctx 1024 · オフロード込み）</h3>
+              <span class="bench-pill" data-i18n="bench_pill_265">2.65× 高速化</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span data-i18n="bench_rtx_zn4">ZN4-RS（5.8 GiB · 6層オフロード）</span>
+                <strong>23.6 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill speed" style="width: 100%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span data-i18n="bench_rtx_eh">EH v2（5.3 GiB · 3層オフロード）</span>
+                <strong>15.8 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill cap" style="width: 67%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta">
+                <span data-i18n="bench_rtx_raw">非圧縮 BF16（7.5 GiB · 14層オフロード）</span>
+                <strong>8.9 Tok/s</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill base" style="width: 38%;"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <p class="footnote" data-i18n-html="bench_note">
+          ※ サイズ倍率は表内の実測 VRAM（Embedding 層・KV キャッシュ等を含む総量）に対する比です（重み単体の ZN4-RS 圧縮率は Qwen3-8B で 1.30×）。Tok/s は GPU 単体・256 トークン連続デコード時の代表値（最大値）で、RX 7900 XTX は電力上限により温度で 49.2〜57.9 Tok/s の幅があります。非圧縮では R9700 1 枚に収まらない Qwen2.5-14B（ctx 16384）も ZN4-RS では単体稼働し 26.7 Tok/s（2 枚構成・ctx 8192 では 34.8 Tok/s）で動作します。プロンプト処理（Prefill）は伸長後に GEMM を行うため非圧縮比で約 0.6× となり、0.6B 級の極小モデルはカーネル起動コストが支配的になるため非圧縮の方が速くなります。
+        </p>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         05. SUPPORTED MODELS & LIMITATIONS
+         ==================================================================== -->
+    <section class="section" id="models">
+      <div class="container">
+        <span class="section-kicker">05 · Supported Models</span>
+        <h2 data-i18n="models_h2">対応モデルと制限事項</h2>
+        <p class="section-desc" data-i18n="models_desc">
+          主要な Dense モデルに加え、Qwen3-MoE / Qwen3.5-MoE（Gated DeltaNet + MoE）/ Mixtral の MoE モデル（BF16 重み）に対応しています。
+        </p>
+
+        <div class="grid-2" style="margin-bottom: 18px;">
+          <div class="card">
+            <span class="card-badge green">SUPPORTED ARCHITECTURES</span>
+            <h3 data-i18n="models_c1_h3">対応アーキテクチャ（Dense 8系統 + MoE 3系統）</h3>
+            <p data-i18n-html="models_c1_p">Dense モデルと MoE モデル（専門家ホストオフロード・grouped GEMV 対応）をロード・無損失圧縮できます。</p>
+            <div class="chip-list">
+              <span class="chip ok">Qwen3 / Qwen2</span>
+              <span class="chip ok">Llama</span>
+              <span class="chip ok">Mistral</span>
+              <span class="chip ok">Gemma 3</span>
+              <span class="chip ok">OLMo-2</span>
+              <span class="chip ok">Granite 3.x</span>
+              <span class="chip ok">SmolLM3</span>
+              <span class="chip ok">Qwen3-MoE</span>
+              <span class="chip ok">Qwen3.5-MoE</span>
+              <span class="chip ok">Mixtral</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <span class="card-badge pink">VERIFIED REAL MODELS</span>
+            <h3 data-i18n="models_c2_h3">実モデルの重みで推論・一致検証済み</h3>
+            <p data-i18n-html="models_c2_p">実モデルの重みを用いて HF <code>transformers</code> とのビット一致（<code>FUSED_MAX_M=0</code>）・長文 PPL/KL・オフロードを検証済みです。</p>
+            <div class="chip-list">
+              <span class="chip">Qwen3-8B</span>
+              <span class="chip">Qwen3-4B</span>
+              <span class="chip">Qwen3-0.6B</span>
+              <span class="chip">Qwen2.5-14B</span>
+              <span class="chip">Qwen2.5-0.5B</span>
+              <span class="chip">Gemma-3-1B-it</span>
+              <span class="chip">OLMo-2-1B-Instruct</span>
+              <span class="chip">Qwen3-30B-A3B</span>
+              <span class="chip">Qwen3.5-MoE (35B-A3B)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <span class="card-badge mauve">SYNTHETIC &amp; RUST TEMPLATE TESTS</span>
+            <h3 data-i18n="models_c3_h3">全アーキテクチャ単体テスト &amp; テンプレート一致</h3>
+            <p data-i18n-html="models_c3_p">
+              小型モデルによる HF ビット一致テスト（9 構成・計 87 項目：Llama・Qwen3・Granite・SmolLM3・OLMo-2・Qwen3-MoE・Mixtral・Gemma 3）を通過。Rust フロントエンドのテンプレート展開も 17 構成で <code>transformers</code> と完全一致しています。
+            </p>
+          </div>
+
+          <div class="card">
+            <span class="card-badge">REQUIREMENTS &amp; CURRENT LIMITS</span>
+            <h3 data-i18n="models_c4_h3">動作要件・現在の制限</h3>
+            <ul class="plain-list">
+              <li data-i18n-html="models_lim_1"><strong>GPU 要件：</strong>AMD ROCm 7.2（gfx1100 / gfx1201 検証済）、または NVIDIA Ampere（sm_80）以降の BF16 対応 GPU</li>
+              <li data-i18n-html="models_lim_2"><strong>追加アーキテクチャ：</strong>Gemma 3 / OLMo-2 / Granite / SmolLM3 は融合 ops 未適用のため既存 4 系統より低速。Granite・SmolLM3・Mixtral・Gemma 3 (4B+) は小型モデルでの検証のみ</li>
+              <li data-i18n-html="models_lim_3"><strong>未対応・備考：</strong><code>llama3</code> / Gemma 3 linear 以外の RoPE スケーリング（YaRN 等）と API サーバーは未実装。Embedding 層は幅が 256 の倍数なら <code>ZN4-RS</code> で圧縮（それ以外は非圧縮）</li>
+              <li data-i18n-html="models_lim_4"><strong>GGUF（llama.cpp）：</strong>llama 系の Q4_K_M / Q5_K_M / Q6_K / Q8_0 を <code>lzllm import-gguf</code> で登録し、量子化済みのまま実行（無損失圧縮の対象外）。Llama 3.3 70B Q4_K_M が R9700 + RX 7900 XTX の VRAM に収まり 8.2 Tok/s</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong style="color: var(--text); font-family: var(--font-mono);">lzllm</strong>
+        — Lossless BF16 LLM Runtime (ZN4-RS / EH v2)
+      </div>
+      <div style="font-family: var(--font-mono); font-size: 0.76rem;">
+        0 BITS LOST · BIT-EXACT BF16 · CATPPUCCIN MOCHA THEME
+      </div>
+    </div>
+  </footer>
+
+  <script src="i18n.js" defer></script>
+  <script src="tui-dots.js" defer></script>
+</body>
+</html>

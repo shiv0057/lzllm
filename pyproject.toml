@@ -1,0 +1,51 @@
+[project]
+name = "lzllm"
+version = "0.1.0"
+description = "Lossless-compressed LLM runtime (ZN4-RS / EH formats) with a lightweight TUI"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12,<3.13"
+# GPU backend: pick exactly one extra
+#   AMD (ROCm 7.2):   uv sync --extra rocm
+#   NVIDIA (CUDA 13): uv sync --extra cuda      (Ampere / sm80 or newer: BF16 + tl.dot)
+dependencies = [
+    "numpy",
+    "safetensors",
+    "tokenizers",
+    "transformers>=5",
+    "huggingface_hub",
+    "jinja2",
+    "textual",
+    "msgpack",
+]
+
+[project.optional-dependencies]
+rocm = ["torch==2.14.1", "triton-rocm"]
+cuda = ["torch==2.14.1"]          # the CUDA wheel pulls triton~=3.8 (NVIDIA backend) from PyPI
+
+[project.scripts]
+lzllm = "lzllm.cli:main"
+
+[tool.uv]
+package = true
+conflicts = [[{ extra = "rocm" }, { extra = "cuda" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-rocm", extra = "rocm" },
+    { index = "pytorch-cuda", extra = "cuda" },
+]
+triton-rocm = { index = "pytorch-rocm", extra = "rocm" }
+
+[[tool.uv.index]]
+name = "pytorch-rocm"
+url = "https://download.pytorch.org/whl/rocm7.2"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu130"     # cu126 for drivers older than CUDA 13 (R580); cu132 also exists
+explicit = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

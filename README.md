@@ -1,0 +1,239 @@
+# lzllm
+
+**English** | [日本語](README.ja.md)
+
+**A lossless-compressed BF16 LLM runtime (ZN4-RS / EH v2) that keeps compressed weights directly in VRAM and decodes on the fly during inference.**
+
+With an interactive TUI and CLI, `lzllm` shrinks full BF16 models with **zero quantization loss** and speeds up memory-bandwidth-bound token generation (Decode) by up to **2.05×** over uncompressed BF16 (up to **2.65×** when reducing host offloading).
+
+---
+
+## Purpose
+
+Conventional INT4 / INT8 quantization reduces VRAM usage by discarding weight precision and clipping outliers. `lzllm` is designed to eliminate that tradeoff:
+
+* **100% Bit-Exact Lossless BF16:** Decompressed weights match original BF16 checkpoints bit-for-bit. Running `lzllm export --check` rebuilds the original safetensors files byte-for-byte and verifies their SHA-256 digests.
+* **Faster Than Uncompressed BF16:** Reading fewer bytes from VRAM and decoding on the fly inside fused Triton kernels yields higher token decode throughput than running uncompressed BF16 weights.
+* **Zero-Copy Loading & Smooth UX:** On-disk files share the exact memory layout used in VRAM, so loading requires no conversion. Supports both AMD (ROCm) and NVIDIA (CUDA), multi-GPU pipeline splitting, and pinned host-memory offloading.
+
+### Supported Models
+
+| Type | Supported Architectures | Real-Weight Verified |
+| :--- | :--- | :--- |
+| **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
+| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Mixtral | Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B) |
+| **GGUF** (llama.cpp, run as is) | Llama family · `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0` files) | Llama-3.2-1B-Instruct `Q4_K_M`, Llama-3.3-70B-Instruct `Q4_K_M` |
+
+> GGUF weights are already (lossily) quantized: `lzllm import-gguf` registers the file without copying it, the blocks are loaded zero-copy and unpacked inside the kernels, and the lossless invariants (`export --check`, bit-exact vs the BF16 checkpoint) do not apply. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and logits match `transformers` loading the same `.gguf` bit-for-bit ([spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)).
+>
+> Granite 3.x, SmolLM3, Mixtral, and Gemma 3 (4B+ multimodal) are verified against Hugging Face `transformers` on synthetic models. RoPE scaling supports `llama3` and Gemma 3 `linear` (YaRN and an OpenAI-compatible API server are not yet implemented).
+
+---
+
+## How It Works
+
+### 1. Lossless BF16 Weight Formats (`ZN4-RS` / `EH v2`)
+
+In BF16 weights (16 bits = 1 sign + 8 exponent + 7 mantissa), exponents within each row cluster tightly in a narrow range. `lzllm` keeps **`sm` (sign 1 + mantissa 7 = 8 bits) completely untouched** and losslessly compresses only the exponents:
+
+* **`ZN4-RS` (speed-oriented · `--policy speed`, ~1.30× weight compression)**
+  Stores exponent offsets from a per-row base `rbase` as 4-bit nibbles (`nib`), while any outlier exponents outside the 15-value window are stored losslessly in a CSR escape table (`ecol` / `eexp`). Weights live in contiguous `16×256` tiles (`layout: "t16"`) with escape prefetching for high-throughput fused GEMV.
+* **`EH v2` (capacity-oriented · `--policy capacity`, ~1.43× weight compression)**
+  Entropy-codes exponents with length-limited canonical Huffman coding (max 12 bits) split into 32 parallel bitstreams per row for parallel GPU decoding.
+* **Balanced Policy (`--policy balanced --budget-gb <GiB>`)**
+  Assigns `EH v2` to the highest-savings tensors until the target VRAM budget is met, keeping the remaining linear layers in `ZN4-RS` (embedding layers remain uncompressed).
+
+### 2. Why Decode Gets Faster Despite Added Decompression
+
+Single-batch LLM token generation (Decode) must stream every layer's weights from VRAM for every token, making **VRAM memory bandwidth a 100% bottleneck** while over 90% of GPU compute cores sit idle waiting for data.
+
+`lzllm` runs lightweight `ZN4-RS` bit-decoding **in parallel inside those otherwise idle compute cores**. Because compute never becomes the bottleneck, decompression latency is hidden behind memory reads, and reducing transferred bytes (while reaching ~87% of theoretical VRAM bandwidth via tiled fused kernels) directly speeds up token output:
+
+```text
+Uncompressed BF16 (16.6 GiB): [████████████████████ VRAM Read (Bottleneck) ████████████████████] ~35 ms/tok
+                              [▓ Compute] ← 90%+ of GPU compute cores sit idle waiting for VRAM
+
+ZN4-RS            (14.2 GiB): [███████████ Compressed Read (-23%) ███████████]                   ~19 ms/tok
+                              [▓▓ On-the-fly Decode + Fused GEMV ▓▓] ← hidden in idle cores (up to 2.05×)
+```
+
+---
+
+## Installation
+
+Python dependencies are managed with [`uv`](https://docs.astral.sh/uv/).
+
+### Requirements
+
+* **AMD GPU:** ROCm 7.2 (verified on RX 7900 XTX `gfx1100` and Radeon AI PRO R9700 `gfx1201`)
+* **NVIDIA GPU:** Ampere or newer (`sm_80+`, required for BF16 `tl.dot`; verified on RTX 3070 `sm_86`)
+
+### 1. Install the Python Runtime
+
+**AMD (ROCm 7.2):**
+
+```bash
+uv sync --extra rocm
+.venv/bin/lzllm selftest   # Verify bit-exact kernel correctness (no model files needed)
+.venv/bin/lzllm            # Launch interactive TUI
+```
+
+**NVIDIA (CUDA):**
+
+```bash
+uv sync --extra cuda
+.venv/bin/lzllm selftest   # Verify bit-exact kernel correctness
+.venv/bin/lzllm tune       # Auto-tune kernel configs per GPU (-> ~/.lzllm/tuning.json)
+.venv/bin/lzllm            # Launch interactive TUI
+```
+
+> On NVIDIA drivers older than R580 (no CUDA 13 support), switch the `pytorch-cuda` URL in `pyproject.toml` to `cu126`, then run `uv lock && uv sync --extra cuda`.
+
+### 2. Rust CLI & Inline TUI (Optional)
+
+A fast Rust frontend whose inline TUI prints transcripts into your terminal's native scrollback (preserving scroll, search, and copy after exit) while redrawing only the bottom 7 rows (live progress/output, rounded input box, live GPU load & status).
+
+```bash
+cd rust && cargo build --release   # -> rust/target/release/lzllm
+.venv/bin/lzllm serve &            # Optional background engine daemon (~0.1s gpus/plan)
+./rust/target/release/lzllm        # Launch inline TUI
+```
+
+### Key Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `LZLLM_HOME` | `~/.lzllm` | Storage root for downloaded (`hf/`) and compressed (`models/`) models |
+| `LZLLM_GPU_MEM_FRACTION` | `0.85` | Usable VRAM fraction per GPU (can raise to `0.95` on headless servers) |
+| `LZLLM_FUSED_MAX_M` | `8` | Set to `0` (with `LZLLM_FUSED_OPS=0`) to disable fused paths for bit-exact HF parity checks |
+| `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
+
+---
+
+## Usage
+
+### Basic Workflow (TUI)
+
+Run `lzllm` with no arguments to open the interactive TUI. Plain text goes to the loaded model; lines starting with `/` run commands (`Tab / →` completes, `↑↓` walks history, `Esc / Ctrl+C` stops generation, `Ctrl+D` exits).
+
+```text
+> /pull Qwen/Qwen3-8B
+  ━━━━━━━━━━━━━━━━━━──────────  64%  9.80 GiB / 15.26 GiB  412 MiB/s
+> /estimate Qwen--Qwen3-8B
+> /compress Qwen--Qwen3-8B speed          # speed (ZN4-RS) | balanced --budget GiB | capacity (EH v2) | none
+> /export Qwen--Qwen3-8B-speed --check    # Verify byte-for-byte SHA-256 match with source checkpoint
+  ✓ identical to the source (sha256 verified)
+> /load Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192
+  cuda:1   36 layers + embed, head          14.9 / 20.4 GiB
+  ✓ loaded Qwen--Qwen3-8B-speed (12s)
+> /set template.enable_thinking false
+> How tall is Mount Fuji?
+Mount Fuji is approximately 3,776 meters tall...
+12 prompt tok @ 310 Tok/s · 45 tok @ 55.1 Tok/s
+```
+
+### TUI Commands
+
+| Command | Description |
+| :--- | :--- |
+| `/list` / `/gpus` / `/help` | List source & compressed models, inspect GPUs / usable VRAM, or show help |
+| `/pull <org/name>` / `/import <dir> [org/name]` | Download from Hugging Face or register a local directory |
+| `/estimate <src>` / `/compress <src> [policy] [--budget GiB] [--name N]` | Estimate compressed sizes or compress (`speed` / `balanced` / `capacity` / `none`) |
+| `/export <model> [--check] [--out DIR]` | Rebuild source safetensors byte-for-byte (`--check` verifies SHA-256 without writing) |
+| `/rm <name>... [-y] [--force]` | Delete compressed or source models (protects non-restorable sources unless `--force`) |
+| `/plan` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | Inspect placement plan, load GPUs in fill order, or unload |
+| `/set [key] [value]` / `/reset` / `/clear` / `/quit` | Configure `temperature`, `max_tokens`, `top_p`, `top_k`, `seed`, `system`, `template.<var>`; reset/clear/quit |
+
+### CLI Subcommands
+
+```bash
+lzllm                                                      # Launch TUI (default)
+lzllm pull Qwen/Qwen3-8B                                   # Download model from Hugging Face
+lzllm import /path/to/model --repo Qwen/Qwen3-8B           # Register local model directory
+lzllm list                                                 # List source & compressed models
+lzllm compress Qwen--Qwen3-8B --policy speed               # speed | balanced --budget-gb X | capacity | none
+lzllm import-gguf model-Q4_K_M.gguf --hf unsloth/Llama-3.3-70B-Instruct   # Register a GGUF (config + tokenizer from --hf)
+lzllm export Qwen--Qwen3-8B-speed --check                  # Verify byte-for-byte match (--out to rebuild)
+lzllm rm <name>... [-y] [--force]                          # Safely remove models
+lzllm plan Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192      # Compute GPU placement & offload plan
+lzllm run Qwen--Qwen3-8B-speed --prompt "..." [--seed N]   # Interactive chat or one-shot prompt
+lzllm bench Qwen--Qwen3-8B-speed --gpus 0 --ctx 4096       # Prefill & 256-token decode benchmark
+lzllm selftest [--gpus 0,1]                                # Bit-exact kernel self-test
+lzllm tune [--gpus 0] [--keys zn4.m1 eh.m1]                # Per-GPU kernel auto-tuning
+lzllm serve [--socket PATH]                                # Engine daemon for the Rust frontend
+```
+
+---
+
+## Benchmarks
+
+All numbers are measured with `lzllm bench` (continuous 256-token decode). Units are unified to `GiB` and `Tok/s`.
+
+### 1. Single-GPU Comparison (Uncompressed BF16 vs `ZN4-RS`)
+
+| Model (Config) | GPU | Format | Raw (GiB) | Compressed (GiB) | Size Ratio | Raw (Tok/s) | Compressed (Tok/s) | Tok/s Ratio |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Qwen3-8B** (`ctx 4096`) | AMD RX 7900 XTX | `ZN4-RS` | 16.6 | **14.2** | 1.17× | 28.3 | **57.9** | **2.05×** |
+| **Qwen3-8B** (`ctx 4096`) | AMD R9700 | `ZN4-RS` | 16.6 | **14.2** | 1.17× | 28.9 | **48.6** | **1.68×** |
+| **Qwen3-4B** (`ctx 1024`, offload) | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 7.5 | **5.8** | 1.29× | 8.9 | **23.6** | **2.65×** |
+| **Qwen3-4B** (`ctx 4096`, offload) | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 7.5 | **5.8** | 1.29× | 7.8 | **16.8** | **2.15×** |
+| **Qwen3-0.6B** (tiny model ref.) | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 1.4 | **1.1** | 1.24× | 117.5 | 100.0 | 0.85× |
+
+* Size Ratio reflects total measured VRAM including uncompressed embeddings and KV cache (weights-only `ZN4-RS` compression ratio is `1.30×` on Qwen3-8B).
+* With `EH v2` (capacity-oriented), Qwen3-8B shrinks to `13.1 GiB` (`17.0 Tok/s` on RX 7900 XTX / `16.8 Tok/s` on R9700), and Qwen3-4B on RTX 3070 shrinks to `5.3 GiB` (3 offloaded layers, `15.8 Tok/s`, `1.78×`).
+* **Qwen2.5-14B** (`ctx 16384`), which overflows a single R9700 uncompressed, fits on one R9700 with `ZN4-RS` at `26.7 Tok/s` (`34.8 Tok/s` across 2 GPUs at `ctx 8192`).
+* Prefill runs decompress-then-GEMM (~`0.6×` raw). Tiny 0.6B models are kernel-launch-overhead bound rather than memory-bandwidth bound, so raw BF16 is faster at that scale.
+
+### 2. Additional Architectures & MoE Real-Model Results
+
+| Model (Config) | GPU | Format | Compressed (GiB) | Weight Ratio | Decode (Tok/s) | Prefill (Tok/s) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| **OLMo-2-1B-Instruct** (16L, Dense) | AMD R9700 | `ZN4-RS` | — | 1.27× | **62.4** | 15,362 |
+| **Gemma-3-1B-it** (26L, Dense) | AMD R9700 | `ZN4-RS` | — | 1.25× | **29.4** | 9,045 |
+| **Qwen3-30B-A3B** (48L, MoE) | R9700 + 7900 XTX | `ZN4-RS` | 43.0 | 1.33× | **17.5** | 344 |
+| **Qwen3-30B-A3B** (48L, MoE) | R9700 + 7900 XTX | `EH v2` | 40.0 | 1.44× | **17.5** | 335 |
+| **Qwen3.5-MoE (35B-A3B)** (40L VRAM, grouped) | R9700 + 7900 XTX | `EH v2` | — | — | **15.1** | 74 |
+| **Qwen3.5-MoE (35B-A3B)** (4L offload, grouped) | R9700 + 7900 XTX | `ZN4-RS` | — | — | **12.9** | 78 |
+
+> On Qwen3.5-MoE, grouping the 8 routed experts into a single grouped GEMV launch sped up decode by `1.93×` on `EH v2` (`7.85 → 15.1 Tok/s`) and `1.69×` on `ZN4-RS` (`7.63 → 12.9 Tok/s`).
+
+### 3. Long-Context Quality Verification (WikiText-2 · 2,048 Tokens)
+
+Even under default fused kernels, perplexity (PPL) and mean KL divergence stay on par with standard cross-GPU BF16 rounding variance (`HF-B`), confirming zero systematic quality loss. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and prefill logits match Hugging Face `transformers` bit-for-bit on the same GPU.
+
+| Model | Configuration | PPL | Mean KL (nats) | Top-1 Match |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen3-8B** | HF BF16 Baseline (R9700) | 6.8693 | 0 | 100.00% |
+| **Qwen3-8B** | HF BF16 Cross-GPU Ref (RX 7900 XTX) | 6.8663 | 6.40e-4 | 98.88% |
+| **Qwen3-8B** | `ZN4-RS` (R9700) | **6.8610** | 8.11e-4 | **98.94%** |
+| **Qwen3-8B** | `EH v2` (R9700) | **6.8636** | 6.46e-4 | **98.83%** |
+| **Qwen3.5-MoE (35B-A3B)** | HF BF16 Baseline (R9700) | 4.9795 | 0 | 100.00% |
+| **Qwen3.5-MoE (35B-A3B)** | HF BF16 Cross-GPU Ref (RX 7900 XTX) | 4.9997 | 1.34e-2 | 95.76% |
+| **Qwen3.5-MoE (35B-A3B)** | `ZN4-RS` (2 GPUs · offload) | **4.9780** | 1.37e-2 | **96.37%** |
+| **Qwen3.5-MoE (35B-A3B)** | `EH v2` (2 GPUs · all VRAM) | **4.9672** | 1.35e-2 | **95.70%** |
+
+---
+
+### 4. GGUF Models (llama.cpp k-quants, run as is)
+
+| Model (Config) | GPU | Format | Weights (GiB) | Load (s) | Decode (Tok/s) | Prefill (Tok/s) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| **Llama-3.3-70B-Instruct** (80L, `ctx 4096`, all VRAM) | R9700 + RX 7900 XTX | `GGUF Q4_K_M` | 39.6 | 41 | **8.2** | 157 |
+
+* Placement: 50 layers + embedding on R9700 (26.9 / 27.1 GiB), 30 layers + head on RX 7900 XTX (17.2 / 20.4 GiB); runs under `MemoryMax=18G`. Answers in Japanese and English and simple arithmetic (`17 × 23 = 391`) are correct; the TUI chats with it.
+* Prefill is the 734-token prompt (time to first token 4.7 s). Decode is a GEMV that unpacks the GGUF blocks in registers (~300–450 GB/s); prefill picks GEMV, a fused dequantize + `tl.dot` GEMM, or dequantize + BF16 GEMM per GPU, type, and M (`lzllm/kernels/kquant.py`, measured with `tests/bench_kquant.py`).
+* Correctness: `tests/test_kquant.py` (every type vs llama.cpp's reference dequantization) and `tests/test_gguf_vs_hf.py` (Llama-3.2-1B-Instruct `Q4_K_M` vs `transformers`: all layers bit-exact with `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, 32/32 greedy tokens identical in both modes, on both GPUs).
+
+---
+
+## Related Docs
+
+* [spec/SPEC_rust_frontend.md](spec/SPEC_rust_frontend.md) — Rust CLI / inline TUI & engine daemon design
+* [spec/SPEC_cuda_validation.md](spec/SPEC_cuda_validation.md) — NVIDIA CUDA validation notes
+* [AGENTS.md](AGENTS.md) — Development, testing, and feature specification (`spec/`) rules
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

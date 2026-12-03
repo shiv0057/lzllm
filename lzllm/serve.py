@@ -1,0 +1,505 @@
+"""Engine daemon for the Rust front end (spec/SPEC_rust_frontend.md, stage 1).
+
+    lzllm serve [--socket PATH] [--exit-with-stdin]
+
+The front end renders the chat template and tokenizes; the daemon only sees token ids. It owns the GPU
+work (load / generate / compress / estimate / bench), which runs one request at a time on a worker thread
+in arrival order; everything else (hello, status, list, gpus, plan, cancel, chat_template) is answered at
+once, also while a generation is streaming.
+
+Transport: a Unix domain socket (default $LZLLM_HOME/engine.sock, mode 0600). Every message in both
+directions is a frame: a 4-byte big-endian length, then a MessagePack map.
+
+Request:   {"id": <uint, chosen by the client, unique per connection>, "op": <str>, ...arguments}
+Replies:   zero or more events, then exactly one final reply, all carrying the request id:
+    {"id", "ev": "progress", "i": <int>, "n": <int>, "msg": <str>}
+    {"id", "ev": "token", "t": <token id>}
+    {"id", "ev": "done", ...result}
+    {"id", "ev": "error", "error": <str>, "kind": <exception class>}
+
+Ops (arguments -> result of "done"):
+    hello                                   -> protocol, version, backend, torch, triton, pid, home
+    status                                  -> model, path, ctx, layers, cached_tokens, running, queued
+    list                                    -> sources [{name, arch, size, path}], models [{name, policy, size,
+                                               ratio, source, path}]
+    gpus                                    -> gpus [{index, name, arch, total, usable, supported, note}]
+    plan {model, gpus?, ctx?, offload?}     -> plan {fits, message, ctx, weights_bytes, kv_bytes, host_bytes,
+                                               rows [[device, content, usage]], layers}
+    load {model, gpus?, ctx?, offload?, warmup?}   progress per tensor group
+                                            -> model, path, ctx, seconds, eos_token_ids, plan
+    unload                                  -> {}
+    reset                                   -> {}   (forget the cached conversation / KV prefix)
+    generate {token_ids, max_new_tokens?, temperature?, top_p?, top_k?, stop_token_ids?, seed?}
+                                               token events (EOS and stop ids are not sent)
+                                            -> prompt_tokens (newly prefilled), cached_tokens, new_tokens,
+                                               prefill_s, decode_s, prefill_tps, decode_tps,
+                                               reason (eos | stop | length | ctx | cancel)
+    cancel {target}                         -> {}   (stops / drops request `target` of this connection)
+    chat_template {model | path, messages, add_generation_prompt?, kwargs?}   (path: any dir with tokenizer files)
+                                            -> token_ids, text   (reference rendering by transformers, for
+                                               checking the front end's own template / tokenizer)
+    estimate {source}                       -> raw, speed, capacity (bytes), progress per tensor
+    compress {source, policy?, budget_bytes?, name?}   progress per tensor
+                                            -> name, path, size, ratio, seconds
+    bench {token_ids, steps?}               -> prompt_tokens, steps, prefill_tps, decode_tps, decode_ms
+    pull {repo}                             -> path; progress i / n = bytes done / total (interim, not cancellable)
+    import {dir, repo?}                     -> name, arch, size, path   (register a local HF model directory)
+    shutdown                                -> {}, then the daemon exits
+
+A request that is still queued when it is cancelled (or its connection closes) is dropped: generate
+replies done with reason "cancel" and no tokens, other ops reply error "cancelled".
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import queue
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import msgpack
+
+from . import store
+
+PROTOCOL = 1
+GPU_OPS = {"load", "unload", "reset", "generate", "estimate", "compress", "bench"}
+MAX_FRAME = 64 << 20
+TRACE = os.environ.get("LZLLM_SERVE_TRACE") == "1"
+
+
+def default_socket() -> Path:
+    return store.HOME / "engine.sock"
+
+
+# ---------------------------------------------------------------------- framing
+def send_frame(sock: socket.socket, obj: dict) -> None:
+    b = msgpack.packb(obj, use_bin_type=True)
+    sock.sendall(struct.pack(">I", len(b)) + b)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return bytes(buf)
+
+
+def recv_frame(sock: socket.socket) -> dict | None:
+    h = _recv_exact(sock, 4)
+    if h is None:
+        return None
+    (n,) = struct.unpack(">I", h)
+    if n > MAX_FRAME:
+        raise ValueError(f"frame too large: {n} bytes")
+    b = _recv_exact(sock, n)
+    return None if b is None else msgpack.unpackb(b, raw=False)
+
+
+class Cancelled(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------- connection
+class Conn:
+    _ids = 0
+
+    def __init__(self, server: "Server", sock: socket.socket):
+        Conn._ids += 1
+        self.cid = Conn._ids
+        self.server, self.sock = server, sock
+        self.lock = threading.Lock()
+        self.closed = False
+        self.cancel: dict[int, threading.Event] = {}      # in-flight request id -> cancel flag
+
+    def send(self, obj: dict) -> None:
+        if self.closed:
+            return
+        try:
+            with self.lock:
+                send_frame(self.sock, obj)
+        except OSError:
+            self.closed = True
+
+    def run(self) -> None:
+        try:
+            while True:
+                req = recv_frame(self.sock)
+                if req is None:
+                    break
+                self.server.dispatch(self, req)
+        except Exception as e:          # broken frame / peer reset: drop this connection only
+            print(f"lzllm serve: connection {self.cid}: {e}", file=sys.stderr)
+        finally:
+            self.closed = True
+            for ev in list(self.cancel.values()):
+                ev.set()
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------- server
+class Server:
+    def __init__(self, path: Path):
+        self.path = path
+        self.engine = None
+        self.model = None           # CompressedModel
+        self.plan = None
+        self.gpu_q: queue.Queue = queue.Queue()
+        self.running: str | None = None
+        self.stop = threading.Event()
+        self._toks: dict[str, object] = {}
+        threading.Thread(target=self._gpu_worker, daemon=True, name="gpu").start()
+
+    # -------------------------------------------------------------- dispatch
+    def dispatch(self, conn: Conn, req: dict) -> None:
+        rid, op = req.get("id"), req.get("op")
+        if not isinstance(rid, int) or not isinstance(op, str):
+            conn.send({"id": rid, "ev": "error", "error": "request needs an integer id and a string op",
+                       "kind": "ProtocolError"})
+            return
+        fn = getattr(self, "op_" + op, None)
+        if fn is None:
+            conn.send({"id": rid, "ev": "error", "error": f"unknown op: {op}", "kind": "ProtocolError"})
+            return
+        if op in GPU_OPS:
+            conn.cancel[rid] = threading.Event()
+            self.gpu_q.put((conn, rid, op, req))
+        else:
+            # answered at once; chat_template may load a tokenizer (~1 s), so do not block the reader
+            threading.Thread(target=lambda: conn.send(self._run(conn, rid, op, req, None)), daemon=True).start()
+
+    def _run(self, conn: Conn, rid: int, op: str, req: dict, cancel: threading.Event | None) -> dict:
+        """Runs one op (events are sent as they come) and returns its final reply, which the caller sends."""
+        try:
+            res = getattr(self, "op_" + op)(req, lambda ev: conn.send({"id": rid, **ev}),
+                                           cancel or threading.Event(), conn)
+            return {"id": rid, "ev": "done", **(res or {})}
+        except Cancelled:
+            return {"id": rid, "ev": "error", "error": "cancelled", "kind": "Cancelled"}
+        except Exception as e:
+            if isinstance(e, (ValueError, KeyError, TypeError)):     # bad request: one line is enough
+                print(f"lzllm serve: {op}: {type(e).__name__}: {e}", file=sys.stderr)
+            else:
+                traceback.print_exc()
+            return {"id": rid, "ev": "error", "error": str(e), "kind": type(e).__name__}
+        finally:
+            conn.cancel.pop(rid, None)
+
+    def _gpu_worker(self) -> None:
+        while True:
+            conn, rid, op, req = self.gpu_q.get()
+            cancel = conn.cancel.get(rid) or threading.Event()
+            if conn.closed or cancel.is_set():
+                conn.cancel.pop(rid, None)
+                if op == "generate":
+                    conn.send({"id": rid, "ev": "done", "prompt_tokens": 0, "cached_tokens": 0, "new_tokens": 0,
+                               "prefill_s": 0.0, "decode_s": 0.0, "prefill_tps": 0.0, "decode_tps": 0.0,
+                               "reason": "cancel"})
+                else:
+                    conn.send({"id": rid, "ev": "error", "error": "cancelled", "kind": "Cancelled"})
+                continue
+            self.running = f"{op}#{conn.cid}.{rid}"
+            try:
+                reply = self._run(conn, rid, op, req, cancel)
+            finally:
+                self.running = None      # cleared before the reply: a status sent after it never sees it running
+            conn.send(reply)
+
+    # -------------------------------------------------------------- helpers
+    def _model(self, name: str):
+        m = next((m for m in store.list_compressed() if m.name == name), None)
+        if m is None:
+            raise ValueError(f"compressed model not found: {name}")
+        return m
+
+    def _source(self, name: str):
+        s = next((s for s in store.list_sources() if s.name in (name, name.replace("/", "--"))), None)
+        if s is None:
+            raise ValueError(f"source model not found: {name}")
+        return s
+
+    def _make_plan(self, req: dict):
+        from .placement import make_plan
+        m = self._model(req["model"])
+        from .gpu import list_gpus
+        gs = list_gpus()                    # fresh: usable VRAM depends on what is loaded right now
+        if req.get("gpus") is not None:
+            idx = list(req["gpus"])
+            sel = [g for i in idx for g in gs if g.index == i]
+            if len(sel) != len(idx):
+                raise ValueError(f"no such GPU in {idx}")
+            gs = sel
+        return m, make_plan(m, gs, int(req.get("ctx", 8192)), bool(req.get("offload", True)))
+
+    @staticmethod
+    def _plan_dict(p) -> dict:
+        return {"fits": p.fits, "message": p.message, "ctx": p.ctx, "weights_bytes": p.weights_bytes,
+                "kv_bytes": p.kv_bytes, "host_bytes": p.host_bytes, "rows": [list(r) for r in p.summary()],
+                "layers": list(p.layers)}
+
+    def _unload(self) -> None:
+        import gc
+        import torch
+        self.engine = self.model = self.plan = None
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    # -------------------------------------------------------------- immediate ops
+    def op_hello(self, req, emit, cancel, conn):
+        import torch
+        import triton
+        from importlib.metadata import version
+        from .gpu import backend
+        return {"protocol": PROTOCOL, "version": version("lzllm"), "backend": backend(), "torch": torch.__version__,
+                "triton": triton.__version__, "pid": os.getpid(), "home": str(store.HOME)}
+
+    def op_status(self, req, emit, cancel, conn):
+        e = self.engine
+        return {"model": self.model.name if self.model else None, "path": str(self.model.path) if self.model else None,
+                "ctx": self.plan.ctx if self.plan else None, "layers": list(self.plan.layers) if self.plan else None,
+                "cached_tokens": len(e.tokens) if e else 0, "running": self.running, "queued": self.gpu_q.qsize()}
+
+    def op_list(self, req, emit, cancel, conn):
+        return {"sources": [{"name": s.name, "arch": s.arch, "size": s.size, "path": str(s.path)}
+                            for s in store.list_sources()],
+                "models": [{"name": m.name, "policy": m.manifest.get("policy", "?"), "size": m.size,
+                            "ratio": m.manifest.get("stats", {}).get("ratio", 0.0),
+                            "source": m.manifest.get("source", ""), "path": str(m.path)}
+                           for m in store.list_compressed()]}
+
+    def op_gpus(self, req, emit, cancel, conn):
+        from .gpu import list_gpus
+        return {"gpus": [{"index": g.index, "name": g.name, "arch": g.arch, "total": g.total, "usable": g.usable,
+                          "supported": g.supported, "note": g.note, "pci": g.pci} for g in list_gpus()]}
+
+    def op_plan(self, req, emit, cancel, conn):
+        return {"plan": self._plan_dict(self._make_plan(req)[1])}
+
+    def op_cancel(self, req, emit, cancel, conn):
+        ev = conn.cancel.get(req.get("target"))
+        if ev is not None:
+            ev.set()
+        return {"found": ev is not None}
+
+    def op_chat_template(self, req, emit, cancel, conn):
+        path = str(Path(req["path"])) if req.get("path") else str(self._model(req["model"]).path)
+        tok = self._toks.get(path)
+        if tok is None:
+            from transformers import AutoTokenizer
+            tok = self._toks[path] = AutoTokenizer.from_pretrained(path)
+        gp = bool(req.get("add_generation_prompt", True))
+        kw = dict(req.get("kwargs") or {})          # extra template variables, e.g. enable_thinking
+        text = tok.apply_chat_template(req["messages"], add_generation_prompt=gp, tokenize=False, **kw)
+        ids = tok.apply_chat_template(req["messages"], add_generation_prompt=gp, tokenize=True, **kw)
+        if isinstance(ids, dict) or hasattr(ids, "input_ids"):
+            ids = ids["input_ids"]
+        return {"token_ids": list(ids), "text": text}
+
+    def op_pull(self, req, emit, cancel, conn):
+        # interim (stage 5 moves downloads to the Rust front end); not cancellable
+        from .hub import download
+        path = download(req["repo"], lambda d, t: emit({"ev": "progress", "i": d, "n": t, "msg": "bytes"}))
+        return {"path": str(path)}
+
+    def op_import(self, req, emit, cancel, conn):
+        s = store.register_source(Path(req["dir"]).expanduser(), req.get("repo"))
+        return {"name": s.name, "arch": s.arch, "size": s.size, "path": str(s.path)}
+
+    def op_shutdown(self, req, emit, cancel, conn):
+        def bye():
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            os._exit(0)
+        threading.Timer(0.2, bye).start()
+        return {}
+
+    # -------------------------------------------------------------- GPU ops (worker thread)
+    def op_load(self, req, emit, cancel, conn):
+        from .engine import Engine
+        m, plan = self._make_plan(req)
+        if not plan.fits:
+            raise ValueError(f"does not fit: {plan.message}")
+        self._unload()
+        t0 = time.time()
+
+        def cb(i, n, msg):
+            if cancel.is_set():
+                raise Cancelled()
+            emit({"ev": "progress", "i": i, "n": n, "msg": msg})
+        eng = Engine(m, plan, cb)
+        if req.get("warmup", True):
+            emit({"ev": "progress", "i": 0, "n": 0, "msg": "warming up (compiling kernels)"})
+            ids = eng.tok.encode("warm up " * 20)
+            eng.prefill(ids, 0); eng.forward([ids[0]], len(ids)); eng.reset()
+        self.engine, self.model, self.plan = eng, m, plan
+        return {"model": m.name, "path": str(m.path), "ctx": plan.ctx, "seconds": time.time() - t0,
+                "eos_token_ids": sorted(eng.eos), "plan": self._plan_dict(plan)}
+
+    def op_unload(self, req, emit, cancel, conn):
+        self._unload()
+        return {}
+
+    def op_reset(self, req, emit, cancel, conn):
+        if self.engine:
+            self.engine.reset()
+        return {}
+
+    def op_generate(self, req, emit, cancel, conn):
+        import torch
+        from .engine import GenParams, GenStats
+        if self.engine is None:
+            raise ValueError("no model loaded")
+        ids = [int(t) for t in req["token_ids"]]
+        if not ids:
+            raise ValueError("token_ids is empty")
+        d = GenParams()
+        p = GenParams(max_new_tokens=int(req.get("max_new_tokens", d.max_new_tokens)),
+                      temperature=float(req.get("temperature", d.temperature)),
+                      top_p=float(req.get("top_p", d.top_p)), top_k=int(req.get("top_k", d.top_k)))
+        if req.get("seed") is not None:
+            torch.manual_seed(int(req["seed"]))
+        st = GenStats()
+        out = []
+        for t in self.engine.generate_ids(ids, p, st, stop=cancel.is_set,
+                                          stop_ids={int(x) for x in req.get("stop_token_ids") or []}):
+            emit({"ev": "token", "t": t})
+            out.append(t)
+        if TRACE:   # LZLLM_SERVE_TRACE=1: what the front end sent and what came back, as text
+            tok = self.engine.tok
+            print(f"lzllm serve: generate {p}\n  in : {tok.decode(ids)!r}\n  out: {tok.decode(out)!r} "
+                  f"({st.reason})", file=sys.stderr, flush=True)
+        return {"prompt_tokens": st.prompt_tokens, "cached_tokens": len(ids) - st.prompt_tokens,
+                "new_tokens": st.new_tokens, "prefill_s": st.prefill_s, "decode_s": st.decode_s,
+                "prefill_tps": st.prefill_tps, "decode_tps": st.decode_tps, "reason": st.reason}
+
+    def op_bench(self, req, emit, cancel, conn):
+        from .engine import bench
+        if self.engine is None:
+            raise ValueError("no model loaded")
+        return bench(self.engine, [int(t) for t in req["token_ids"]], int(req.get("steps", 256)))
+
+    def _progress(self, emit, cancel):
+        def cb(p):
+            if cancel.is_set():
+                raise Cancelled()
+            emit({"ev": "progress", "i": p.done, "n": p.total, "msg": f"{p.phase} {p.tensor} {p.message}".strip()})
+        return cb
+
+    def op_estimate(self, req, emit, cancel, conn):
+        from .compress import estimate
+        s = self._source(req["source"])
+        est = estimate(s.path, cb=self._progress(emit, cancel))
+        tot = lambda pick: sum(pick(e) for e in est.values())
+        return {"raw": tot(lambda e: e["raw"] or 0), "speed": tot(lambda e: e["zn4"] or e["eh"] or e["raw"] or 0),
+                "capacity": tot(lambda e: e["eh"] or e["zn4"] or e["raw"] or 0)}
+
+    def op_compress(self, req, emit, cancel, conn):
+        from .compress import compress
+        s = self._source(req["source"])
+        policy = req.get("policy", "speed")
+        budget = req.get("budget_bytes")
+        if policy == "balanced" and budget is None:
+            raise ValueError("balanced needs budget_bytes")
+        name = req.get("name") or f"{s.name}-{policy}"
+        dest = store.models_dir() / name
+        existed = dest.exists()
+        try:
+            out = compress(s.path, dest, policy, int(budget) if budget else None,
+                           cb=self._progress(emit, cancel), source_name=s.name)
+        except BaseException:
+            if not existed:              # cancelled / failed: do not leave a half-written model behind
+                import shutil
+                shutil.rmtree(dest, ignore_errors=True)
+            raise
+        m = store.CompressedModel.open(out)
+        st = m.manifest["stats"]
+        return {"name": name, "path": str(out), "size": m.size, "ratio": st["ratio"], "seconds": st["seconds"]}
+
+    # -------------------------------------------------------------- listen
+    def serve_forever(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(str(self.path))
+                raise SystemExit(f"lzllm serve: another engine is listening on {self.path}")
+            except (ConnectionRefusedError, FileNotFoundError):
+                self.path.unlink()           # stale socket of a dead daemon
+            finally:
+                probe.close()
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)                # socket file 0600: only this user can drive the GPU / files
+        try:
+            ls.bind(str(self.path))
+        finally:
+            os.umask(old)
+        ls.listen(8)
+        print(f"ready {self.path} pid {os.getpid()}", flush=True)
+        sys.stdout.flush()
+        os.dup2(2, 1)       # nobody reads our stdout after "ready": later prints must not fill (block) the pipe
+        try:
+            while not self.stop.is_set():
+                s, _ = ls.accept()
+                c = Conn(self, s)
+                threading.Thread(target=c.run, daemon=True, name=f"conn{c.cid}").start()
+        finally:
+            ls.close()
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="lzllm serve")
+    ap.add_argument("--socket", type=Path, default=None, help=f"default {default_socket()}")
+    ap.add_argument("--exit-with-stdin", action="store_true",
+                    help="exit when stdin reaches EOF (the front end holds the pipe; its death closes it)")
+    a = ap.parse_args(argv)
+    path = a.socket or default_socket()
+    srv = Server(path)
+    if a.exit_with_stdin:
+        def watch():
+            try:
+                while sys.stdin.buffer.read(4096):
+                    pass
+            finally:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                os._exit(0)
+        threading.Thread(target=watch, daemon=True).start()
+    # A shell without job control (scripts, `cmd &` in `bash -c`) starts background jobs with SIGINT
+    # ignored, and Python then never installs its KeyboardInterrupt handler: `kill -INT` would be a no-op
+    # and `wait` would hang. Install the handlers explicitly; SIGTERM shuts down the same way.
+    def on_signal(signum, frame):
+        raise KeyboardInterrupt
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, on_signal)
+    try:
+        srv.serve_forever()              # its finally closes the listener and removes the socket
+    except KeyboardInterrupt:
+        pass
+    # Same exit as the shutdown op: skip interpreter finalization, which would run while the GPU worker
+    # (a daemon thread) may still be inside a kernel / driver call.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
