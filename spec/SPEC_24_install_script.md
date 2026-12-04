@@ -23,7 +23,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/inst
 | コマンド | `~/.local/bin/lzllm` → Rust のバイナリ（シンボリックリンク）、`~/.local/bin/lzllm-py` → `.venv/bin/lzllm` |
 | モデル | `~/.lzllm`（今までどおり。install.sh は触らない） |
 
-Rust のバイナリは `find_python`（実行ファイルの上のディレクトリにある `.venv` と `lzllm/` を探す）でそのまま Python のエンジンを見つける。シンボリックリンクは `/proc/self/exe` で実体に解決される。
+Rust のバイナリは `find_python` でそのまま Python のエンジンを見つける。探す順番は `LZLLM_PYTHON` → 実行ファイルの上のディレクトリ → カレントディレクトリ（`.venv/bin/python` と `lzllm/` がある所）。実行ファイルの側を先にするのは、古い `.venv` があるソースのディレクトリで起動しても、インストールした環境を使うため（NVIDIA の PC で `No module named msgpack` になった）。シンボリックリンクは `/proc/self/exe` で実体に解決される。
 
 環境変数で変えられるもの: `LZLLM_PREFIX`（ソースの場所）、`LZLLM_BIN_DIR`（コマンドの場所）、`LZLLM_GPU=rocm|cuda`（GPU の判別を上書き）、`LZLLM_REPO`（clone 元）、`LZLLM_BRANCH`（既定 `main`）、`LZLLM_RUST_URL`（バイナリの取得元）。
 

@@ -47,10 +47,12 @@ pub fn find_python() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("LZLLM_PYTHON") {
         return Ok(PathBuf::from(p));
     }
-    let mut dirs = vec![std::env::current_dir()?];
-    if let Ok(exe) = std::env::current_exe() {
-        dirs.extend(exe.ancestors().skip(1).map(Path::to_path_buf));
-    }
+    // The checkout next to the executable comes first, so an installed `lzllm` is not captured by an unrelated
+    // `.venv` in the current directory (spec/SPEC_24_install_script.md).
+    let mut dirs: Vec<PathBuf> = std::env::current_exe()
+        .map(|exe| exe.ancestors().skip(1).map(Path::to_path_buf).collect())
+        .unwrap_or_default();
+    dirs.push(std::env::current_dir()?);
     for d in dirs {
         let p = d.join(".venv/bin/python");
         if p.exists() && d.join("lzllm").is_dir() {
