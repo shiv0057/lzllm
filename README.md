@@ -1,8 +1,20 @@
-# lzllm
+<p align="center">
+  <img src="assets/logo.svg" alt="lzllm logo" width="64" height="64" />
+</p>
 
-**English** | [日本語](README.ja.md)
+<h1 align="center">lzllm</h1>
 
-**A lossless-compressed BF16 LLM runtime (ZN4-RS / EH v2) that keeps compressed weights directly in VRAM and decodes on the fly during inference.**
+<p align="center">
+  <strong>English</strong> | <a href="README.ja.md">日本語</a>
+</p>
+
+<p align="center">
+  <strong>A lossless-compressed BF16 LLM runtime (ZN4-RS / EH v2) that keeps compressed weights directly in VRAM and decodes on the fly during inference.</strong>
+</p>
+
+<p align="center">
+  <img src="assets/zn4_braille_fold.svg" alt="lzllm ZN4-RS Braille Fold lossless BF16 compression" width="880" />
+</p>
 
 With an interactive TUI and CLI, `lzllm` shrinks full BF16 models with **zero quantization loss** and speeds up memory-bandwidth-bound token generation (Decode) by up to **2.05×** over uncompressed BF16 (up to **2.65×** when reducing host offloading).
 
@@ -106,6 +118,7 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 | `LZLLM_HOME` | `~/.lzllm` | Storage root for downloaded (`hf/`) and compressed (`models/`) models |
 | `LZLLM_GPU_MEM_FRACTION` | `0.85` | Usable VRAM fraction per GPU (can raise to `0.95` on headless servers) |
 | `LZLLM_FUSED_MAX_M` | `8` | Set to `0` (with `LZLLM_FUSED_OPS=0`) to disable fused paths for bit-exact HF parity checks |
+| `LZLLM_OFFLOAD_DUAL` | `1` | Dense models offloaded on two or more GPUs: offloaded layers take turns on the last two GPUs so both PCIe links stream at once; `0` runs them all on the last GPU |
 | `LZLLM_EH_COMPACT` | `1` | Compression time: set to `0` to write `EH v2` lane lengths as `int16` (older layout, for A/B); both layouts load |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
 

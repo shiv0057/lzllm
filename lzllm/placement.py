@@ -6,10 +6,13 @@ Rules
   * Head (final norm + lm_head) on the last GPU; tied embeddings also there, else the embedding goes
     to the first GPU, or to host memory when offload is needed (a lookup is cheap on the CPU).
   * Layers fill the GPUs in the order given. What does not fit goes to pinned host memory and is
-    streamed over PCIe into two staging slots on the compute GPU (the last GPU) before use.
+    streamed over PCIe into staging slots before use: with two or more GPUs, offloaded layer i runs on
+    (last GPU, the one before)[i % 2], one slot each, so both PCIe links stream at once
+    (spec/SPEC_22_dual_pcie_offload.md; LZLLM_OFFLOAD_DUAL=0: the last GPU alone, two slots).
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 from .gpu import GPUInfo
@@ -17,6 +20,7 @@ from .model import Config
 from .store import CompressedModel
 
 WORKSPACE = 768 << 20
+OFFLOAD_DUAL = os.environ.get("LZLLM_OFFLOAD_DUAL", "1") != "0"
 
 
 @dataclass
@@ -34,6 +38,11 @@ class Plan:
     kv_bytes: int = 0
     fits: bool = True
     message: str = ""
+    compute_host2: str | None = None      # second GPU for offloaded layers (odd layer index), or None
+
+    def host_dev(self, i: int) -> str:
+        """GPU that executes offloaded layer i (and holds its KV)."""
+        return self.compute_host2 if self.compute_host2 and i % 2 else self.compute_host
 
     def summary(self) -> list[tuple[str, str, str]]:
         rows = []
@@ -42,7 +51,7 @@ class Plan:
             extra = []
             if self.embed == d: extra.append("embed")
             if self.head == d: extra.append("head")
-            if self.compute_host == d: extra.append("offload compute")
+            if d in (self.compute_host, self.compute_host2): extra.append("offload compute")
             rows.append((d, f"{n} layers" + (" + " + ", ".join(extra) if extra else ""),
                          f"{self.used[d]/2**30:.1f} / {self.capacity[d]/2**30:.1f} GiB"))
         nh = sum(1 for x in self.layers if x == "host")
@@ -123,9 +132,25 @@ def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload:
         embed_dev = last if cfg.tie else ("host" if offload else devs[0])
         if embed_dev == devs[0] and not cfg.tie:
             used[devs[0]] += embed
-        if offload:
-            used[last] += 2 * max(layer)          # staging slots
+        second = next((d for d in reversed(devs) if d != last), None) if OFFLOAD_DUAL else None
+        comp = [last] + ([second] if second else [])        # GPUs that run offloaded layers
+        def cdev(i): return comp[i % len(comp)]
+        if offload:     # staging slots: two on one compute GPU, one each on two (more slots cost resident layers)
+            for c in comp:
+                used[c] += 2 * max(layer) // len(comp)
         place, gi = [], 0
+
+        def settle():
+            # an offloaded layer's KV lives on its compute GPU; evict resident layers there until it fits.
+            # An evicted layer's KV moves to its own compute GPU, which may then overflow in turn.
+            moved = True
+            while moved:
+                moved = False
+                for c in comp:
+                    while used[c] > cap[c] and c in place:
+                        j = len(place) - 1 - place[::-1].index(c)
+                        place[j] = "host"; used[c] -= layer[j] + kv; used[cdev(j)] += kv
+                        moved = True
         for i in range(cfg.layers):
             while gi < len(devs) and used[devs[gi]] + layer[i] + kv > cap[devs[gi]]:
                 gi += 1
@@ -133,16 +158,15 @@ def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload:
                 place.append(devs[gi]); used[devs[gi]] += layer[i] + kv
             else:
                 place.append("host")
-                if offload:     # its KV lives on the compute GPU; evict resident layers there if needed
-                    used[last] += kv
-                    while used[last] > cap[last] and last in place:
-                        j = len(place) - 1 - place[::-1].index(last)
-                        place[j] = "host"; used[last] -= layer[j]
+                if offload:
+                    used[cdev(i)] += kv
+                    settle()
         nh = place.count("host")
         p = Plan(ctx, [g.index for g in gpus], place, embed_dev, last, last if nh else None, used, cap,
                  host_bytes=sum(l for l, d in zip(layer, place) if d == "host") + (embed if embed_dev == "host" else 0),
-                 weights_bytes=sum(layer) + embed + head, kv_bytes=kv * cfg.layers)
-        if nh and (not offload or used[last] > cap[last]):
+                 weights_bytes=sum(layer) + embed + head, kv_bytes=kv * cfg.layers,
+                 compute_host2=second if nh and offload else None)
+        if nh and (not offload or any(used[c] > cap[c] for c in comp)):
             p.fits = False
         return p
 

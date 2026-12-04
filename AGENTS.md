@@ -17,7 +17,7 @@ Project guide and rules for AI coding agents working in the `lzllm` repository.
 - `lzllm/` — Runtime engine (`model.py`, `moe.py`, `qwen35.py`, `qlinear.py`, `compress.py`, `export.py`, `placement.py`, `engine.py`, `gpu.py`, `serve.py`, `cli.py`, `tui.py`, `selftest.py`)
 - `rust/` — Rust CLI & inline `ratatui` TUI talking to `lzllm serve` over Unix socket + MessagePack
 - `tests/` — Kernel parity, HF bit-exact checks, long-context PPL/KL, and ROCm/CUDA repro scripts
-- `web/` — Static bilingual (JP/EN) landing & docs site (Catppuccin Mocha theme, 2D Unicode quantum-dot TUI animation)
+- `web/` — Static bilingual (JP/EN) landing & docs site (monochrome black/white + green console theme, 2D Unicode quantum-dot TUI animation)
 - `spec/` — Design specifications for new features (see Section 3)
 - Reference docs: `README.md`, `spec/SPEC_rust_frontend.md`, `spec/SPEC_cuda_validation.md`
 
@@ -85,5 +85,5 @@ Run the relevant checks after edits:
 When adding or changing CLI/TUI commands, supported models, or verified benchmarks:
 - Update `README.md` and keep `web/index.html` + `web/i18n.js` (both `ja` and `en`) in sync.
 - Follow `web/` conventions:
-  - Theme: Catppuccin Mocha; 2D quantum-dot TUI defaults to `ZN4-RS` in Mocha only.
+  - Theme: Monochrome dark console (black/white + `#7ece9c` green accent); 2D quantum-dot TUI defaults to `ZN4-RS`.
   - Benchmark formatting: unify units to `GiB` and `Tok/s`, name compression formats explicitly (`ZN4-RS`, `EH v2` — not `Speed`/`Capacity`), separate size ratio and Tok/s ratio, avoid text inside numeric cells, and keep table cells `white-space: nowrap` with horizontal scroll.

@@ -26,16 +26,19 @@ def _bf16(t: torch.Tensor) -> torch.Tensor:
 
 
 class Stager:
-    """Two staging slots on the compute GPU for host-offloaded layers (double buffering)."""
+    """Staging slots on a GPU that runs host-offloaded layers: two (double buffering) when one GPU runs them
+    all, one each when two GPUs take turns (the other GPU's copy overlaps; spec/SPEC_22_dual_pcie_offload.md)."""
     ALIGN = 256
 
-    def __init__(self, device: torch.device, slot_bytes: int):
+    def __init__(self, device: torch.device, slot_bytes: int, layers: list[int], nslots: int = 2):
         self.device = device
-        self.slots = [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(2)]
+        self.order = {j: n for n, j in enumerate(layers)}      # the offloaded layers this GPU runs, in order
+        self.layers = layers
+        self.slots = [torch.empty(slot_bytes, dtype=torch.uint8, device=device) for _ in range(nslots)]
         self.copy_stream = torch.cuda.Stream(device)
-        self.ready = [None, None]       # event: copy into slot finished
-        self.free = [None, None]        # event: compute that used slot finished
-        self.owner = [None, None]       # layer index currently in slot
+        self.ready = [None] * nslots    # event: copy into slot finished
+        self.free = [None] * nslots     # event: compute that used slot finished
+        self.owner = [None] * nslots    # layer index currently in slot
 
     def _views(self, slot: int, w: dict) -> dict:
         buf, off, out = self.slots[slot], 0, {}
@@ -54,7 +57,7 @@ class Stager:
         return out
 
     def prefetch(self, layer_idx: int, w_host: dict) -> int:
-        slot = layer_idx % 2
+        slot = self.order[layer_idx] % len(self.slots)
         if self.owner[slot] == layer_idx:
             return slot
         with torch.cuda.stream(self.copy_stream):
@@ -145,7 +148,7 @@ class Engine:
             step += 1
             if cb: cb(step, total, msg)
 
-        def load_linear(name: str, dev: str, pin: bool = False) -> QLinear:
+        def load_linear(name: str, dev: str, pin: bool = False, run_dev: str | None = None) -> QLinear:
             meta = T[name + ".weight"]
             load_dev = "cpu" if dev == "host" else dev
             retile = meta["fmt"] == "zn4" and meta.get("layout") != zn4.LAYOUT_TILED
@@ -158,7 +161,7 @@ class Engine:
                 parts = {"w": _bf16(parts["w"])}
             bias = None
             if name + ".bias" in T:
-                bias = _bf16(self.cm.load_parts(name + ".bias", self.plan.compute_host if dev == "host" else load_dev)["w"])
+                bias = _bf16(self.cm.load_parts(name + ".bias", run_dev if dev == "host" else load_dev)["w"])
             q = QLinear(meta["fmt"], tuple(meta["shape"]), parts, bias)
             if pin:
                 q.parts = {k: (v.pin_memory() if isinstance(v, torch.Tensor) else v) for k, v in q.parts.items()}
@@ -186,7 +189,7 @@ class Engine:
         for i, dev in enumerate(plan.layers):
             pre = f"model.layers.{i}."
             host = dev == "host"
-            run_dev = plan.compute_host if host else dev
+            run_dev = plan.host_dev(i) if host else dev
             w: dict = {}
             merged = set()
             for gname, keys in MERGE_GROUPS.items():
@@ -216,7 +219,7 @@ class Engine:
                 merged.update(keys)
             for key, sub in LAYER_KEYS.items():
                 if key not in merged:
-                    w[key] = load_linear(pre + sub, dev, pin=host)
+                    w[key] = load_linear(pre + sub, dev, pin=host, run_dev=run_dev)
             for key, sub in NORM_KEYS.items():
                 if pre + sub in T:
                     w[key] = load_raw(pre + sub, run_dev)
@@ -231,7 +234,14 @@ class Engine:
                             torch.zeros(shape, dtype=torch.bfloat16, device=run_dev)))
             report(f"layer {i} -> {dev}")
         self.host_layers = [i for i, d in enumerate(plan.layers) if d == "host"]
-        self.stager = Stager(torch.device(plan.compute_host), max_slot) if self.host_layers else None
+        # one Stager per GPU that runs offloaded layers; layer i -> self.stager_of[i]
+        self.stagers: list[Stager] = []
+        self.stager_of: dict[int, Stager] = {}
+        for d in dict.fromkeys(plan.host_dev(i) for i in self.host_layers):
+            mine = [i for i in self.host_layers if plan.host_dev(i) == d]
+            st = Stager(torch.device(d), max_slot, mine, nslots=1 if plan.compute_host2 else 2)
+            self.stagers.append(st)
+            self.stager_of.update({i: st for i in mine})
         self.ropes = {d: Rope(cfg, plan.ctx, d) for d in set(self.layer_dev)}
         from .placement import scratch_numel
         max_numel = scratch_numel(cm)
@@ -269,21 +279,23 @@ class Engine:
         dev0 = self.layer_dev[0]
         idx = torch.tensor(ids, dtype=torch.long, device=self.embed.device)
         x = gpu.move(embed_scale(self.cfg, self.embed(idx)), dev0)
-        if self.stager:
-            self.stager.prefetch(self.host_layers[0], self.layers[self.host_layers[0]].w)
-        hl = {j: n for n, j in enumerate(self.host_layers)}
+        for st in self.stagers:          # overlaps the GPU-resident layers before them
+            st.prefetch(st.layers[0], self.layers[st.layers[0]].w)
         for i, layer in enumerate(self.layers):
             d = self.layer_dev[i]
             if x.device != d:
                 x = gpu.move(x, d)
-            if i in hl:
-                slot, w = self.stager.acquire(i, layer.w)
-                nxt = hl[i] + 1
+            st = self.stager_of.get(i)
+            if st is not None:
+                slot, w = st.acquire(i, layer.w)
                 x = layer.forward(x, pos0, self.kv[i], self.ropes[d], w)
-                self.stager.release(slot)
-                if nxt < len(self.host_layers):
-                    j = self.host_layers[nxt]
-                    self.stager.prefetch(j, self.layers[j].w)
+                st.release(slot)
+                # queue this GPU's next offloaded layer now, before x moves on (gpu.move may wait on the
+                # host); the other GPU's copy keeps streaming meanwhile
+                nxt = st.order[i] + 1
+                if nxt < len(st.layers):
+                    j = st.layers[nxt]
+                    st.prefetch(j, self.layers[j].w)
             else:
                 x = layer.forward(x, pos0, self.kv[i], self.ropes[d])
         x = gpu.move(x[-1:], self.head_dev)

@@ -1,0 +1,223 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="400" viewBox="0 0 960 400" fill="none">
+  <defs>
+    <pattern id="bg-grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#ffffff" stroke-opacity="0.025" stroke-width="1" />
+    </pattern>
+
+    <!-- Single 2x4 Braille cell (RAW BF16: left=sm 8-bit white, right=exp 8-bit gray) -->
+    <g id="cell-raw">
+      <circle cx="0" cy="0" r="2.05" fill="#d4d9e2" />
+      <circle cx="0" cy="5.2" r="2.05" fill="#d4d9e2" />
+      <circle cx="0" cy="10.4" r="2.05" fill="#d4d9e2" />
+      <circle cx="0" cy="15.6" r="2.05" fill="#d4d9e2" />
+      <circle cx="6.5" cy="0" r="2.05" fill="#6a707e" />
+      <circle cx="6.5" cy="5.2" r="2.05" fill="#6a707e" />
+      <circle cx="6.5" cy="10.4" r="2.05" fill="#6a707e" />
+      <circle cx="6.5" cy="15.6" r="2.05" fill="#6a707e" />
+    </g>
+
+    <!-- Single 2x4 Braille cell (sm 8-bit plane: untouched white dots) -->
+    <g id="cell-sm">
+      <circle cx="0" cy="0" r="1.95" fill="#d4d9e2" />
+      <circle cx="0" cy="5.0" r="1.95" fill="#d4d9e2" />
+      <circle cx="0" cy="10.0" r="1.95" fill="#d4d9e2" />
+      <circle cx="0" cy="15.0" r="1.95" fill="#d4d9e2" />
+      <circle cx="6.2" cy="0" r="1.95" fill="#d4d9e2" />
+      <circle cx="6.2" cy="5.0" r="1.95" fill="#d4d9e2" />
+      <circle cx="6.2" cy="10.0" r="1.95" fill="#d4d9e2" />
+      <circle cx="6.2" cy="15.0" r="1.95" fill="#d4d9e2" />
+    </g>
+
+    <!-- Single 2x4 Braille cell (nib 4-bit packed plane: dense half-width gray dots) -->
+    <g id="cell-nib">
+      <circle cx="0" cy="0" r="1.6" fill="#6a707e" />
+      <circle cx="0" cy="5.0" r="1.6" fill="#6a707e" />
+      <circle cx="0" cy="10.0" r="1.6" fill="#6a707e" />
+      <circle cx="0" cy="15.0" r="1.6" fill="#6a707e" />
+      <circle cx="5.4" cy="0" r="1.6" fill="#6a707e" />
+      <circle cx="5.4" cy="5.0" r="1.6" fill="#6a707e" />
+      <circle cx="5.4" cy="10.0" r="1.6" fill="#6a707e" />
+      <circle cx="5.4" cy="15.0" r="1.6" fill="#6a707e" />
+    </g>
+
+    <!-- Reusable 16-col row of RAW Braille cells -->
+    <g id="row-raw">
+      <use href="#cell-raw" xlink:href="#cell-raw" x="0" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="22" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="44" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="66" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="88" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="110" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="132" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="154" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="176" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="198" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="220" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="242" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="264" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="286" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="308" />
+      <use href="#cell-raw" xlink:href="#cell-raw" x="330" />
+    </g>
+
+    <!-- Reusable 8-col row of sm Braille cells -->
+    <g id="row-sm">
+      <use href="#cell-sm" xlink:href="#cell-sm" x="0" />
+      <use href="#cell-sm" xlink:href="#cell-sm" x="21" />
+      <use href="#cell-sm" xlink:href="#cell-sm" x="42" />
+      <use href="#cell-sm" xlink:href="#cell-sm" x="63" />
+      <use href="#cell-sm" xlink:href="#cell-sm" x="84" />
+      <use href="#cell-sm" xlink:href="#cell-sm" x="105" />
+      <use href="#cell-sm" xlink:href="#cell-sm" x="126" />
+      <use href="#cell-sm" xlink:href="#cell-sm" x="147" />
+    </g>
+
+    <!-- Reusable 4-col row of nib Braille cells -->
+    <g id="row-nib">
+      <use href="#cell-nib" xlink:href="#cell-nib" x="0" />
+      <use href="#cell-nib" xlink:href="#cell-nib" x="19" />
+      <use href="#cell-nib" xlink:href="#cell-nib" x="38" />
+      <use href="#cell-nib" xlink:href="#cell-nib" x="57" />
+    </g>
+  </defs>
+
+  <!-- Terminal Window Frame -->
+  <rect x="4" y="4" width="952" height="392" rx="14" fill="#0c0d10" stroke="#3b404e" stroke-width="1.5" />
+  <rect x="5" y="48" width="950" height="300" fill="url(#bg-grid)" />
+
+  <!-- Titlebar -->
+  <path d="M 18 4 H 942 A 14 14 0 0 1 956 18 V 48 H 4 V 18 A 14 14 0 0 1 18 4 Z" fill="#13151a" />
+  <line x1="4" y1="48" x2="956" y2="48" stroke="#2a2e38" stroke-width="1.2" />
+  <circle cx="26" cy="26" r="4.5" fill="#3b404e" />
+  <circle cx="42" cy="26" r="4.5" fill="#3b404e" />
+  <circle cx="58" cy="26" r="4.5" fill="#3b404e" />
+
+  <text x="78" y="30.5" fill="#b8becb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">ZN4-RS · Braille Fold (32x16 BF16 Tile)</text>
+
+  <rect x="752" y="15" width="186" height="22" rx="6" fill="#1b1e25" stroke="#3b404e" stroke-width="1" />
+  <text x="845" y="30" fill="#7ece9c" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">1.30x · BIT-EXACT BF16</text>
+
+  <!-- ======================================================================
+       LEFT PANEL: RAW BF16 (Interleaved sm + 8-bit exp, 16x8 Braille cells)
+       ====================================================================== -->
+  <text x="216" y="74" fill="#8e95a4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600">RAW BF16 · interleaved [sm + 8-bit exp] · 16.6 GiB</text>
+  <rect x="28" y="86" width="376" height="240" rx="10" fill="#13151a" stroke="#2a2e38" stroke-width="1.2" />
+
+  <g transform="translate(47, 102)">
+    <use href="#row-raw" xlink:href="#row-raw" y="0" />
+    <use href="#row-raw" xlink:href="#row-raw" y="27" />
+    <use href="#row-raw" xlink:href="#row-raw" y="54" />
+    <use href="#row-raw" xlink:href="#row-raw" y="81" />
+    <use href="#row-raw" xlink:href="#row-raw" y="108" />
+    <use href="#row-raw" xlink:href="#row-raw" y="135" />
+    <use href="#row-raw" xlink:href="#row-raw" y="162" />
+    <use href="#row-raw" xlink:href="#row-raw" y="189" />
+
+    <!-- Sparse outlier exponents in raw BF16 (emerald green) -->
+    <circle cx="72.5" cy="5.2" r="2.2" fill="#7ece9c" />
+    <circle cx="248.5" cy="15.6" r="2.2" fill="#7ece9c" />
+    <circle cx="138.5" cy="32.2" r="2.2" fill="#7ece9c" />
+    <circle cx="314.5" cy="42.6" r="2.2" fill="#7ece9c" />
+    <circle cx="50.5" cy="59.2" r="2.2" fill="#7ece9c" />
+    <circle cx="204.5" cy="69.6" r="2.2" fill="#7ece9c" />
+    <circle cx="116.5" cy="91.4" r="2.2" fill="#7ece9c" />
+    <circle cx="292.5" cy="113.2" r="2.2" fill="#7ece9c" />
+    <circle cx="182.5" cy="123.6" r="2.2" fill="#7ece9c" />
+    <circle cx="94.5" cy="145.4" r="2.2" fill="#7ece9c" />
+    <circle cx="270.5" cy="167.2" r="2.2" fill="#7ece9c" />
+    <circle cx="160.5" cy="199.4" r="2.2" fill="#7ece9c" />
+  </g>
+
+  <!-- ======================================================================
+       CENTER TRANSFORM ARROW
+       ====================================================================== -->
+  <text x="454" y="186" fill="#eceef2" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">ZN4-RS</text>
+  <line x1="420" y1="204" x2="484" y2="204" stroke="#7ece9c" stroke-width="2" stroke-linecap="round" />
+  <polyline points="477,198 485,204 477,210" fill="none" stroke="#7ece9c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="454" y="226" fill="#7ece9c" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">0 bits lost</text>
+
+  <!-- ======================================================================
+       RIGHT PANEL: ZN4-RS PACKED LAYOUT (sm 8-bit | nib 4-bit | CSR | FREED)
+       ====================================================================== -->
+  <text x="718" y="74" fill="#eceef2" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">ZN4-RS · tiled 16x256 in VRAM · 14.2 GiB</text>
+
+  <!-- 1) sm (8-bit untouched) -->
+  <rect x="504" y="86" width="186" height="240" rx="10" fill="#13151a" stroke="#3b404e" stroke-width="1.2" />
+  <text x="597" y="104" fill="#b8becb" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">sm (8-bit)</text>
+  <g transform="translate(520, 118)">
+    <use href="#row-sm" xlink:href="#row-sm" y="0" />
+    <use href="#row-sm" xlink:href="#row-sm" y="25" />
+    <use href="#row-sm" xlink:href="#row-sm" y="50" />
+    <use href="#row-sm" xlink:href="#row-sm" y="75" />
+    <use href="#row-sm" xlink:href="#row-sm" y="100" />
+    <use href="#row-sm" xlink:href="#row-sm" y="125" />
+    <use href="#row-sm" xlink:href="#row-sm" y="150" />
+    <use href="#row-sm" xlink:href="#row-sm" y="175" />
+  </g>
+
+  <!-- 2) nib (4-bit packed exponents) -->
+  <rect x="698" y="86" width="96" height="240" rx="10" fill="#13151a" stroke="#3b404e" stroke-width="1.2" />
+  <text x="746" y="104" fill="#8e95a4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">nib (4b)</text>
+  <g transform="translate(715, 118)">
+    <use href="#row-nib" xlink:href="#row-nib" y="0" />
+    <use href="#row-nib" xlink:href="#row-nib" y="25" />
+    <use href="#row-nib" xlink:href="#row-nib" y="50" />
+    <use href="#row-nib" xlink:href="#row-nib" y="75" />
+    <use href="#row-nib" xlink:href="#row-nib" y="100" />
+    <use href="#row-nib" xlink:href="#row-nib" y="125" />
+    <use href="#row-nib" xlink:href="#row-nib" y="150" />
+    <use href="#row-nib" xlink:href="#row-nib" y="175" />
+    <!-- Subtle escape sentinel rings inside nib -->
+    <circle cx="19" cy="5.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="57" cy="15.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="38" cy="30.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="62.4" cy="40.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="5.4" cy="55.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="43.4" cy="65.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="24.4" cy="85.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="57" cy="105.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="38" cy="115.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="19" cy="135.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="62.4" cy="155.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+    <circle cx="43.4" cy="185.0" r="2.2" fill="#13151a" stroke="#7ece9c" stroke-width="1" />
+  </g>
+
+  <!-- 3) CSR Escape (strictly aligned single vertical emerald column) -->
+  <rect x="802" y="86" width="34" height="240" rx="8" fill="#111d16" stroke="#487559" stroke-width="1.2" />
+  <text x="819" y="104" fill="#7ece9c" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">CSR</text>
+  <g transform="translate(819, 118)">
+    <circle cx="0" cy="5.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="15.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="30.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="40.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="55.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="65.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="85.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="105.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="115.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="135.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="155.0" r="2.4" fill="#7ece9c" />
+    <circle cx="0" cy="185.0" r="2.4" fill="#7ece9c" />
+  </g>
+
+  <!-- 4) Freed VRAM region -->
+  <rect x="844" y="86" width="88" height="240" rx="10" fill="#101a15" stroke="#487559" stroke-width="1.2" stroke-dasharray="4 3" />
+  <text x="888" y="192" fill="#7ece9c" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="20" font-weight="700">-23%</text>
+  <text x="888" y="214" fill="#eceef2" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">VRAM</text>
+  <text x="888" y="232" fill="#8e95a4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">FREED</text>
+
+  <!-- Bottom Statusbar -->
+  <path d="M 4 348 H 956 V 382 A 14 14 0 0 1 942 396 H 18 A 14 14 0 0 1 4 382 Z" fill="#13151a" />
+  <line x1="4" y1="348" x2="956" y2="348" stroke="#2a2e38" stroke-width="1.2" />
+
+  <circle cx="30" cy="372" r="4" fill="#d4d9e2" />
+  <text x="42" y="376" fill="#b8becb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">sm (8-bit untouched)</text>
+
+  <circle cx="212" cy="372" r="4" fill="#6a707e" />
+  <text x="224" y="376" fill="#8e95a4" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">nib (4-bit packed)</text>
+
+  <circle cx="384" cy="372" r="4" fill="#7ece9c" />
+  <text x="396" y="376" fill="#b8becb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">CSR Escape (outliers preserved)</text>
+
+  <text x="932" y="376" fill="#7ece9c" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">Δ = 0.000000 · SHA-256 VERIFIED</text>
+</svg>

@@ -1,8 +1,20 @@
-# lzllm
+<p align="center">
+  <img src="assets/logo.svg" alt="lzllm logo" width="64" height="64" />
+</p>
 
-[English](README.md) | **日本語**
+<h1 align="center">lzllm</h1>
 
-**BF16 フルモデルの重みを無損失のまま圧縮して VRAM に載せ、その形式のまま高速推論する LLM ランタイム（ZN4-RS / EH v2）**
+<p align="center">
+  <a href="README.md">English</a> | <strong>日本語</strong>
+</p>
+
+<p align="center">
+  <strong>BF16 フルモデルの重みを無損失のまま圧縮して VRAM に載せ、その形式のまま高速推論する LLM ランタイム（ZN4-RS / EH v2）</strong>
+</p>
+
+<p align="center">
+  <img src="assets/zn4_braille_fold.svg" alt="lzllm ZN4-RS Braille Fold 無損失 BF16 圧縮イメージ" width="880" />
+</p>
 
 シンプルな対話 TUI / CLI で、量子化による精度劣化を一切起こさずにモデルサイズを削減し、メモリ帯域律速となるトークン生成（Decode）を非圧縮 BF16 より最大 **2.05×**（オフロード時は最大 **2.65×**）高速化します。
 
@@ -106,6 +118,7 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 | `LZLLM_HOME` | `~/.lzllm` | ダウンロード済みモデル（`hf/`）と圧縮済みモデル（`models/`）の保存先 |
 | `LZLLM_GPU_MEM_FRACTION` | `0.85` | VRAM 使用上限の割合（画面出力なしのサーバーでは `0.95` 等に引き上げ可能） |
 | `LZLLM_FUSED_MAX_M` | `8` | `0` にすると融合 GEMV を無効化（HF ビット一致検証用、`LZLLM_FUSED_OPS=0` と併用） |
+| `LZLLM_OFFLOAD_DUAL` | `1` | dense モデルを 2 枚以上の GPU でオフロードするとき、ホストに置いた層を最後の 2 枚で交互に計算し、PCIe 2 本で同時に転送する。`0` にすると最後の GPU だけで計算する |
 | `LZLLM_EH_COMPACT` | `1` | 圧縮時：`0` にすると `EH v2` のレーン長を `int16` で書く（以前のレイアウト、A/B 用）。どちらのレイアウトも読める |
 | `LZLLM_KQ_MM` | `1` | `0` にすると GGUF の k-quant の融合 GEMM（prefill）を使わない（decode は GEMV、`LZLLM_FUSED_MAX_M` を超える M は伸長 + GEMM） |
 
