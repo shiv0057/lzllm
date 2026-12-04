@@ -214,6 +214,9 @@ class Server:
                 reply = self._run(conn, rid, op, req, cancel)
             finally:
                 self.running = None      # cleared before the reply: a status sent after it never sees it running
+            if op in ("estimate", "compress") or self.engine is None:
+                from .gpu import release
+                release()                # their VRAM is scratch: do not keep it reserved while idle
             conn.send(reply)
 
     # -------------------------------------------------------------- helpers

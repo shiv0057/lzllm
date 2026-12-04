@@ -26,6 +26,11 @@ from textual.widgets import Input, Static
 
 from . import store
 
+def _release() -> None:
+    from .gpu import release
+    release()
+
+
 POLICIES = {"speed": "ZN4-RS ~1.3x, faster than BF16 at batch 1",
             "balanced": "EH only where needed to fit --budget (default: the GPUs here)",
             "capacity": "EH ~1.43x, smallest, slower",
@@ -598,6 +603,7 @@ class LzllmApp(App):
                             f"  [dim]balanced: --budget between {spd / 2**30:.1f} and {cap / 2**30:.1f} (omit it to fit the GPUs here)[/dim]")
         except Exception as e:
             self.tset(line, f"  [red]error:[/red] {escape(str(e))}")
+        _release()
         self._end("gpu")
 
     def cmd_compress(self, a) -> None:
@@ -622,6 +628,7 @@ class LzllmApp(App):
             self.tset(line, f"  [green]✓[/green] {escape(name)}  {st['ratio']:.3f}x  ({st['seconds']:.0f}s){auto}")
         except Exception as e:
             self.tset(line, f"  [red]error:[/red] {escape(str(e))}")
+        _release()
         self._end("gpu")
 
     def _make_plan(self, a):

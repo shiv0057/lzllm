@@ -39,6 +39,18 @@ def init() -> None:
     _done = True
 
 
+def release() -> None:
+    """Hand the caching allocator's free blocks back to the driver.
+
+    PyTorch keeps freed VRAM reserved for reuse, so after /estimate or /compress (or a failed one: OOM
+    on Qwen3-4B's embedding left ~5 GiB) the idle daemon still showed most of the GPU in use. Call it
+    once the op has returned and its exception, whose traceback pins the op's tensors, is gone."""
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 _peer: dict[tuple[int, int], bool] = {}
 
 

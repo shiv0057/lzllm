@@ -210,10 +210,14 @@ def _to_gpu(t: torch.Tensor, device) -> torch.Tensor:
     return t.clone().to(device)
 
 
-def _hist_rows(w: torch.Tensor) -> torch.Tensor:
-    e = (w.view(torch.int16).to(torch.int32) >> 7) & 0xFF
+def _hist_rows(w: torch.Tensor, chunk_elems: int = 1 << 24) -> torch.Tensor:
+    """Per-row histogram of the BF16 exponents, in row chunks: done in one go, the int64 index and
+    int32 temporaries take 16 B per weight (Qwen3-4B embedding: ~6 GiB, OOM on an 8 GiB GPU)."""
     h = torch.zeros(w.shape[0], 256, dtype=torch.int32, device=w.device)
-    h.scatter_add_(1, e.long(), torch.ones_like(e))
+    step = max(1, chunk_elems // max(1, w.shape[1]))
+    for r in range(0, w.shape[0], step):
+        e = ((w[r:r + step].view(torch.int16).to(torch.int32) >> 7) & 0xFF).long()
+        h[r:r + step].scatter_add_(1, e, torch.ones_like(e, dtype=torch.int32))
     return h
 
 
