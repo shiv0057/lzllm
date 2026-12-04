@@ -509,6 +509,8 @@ def _expert_view(fmt: str, st: dict, e: int, n: int, k: int, rowbase: bool | Non
         parts = {"sm": st["sm"][r], "bits": st["bits"], "rowstart": st["rowstart"][r], "slen": st["slen"][r],
                  "lim": st["lim"][e], "off": st["off"][e], "sym": st["sym"][e], "rbase": st["rbase"][r],
                  "_rowbase": rowbase}
+        if "sbase" in st:
+            parts["sbase"] = st["sbase"][r]
     return QLinear(fmt, (n, k), parts)
 
 

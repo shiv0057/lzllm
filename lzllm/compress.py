@@ -3,14 +3,16 @@
 Policies (design doc §7.6):
   speed    : every linear weight as ZN4-RS (1.33x, fused kernels faster than BF16 at batch 1..8)
   capacity : every linear weight as EH (~1.48x, slower)
-  balanced : ZN4-RS, switching the tensors with the largest savings to EH until the total
-             weight size fits `budget_bytes` (minimum share of EH that fits)
+  balanced : ZN4-RS, switching tensors to EH until the loaded weights fit `budget_bytes`, largest
+             saving per byte read per token first: a routed MoE expert is read by top_k / E of the tokens,
+             so its EH decode costs that much less than a dense tensor's (spec/SPEC_20_moe_compression.md)
 The token embedding is ZN4 in every policy (the engine decodes only the looked-up rows). Norms, biases and
 non-BF16 tensors are stored raw. Encoding runs on a GPU.
 """
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -237,7 +239,19 @@ def estimate(src: Path, device="cuda:0", cb: Callable[[Progress], None] | None =
     return out
 
 
-def choose(est: dict, policy: str, budget_bytes: int | None = None) -> dict[str, str]:
+def read_fraction(config: dict) -> Callable[[str], float]:
+    """Share of the tokens that read tensor `name` at decode: top_k / E for a routed MoE expert, else 1."""
+    import re
+    t = config.get("text_config", config)
+    e, k = t.get("num_experts") or t.get("num_local_experts"), t.get("num_experts_per_tok")
+    if not e or not k:
+        return lambda name: 1.0
+    pat = re.compile(r"\.(mlp|block_sparse_moe)\.experts\.\d+\.")
+    return lambda name: k / e if pat.search(name) else 1.0
+
+
+def choose(est: dict, policy: str, budget_bytes: int | None = None,
+           frac: Callable[[str], float] | None = None) -> dict[str, str]:
     def nb(e, fmt):
         return e[fmt] if e[fmt] is not None else None
     fmts = {}
@@ -253,15 +267,31 @@ def choose(est: dict, policy: str, budget_bytes: int | None = None) -> dict[str,
     if policy == "balanced":
         if budget_bytes is None:
             raise ValueError("balanced policy needs a budget")
+        # tensors the engine never loads (DROPPED: vision tower, MTP head; kept for `lzllm export`) cost no VRAM
+        # and no decode time: always the smaller EH, and not counted against the budget (= loaded weights)
+        for k in fmts:
+            if k.startswith(DROPPED) and fmts[k] == "zn4" and est[k]["eh"] is not None:
+                fmts[k] = "eh"
         def size_of(k): return est[k][fmts[k]] if fmts[k] != "raw" else (est[k]["raw"] or 0)
-        total = sum(size_of(k) for k in fmts)
-        cands = sorted((k for k in fmts if fmts[k] == "zn4" and est[k]["eh"] is not None),
-                       key=lambda k: est[k]["zn4"] - est[k]["eh"], reverse=True)
-        for k in cands:
+        total = sum(size_of(k) for k in fmts if not k.startswith(DROPPED))
+        f = frac or (lambda name: 1.0)
+        # a layer's routed experts switch together: the grouped expert GEMV (moe.py / qwen35.py) needs every
+        # expert of the layer in one format, a mixed layer falls back to a per-expert loop (half the decode speed)
+        units: dict[str, list[str]] = {}
+        for k in fmts:
+            if fmts[k] == "zn4" and est[k]["eh"] is not None and k != EMBED:
+                m = _EXPERT_LAYER.search(k)
+                units.setdefault(m[1] if m else k, []).append(k)
+        def saving(ks): return sum(est[k]["zn4"] - est[k]["eh"] for k in ks)
+        for ks in sorted(units.values(), key=lambda ks: saving(ks) / f(ks[0]), reverse=True):
             if total <= budget_bytes: break
-            total -= est[k]["zn4"] - est[k]["eh"]
-            fmts[k] = "eh"
+            total -= saving(ks)
+            for k in ks:
+                fmts[k] = "eh"
     return fmts
+
+
+_EXPERT_LAYER = re.compile(r"^(.*\.(?:mlp|block_sparse_moe)\.experts)\.\d+\.")
 
 
 def compress(src: Path, out: Path, policy: str = "speed", budget_bytes: int | None = None, device: str = "cuda:0",
@@ -270,7 +300,8 @@ def compress(src: Path, out: Path, policy: str = "speed", budget_bytes: int | No
     t0 = time.time()
     if policy == "balanced":
         est = estimate(src, device, cb)
-        fmts = choose(est, policy, budget_bytes)
+        cfg = json.loads((src / "config.json").read_text()) if (src / "config.json").exists() else {}
+        fmts = choose(est, policy, budget_bytes, read_fraction(cfg))
     else:
         fmts = None
     out.mkdir(parents=True, exist_ok=True)

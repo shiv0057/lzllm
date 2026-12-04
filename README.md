@@ -39,9 +39,9 @@ In BF16 weights (16 bits = 1 sign + 8 exponent + 7 mantissa), exponents within e
 * **`ZN4-RS` (speed-oriented · `--policy speed`, ~1.30× weight compression)**
   Stores exponent offsets from a per-row base `rbase` as 4-bit nibbles (`nib`), while any outlier exponents outside the 15-value window are stored losslessly in a CSR escape table (`ecol` / `eexp`). Weights live in contiguous `16×256` tiles (`layout: "t16"`) with escape prefetching for high-throughput fused GEMV.
 * **`EH v2` (capacity-oriented · `--policy capacity`, ~1.43× weight compression)**
-  Entropy-codes exponents with length-limited canonical Huffman coding (max 12 bits) split into 32 parallel bitstreams per row for parallel GPU decoding.
+  Entropy-codes exponents with length-limited canonical Huffman coding (max 12 bits) split into 32 parallel bitstreams per row for parallel GPU decoding. The 32 lane lengths of a row are stored as one `int16` row minimum plus `uint8` offsets (34 B instead of 64 B per row; older models with `int16` lane lengths load unchanged), which matters most for narrow MoE experts (`down_proj`, K = 768: `1.409× → 1.449×`).
 * **Balanced Policy (`--policy balanced --budget-gb <GiB>`)**
-  Assigns `EH v2` to the highest-savings tensors until the target VRAM budget is met, keeping the remaining linear layers in `ZN4-RS` (embedding layers remain uncompressed).
+  Switches tensors to `EH v2` until the loaded weights fit the budget, largest saving per byte read per token first: a routed MoE expert is read by only `top_k / E` of the tokens (8 / 256 on Qwen3.5-MoE), so experts go to `EH v2` before attention and `lm_head`, which every token reads. A layer's experts switch together, so the grouped expert GEMV (one format per layer) stays in use. Tensors the engine never loads (MTP head, vision tower; kept for `lzllm export`) are always `EH v2` and do not count against the budget. The token embedding stays `ZN4-RS`.
 
 ### 2. Why Decode Gets Faster Despite Added Decompression
 
@@ -106,6 +106,7 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 | `LZLLM_HOME` | `~/.lzllm` | Storage root for downloaded (`hf/`) and compressed (`models/`) models |
 | `LZLLM_GPU_MEM_FRACTION` | `0.85` | Usable VRAM fraction per GPU (can raise to `0.95` on headless servers) |
 | `LZLLM_FUSED_MAX_M` | `8` | Set to `0` (with `LZLLM_FUSED_OPS=0`) to disable fused paths for bit-exact HF parity checks |
+| `LZLLM_EH_COMPACT` | `1` | Compression time: set to `0` to write `EH v2` lane lengths as `int16` (older layout, for A/B); both layouts load |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
 
 ---
@@ -194,7 +195,11 @@ All numbers are measured with `lzllm bench` (continuous 256-token decode). Units
 | **Qwen3-30B-A3B** (48L, MoE) | R9700 + 7900 XTX | `EH v2` | 40.0 | 1.44× | **17.5** | 335 |
 | **Qwen3.5-MoE (35B-A3B)** (40L VRAM, grouped) | R9700 + 7900 XTX | `EH v2` | — | — | **15.1** | 74 |
 | **Qwen3.5-MoE (35B-A3B)** (4L offload, grouped) | R9700 + 7900 XTX | `ZN4-RS` | — | — | **12.9** | 78 |
+| **Qwen3.5-MoE (35B-A3B)** (4L offload, 2026-12-04) | R9700 + 7900 XTX | `ZN4-RS` | 49.1 | 1.31× | **14.9** | 91 |
+| **Qwen3.5-MoE (35B-A3B)** (all VRAM, 2026-12-04) | R9700 + 7900 XTX | `EH v2` experts + `ZN4-RS` | 44.4 | 1.45× | **18.9** | 78 |
 
+> The two 2026-12-04 rows were measured back to back with `lzllm bench` (`ctx 4096`). Compressed size is the weights the engine loads (the balanced model, `--policy balanced --budget-gb 44.4`: every routed expert in `EH v2` with compact lane lengths, attention and `lm_head` in `ZN4-RS`; it also stores 1.9 GiB of MTP / vision tensors for `lzllm export`; `export --check` reproduces all 16 source files). With compact lane lengths, Qwen3-30B-A3B in `EH v2` is estimated at `38.6 GiB` (`1.474×`, previously `1.450×` for the same tensors).
+>
 > On Qwen3.5-MoE, grouping the 8 routed experts into a single grouped GEMV launch sped up decode by `1.93×` on `EH v2` (`7.85 → 15.1 Tok/s`) and `1.69×` on `ZN4-RS` (`7.63 → 12.9 Tok/s`).
 
 ### 3. Long-Context Quality Verification (WikiText-2 · 2,048 Tokens)

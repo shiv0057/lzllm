@@ -6,7 +6,10 @@ Parts of one weight W[N, K] (K % 128 == 0):
                              (column c -> lane c % 32, position c // 32), concatenated per row without
                              padding; each row starts on a word boundary
   rowstart int32 [N]         first word of each row
-  slen     int16 [N, 32]     bit length of each lane stream (prefix-summed in the kernel)
+  slen     uint8 [N, 32]     bit length of each lane stream minus sbase[row] (prefix-summed in the kernel)
+  sbase    int16 [N]         shortest lane of the row, in bits (compact layout, spec/SPEC_20_moe_compression.md).
+                             Without sbase (older models, or a row spread > 255): slen is int16 [N, 32], the
+                             lane lengths themselves. Both layouts load as stored.
   lim      int32 [16]        canonical Huffman limits (left-justified to LMAX bits)
   off      int32 [16]        rank offset per code length
   sym      int16 [256]       symbol by canonical rank
@@ -26,7 +29,9 @@ from . import tuning
 LMAX = 12
 L = 32
 CHUNK_ROWS = 1024
-PARTS = ("sm", "bits", "rowstart", "slen", "lim", "off", "sym", "rbase")
+PARTS = ("sm", "bits", "rowstart", "slen", "lim", "off", "sym", "rbase")     # + "sbase" (compact layout)
+import os as _os
+COMPACT = _os.environ.get("LZLLM_EH_COMPACT", "1") != "0"     # encode: 0 = old int16 lane lengths (A/B)
 
 
 def supported(shape: tuple[int, ...]) -> bool:
@@ -95,7 +100,7 @@ def plan(w: torch.Tensor) -> tuple[torch.Tensor, int]:
         hist = _rel_hist(h, rb).tolist()
         lens = _code_lengths(hist)
         bits = sum(f * l for f, l in zip(hist, lens))
-        size = n * k + bits // 8 + n * (4 + 2 * L) + (n if bool(rb.any()) else 0) + 640
+        size = n * k + bits // 8 + n * (4 + (L + 2 if COMPACT else 2 * L)) + (n if bool(rb.any()) else 0) + 640
         if best is None or size < best[1]:
             best = (rb, size)
     return best
@@ -156,16 +161,24 @@ def encode(w: torch.Tensor, rb: torch.Tensor | None = None) -> dict[str, torch.T
     assert int(rowstart[-1] + rw[-1]) < 2**31
     allw = torch.cat(words + [torch.zeros(3, dtype=torch.int64, device=dev)])
     allw = torch.where(allw >= 2**31, allw - 2**32, allw).to(torch.int32)
-    return {"sm": torch.cat(sms).contiguous(), "bits": allw.contiguous(), "rowstart": rowstart.to(torch.int32).contiguous(),
-            "slen": torch.cat(slens).to(torch.int16).contiguous(),
-            "lim": torch.tensor(lim, dtype=torch.int32, device=dev), "off": torch.tensor(off, dtype=torch.int32, device=dev),
-            "sym": torch.tensor(symtab, dtype=torch.int16, device=dev), "rbase": rb.to(torch.uint8).contiguous()}
+    out = {"sm": torch.cat(sms).contiguous(), "bits": allw.contiguous(), "rowstart": rowstart.to(torch.int32).contiguous(),
+           "lim": torch.tensor(lim, dtype=torch.int32, device=dev), "off": torch.tensor(off, dtype=torch.int32, device=dev),
+           "sym": torch.tensor(symtab, dtype=torch.int16, device=dev), "rbase": rb.to(torch.uint8).contiguous()}
+    sl = torch.cat(slens)
+    base = sl.min(1).values
+    if COMPACT and int((sl.max(1).values - base).max()) <= 255:
+        out["slen"] = (sl - base[:, None]).to(torch.uint8).contiguous()
+        out["sbase"] = base.to(torch.int16).contiguous()
+    else:
+        out["slen"] = sl.to(torch.int16).contiguous()
+    return out
 
 
 @triton.jit
-def _eh_kernel(SM, BITS, RS, SL, LIM, OFF, SYM, RB, X, Y, OUT, N, K, M, GI, XS,
+def _eh_kernel(SM, BITS, RS, SL, LIM, OFF, SYM, RB, SB, X, Y, OUT, N, K, M, GI, XS,
                MP: tl.constexpr, BN: tl.constexpr, MODE: tl.constexpr, ROWBASE: tl.constexpr,
-               G: tl.constexpr = 4, LM: tl.constexpr = 12, GROUPED: tl.constexpr = False):
+               G: tl.constexpr = 4, LM: tl.constexpr = 12, GROUPED: tl.constexpr = False,
+               COMPACT: tl.constexpr = False):
     """MODE 0: decode to OUT.  MODE 1: vector GEMV/GEMM.  MODE 2: tl.dot.
 
     GROUPED (MODE 1, M = 1): G matrices of N rows stacked by `concat` (tables LIM [G, 16], OFF [G, 16],
@@ -188,7 +201,11 @@ def _eh_kernel(SM, BITS, RS, SL, LIM, OFF, SYM, RB, X, Y, OUT, N, K, M, GI, XS,
     ll = tl.arange(0, LN)
     rm = tl.arange(0, MP)
     wbase = tl.load(RS + rn).to(tl.int64)[:, None]
-    sl = tl.load(SL + rn[:, None] * LN + ll[None, :]).to(tl.int32) & 0xFFFF
+    if COMPACT:     # uint8 lane length above the row's shortest lane (SB, int16)
+        sl = (tl.load(SL + rn[:, None] * LN + ll[None, :]).to(tl.int32) & 0xFF) + \
+            (tl.load(SB + rn).to(tl.int32) & 0xFFFF)[:, None]
+    else:
+        sl = tl.load(SL + rn[:, None] * LN + ll[None, :]).to(tl.int32) & 0xFFFF
     b = tl.cumsum(sl, axis=1) - sl
     if ROWBASE:
         rb = tl.load(RB + rn).to(tl.int32)[:, None]
@@ -232,7 +249,11 @@ def _eh_kernel(SM, BITS, RS, SL, LIM, OFF, SYM, RB, X, Y, OUT, N, K, M, GI, XS,
 
 
 def _args(p):
-    return p["sm"], p["bits"], p["rowstart"], p["slen"], p["lim"], p["off"], p["sym"], p["rbase"]
+    return p["sm"], p["bits"], p["rowstart"], p["slen"], p["lim"], p["off"], p["sym"], p["rbase"], p.get("sbase", p["rowstart"])
+
+
+def _compact(p) -> bool:
+    return "sbase" in p
 
 
 def _rowbase(p) -> bool:
@@ -259,7 +280,8 @@ def matmul(x: torch.Tensor, p: dict, n: int, k: int, out: torch.Tensor | None = 
         cb, _, warps = tuning.get("eh.dot", x.device)
         bn, mode, mp = _bn(n, max(cb, 16)), 2, 16
     with torch.cuda.device(x.device):   # Triton launches on the *current* device
-        _eh_kernel[(n // bn,)](*_args(p), x, y, y, n, k, m, x, 0, MP=mp, BN=bn, MODE=mode, ROWBASE=_rowbase(p), num_warps=warps)
+        _eh_kernel[(n // bn,)](*_args(p), x, y, y, n, k, m, x, 0, MP=mp, BN=bn, MODE=mode, ROWBASE=_rowbase(p),
+                                 COMPACT=_compact(p), num_warps=warps)
     return y
 
 
@@ -269,7 +291,7 @@ def decode(p: dict, n: int, k: int, out: torch.Tensor) -> torch.Tensor:
     bn = _bn(n, cb)
     with torch.cuda.device(out.device):   # Triton launches on the *current* device
         _eh_kernel[(n // bn,)](*_args(p), out, out, out, n, k, 1, out, 0, MP=1, BN=bn, MODE=0,
-                               ROWBASE=_rowbase(p), num_warps=warps)
+                               ROWBASE=_rowbase(p), COMPACT=_compact(p), num_warps=warps)
     return out
 
 
@@ -282,12 +304,13 @@ def concat(ps: list[dict]) -> dict:
         words.append(p["bits"])
         off += p["bits"].numel()
     assert off < 2**31
+    assert len({_compact(p) for p in ps}) == 1, "eh.concat: mixed lane-length layouts"
     cat = lambda key: torch.cat([p[key] for p in ps]).contiguous()
     return {"sm": cat("sm"), "bits": torch.cat(words).contiguous(), "rowstart": torch.cat(rs).to(torch.int32).contiguous(),
             "slen": cat("slen"), "lim": torch.stack([p["lim"] for p in ps]).contiguous(),
             "off": torch.stack([p["off"] for p in ps]).contiguous(),
             "sym": torch.stack([p["sym"] for p in ps]).contiguous(), "rbase": cat("rbase"),
-            "_rowbase": any(_rowbase(p) for p in ps)}
+            "_rowbase": any(_rowbase(p) for p in ps), **({"sbase": cat("sbase")} if _compact(ps[0]) else {})}
 
 
 def grouped_gemv(x: torch.Tensor, p: dict, gi: torch.Tensor, n: int, k: int, out: torch.Tensor | None = None) -> torch.Tensor:
@@ -301,5 +324,5 @@ def grouped_gemv(x: torch.Tensor, p: dict, gi: torch.Tensor, n: int, k: int, out
     xs = 0 if x.shape[0] == 1 else k
     with torch.cuda.device(x.device):
         _eh_kernel[(n // bn, g)](*_args(p), x, y, y, n, k, 1, gi, xs, MP=1, BN=bn, MODE=1,
-                                 ROWBASE=bool(p["_rowbase"]), GROUPED=True, num_warps=warps)
+                                 ROWBASE=bool(p["_rowbase"]), GROUPED=True, COMPACT=_compact(p), num_warps=warps)
     return y
