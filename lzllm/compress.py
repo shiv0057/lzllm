@@ -226,7 +226,8 @@ def estimate(src: Path, device="cuda:0", cb: Callable[[Progress], None] | None =
         sl = f.get_slice(k)
         shape, dt = tuple(sl.get_shape()), sl.get_dtype()
         nbytes = 2 * int(torch.tensor(shape).prod()) if dt == "BF16" else None
-        e = {"raw": nbytes, "zn4": None, "eh": None}
+        e = {"raw": nbytes, "zn4": None, "eh": None, "shape": list(shape),
+             "bytes": int(torch.tensor(shape).prod()) * _DTYPE_BYTES.get(dt, 2)}
         if nbytes is not None and (_is_linear(k, shape, dt) or _is_embed(k, shape, dt)):
             w = _to_gpu(f.get_tensor(k), device)
             if zn4.supported(shape):
@@ -267,31 +268,79 @@ def choose(est: dict, policy: str, budget_bytes: int | None = None,
     if policy == "balanced":
         if budget_bytes is None:
             raise ValueError("balanced policy needs a budget")
-        # tensors the engine never loads (DROPPED: vision tower, MTP head; kept for `lzllm export`) cost no VRAM
-        # and no decode time: always the smaller EH, and not counted against the budget (= loaded weights)
-        for k in fmts:
-            if k.startswith(DROPPED) and fmts[k] == "zn4" and est[k]["eh"] is not None:
-                fmts[k] = "eh"
-        def size_of(k): return est[k][fmts[k]] if fmts[k] != "raw" else (est[k]["raw"] or 0)
-        total = sum(size_of(k) for k in fmts if not k.startswith(DROPPED))
-        f = frac or (lambda name: 1.0)
-        # a layer's routed experts switch together: the grouped expert GEMV (moe.py / qwen35.py) needs every
-        # expert of the layer in one format, a mixed layer falls back to a per-expert loop (half the decode speed)
-        units: dict[str, list[str]] = {}
-        for k in fmts:
-            if fmts[k] == "zn4" and est[k]["eh"] is not None and k != EMBED:
-                m = _EXPERT_LAYER.search(k)
-                units.setdefault(m[1] if m else k, []).append(k)
-        def saving(ks): return sum(est[k]["zn4"] - est[k]["eh"] for k in ks)
-        for ks in sorted(units.values(), key=lambda ks: saving(ks) / f(ks[0]), reverse=True):
+        total, units = _balanced_steps(est, fmts, frac)
+        for ks in units:
             if total <= budget_bytes: break
-            total -= saving(ks)
+            total -= _saving(est, ks)
             for k in ks:
                 fmts[k] = "eh"
     return fmts
 
 
+_DTYPE_BYTES = {"F64": 8, "I64": 8, "F32": 4, "I32": 4, "BF16": 2, "F16": 2, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
+AUTO_CTX = 8192          # /load default
+
+
+class _Sketch:
+    """Stand-in for a CompressedModel that placement can plan from: manifest tensors + config only."""
+    def __init__(self, est: dict, fmts: dict, config: dict):
+        self.config, self.path = config, None
+        self.manifest = {"tensors": {
+            k: {"fmt": fmts[k], "shape": e["shape"],
+                "nbytes": e[fmts[k]] if fmts[k] != "raw" and e[fmts[k]] is not None else e["bytes"]}
+            for k, e in est.items() if not k.startswith(DROPPED)}}
+
+
+def auto_budget(est: dict, config: dict, gpus=None, ctx: int = AUTO_CTX) -> tuple[int, bool]:
+    """Largest balanced budget whose loaded weights fit the GPUs without offload (spec/SPEC_25_auto_budget.md).
+
+    Returns (budget_bytes, fits); fits is False when even all-EH needs host offload (budget 0 = all EH)."""
+    from .placement import make_plan
+    if gpus is None:
+        import dataclasses
+        gpus = [dataclasses.replace(g, usable=g.usable + torch.cuda.memory_reserved(g.index))
+                for g in gpu.list_gpus()]
+    gpus = [g for g in gpus if g.supported]
+    if not gpus:
+        raise ValueError("no supported GPU to size the budget for; pass --budget <GiB>")
+    frac = read_fraction(config)
+
+    def fits(b):
+        return make_plan(_Sketch(est, choose(est, "balanced", b, frac), config), gpus, ctx, False).fits
+    # the VRAM a plan needs is not monotone in the budget (a mixed q|k|v group is not merged and needs a
+    # smaller prefill scratch), so try every step of `choose`, from all ZN4-RS down to all EH
+    total, units = _balanced_steps(est, choose(est, "speed"), frac)
+    for ks in [[]] + units:
+        total -= _saving(est, ks)
+        if fits(total):
+            return total, True
+    return 0, False
+
+
 _EXPERT_LAYER = re.compile(r"^(.*\.(?:mlp|block_sparse_moe)\.experts)\.\d+\.")
+
+
+def _saving(est, ks): return sum(est[k]["zn4"] - est[k]["eh"] for k in ks)
+
+
+def _balanced_steps(est: dict, fmts: dict, frac=None) -> tuple[int, list[list[str]]]:
+    """Speed-policy loaded total and the units (tensor groups) balanced switches to EH, in order."""
+    # tensors the engine never loads (DROPPED: vision tower, MTP head; kept for `lzllm export`) cost no VRAM
+    # and no decode time: always the smaller EH, and not counted against the budget (= loaded weights)
+    for k in fmts:
+        if k.startswith(DROPPED) and fmts[k] == "zn4" and est[k]["eh"] is not None:
+            fmts[k] = "eh"
+    def size_of(k): return est[k][fmts[k]] if fmts[k] != "raw" else (est[k]["raw"] or 0)
+    total = sum(size_of(k) for k in fmts if not k.startswith(DROPPED))
+    f = frac or (lambda name: 1.0)
+    # a layer's routed experts switch together: the grouped expert GEMV (moe.py / qwen35.py) needs every
+    # expert of the layer in one format, a mixed layer falls back to a per-expert loop (half the decode speed)
+    units: dict[str, list[str]] = {}
+    for k in fmts:
+        if fmts[k] == "zn4" and est[k]["eh"] is not None and k != EMBED:
+            m = _EXPERT_LAYER.search(k)
+            units.setdefault(m[1] if m else k, []).append(k)
+    return total, sorted(units.values(), key=lambda ks: _saving(est, ks) / f(ks[0]), reverse=True)
 
 
 def compress(src: Path, out: Path, policy: str = "speed", budget_bytes: int | None = None, device: str = "cuda:0",
@@ -301,9 +350,14 @@ def compress(src: Path, out: Path, policy: str = "speed", budget_bytes: int | No
     if policy == "balanced":
         est = estimate(src, device, cb)
         cfg = json.loads((src / "config.json").read_text()) if (src / "config.json").exists() else {}
+        budget_auto = budget_bytes is None
+        if budget_auto:
+            budget_bytes, ok = auto_budget(est, cfg)
+            if cb: cb(Progress("scan", 1, 1, "", f"budget {budget_bytes / 2**30:.1f} GiB (auto)"
+                               + ("" if ok else ": does not fit in VRAM even as all EH, needs host offload")))
         fmts = choose(est, policy, budget_bytes, read_fraction(cfg))
     else:
-        fmts = None
+        fmts, budget_auto = None, False
     out.mkdir(parents=True, exist_ok=True)
     extra = meta_dir(source_name or src.name)
     for fn in META_FILES:
@@ -316,6 +370,8 @@ def compress(src: Path, out: Path, policy: str = "speed", budget_bytes: int | No
     entries = list(_iter_tensors(src))
     manifest = {"format_version": FORMAT_VERSION, "source": source_name or str(src), "policy": policy,
                 "budget_bytes": budget_bytes, "tensors": {}, "stats": {}}
+    if budget_auto:
+        manifest["budget_auto"] = True
     if cb: cb(Progress("scan", 0, 1, "", "hashing the source files"))
     manifest["source_files"] = source_files(src)
     smap: dict = {}

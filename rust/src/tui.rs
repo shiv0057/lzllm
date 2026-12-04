@@ -445,10 +445,13 @@ impl App {
             self.say(format!("  none      {:>10}", gib(raw as u64)));
             self.say(format!("  speed     {:>10}  {:.3}x", gib(spd as u64), raw / spd.max(1.0)));
             self.say(format!("  capacity  {:>10}  {:.3}x", gib(cap as u64), raw / cap.max(1.0)));
-            self.print(vec![dim(format!("  balanced: --budget between {:.1} and {:.1}", spd / 1073741824.0, cap / 1073741824.0))]);
+            self.print(vec![dim(format!("  balanced: --budget between {:.1} and {:.1} (omit it to fit the GPUs here)", spd / 1073741824.0, cap / 1073741824.0))]);
         } else if what.starts_with("compress") {
             self.print(vec![Span::raw("  "), ok_mark(), Span::raw(format!("{}  {:.3}x  {}  ({:.0}s)", ev["name"].as_str().unwrap_or(""),
-                                                                              f(&ev["ratio"]), gib(ev["size"].as_u64().unwrap_or(0)), f(&ev["seconds"])))]);
+                                                                              f(&ev["ratio"]), gib(ev["size"].as_u64().unwrap_or(0)), f(&ev["seconds"]))),
+                            dim(if ev["budget_auto"].as_bool() == Some(true) {
+                                format!("  budget {:.1} GiB (auto)", ev["budget_bytes"].as_u64().unwrap_or(0) as f64 / 1073741824.0)
+                            } else { String::new() })]);
             self.refresh_names();
         } else if what.starts_with("pull") {
             self.print(vec![Span::raw("  "), ok_mark(), Span::raw(ev["path"].as_str().unwrap_or("").to_string())]);
@@ -606,9 +609,6 @@ impl App {
                 let policy = pos.get(1).cloned().unwrap_or("speed".into());
                 if !POLICIES.contains(&policy.as_str()) {
                     bail!("policy must be one of {}", POLICIES.join(", "));
-                }
-                if policy == "balanced" && budget.is_none() {
-                    bail!("balanced needs --budget <GiB> (see /estimate)");
                 }
                 let what = format!("compress {}", name.clone().unwrap_or(format!("{src}-{policy}")));
                 self.start(Group::Gpu, "compress", json!({"source": src, "policy": policy, "name": name,

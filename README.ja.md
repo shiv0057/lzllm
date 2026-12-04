@@ -52,8 +52,8 @@ BF16 重み（16 bit = 符号 1 + 指数 8 + 仮数 7）は、行ごとに指数
   行ごとの基準指数 `rbase` からの差分を 4 bit ニブル（`nib`）で格納し、15 段階のウィンドウ外に出た外れ値指数は CSR 形式のエスケープ配列（`ecol` / `eexp`）で 100% 無欠損保存します。メモリは `16×256` タイル連続配置（`layout: "t16"`）で保持し、エスケープ先読みと融合 GEMV カーネルで高速に読み出します。
 * **`EH v2`（容量重視・`--policy capacity`、重み圧縮率 約 1.43×）**
   指数部を長さ制限付き正準ハフマン符号（最大 12 bit）でエントロピー符号化し、1 行を 32 並列のビットストリームへ分割して GPU 上で並列伸長します。1 行 32 本のレーン長は、行の最小値（`int16`）とそこからの差（`uint8`）で持ちます（1 行 64 B → 34 B。`int16` のレーン長を持つ以前のモデルもそのまま読めます）。幅の狭い MoE のエキスパートで効きます（`down_proj`、K = 768：`1.409× → 1.449×`）。
-* **バランス配置（`--policy balanced --budget-gb <GiB>`）**
-  ロードする重みが予算に収まるまで、「1 トークンあたりに読む量に対して縮む量」の大きいテンソルから `EH v2` へ切り替えます。ルーティングされる MoE のエキスパートは `top_k / E` のトークンにしか読まれない（Qwen3.5-MoE では 8 / 256）ので、毎トークン読むアテンションや `lm_head` より先に `EH v2` になります。エキスパートは層ごとにまとめて切り替えるので、層ごとに形式が揃っていることが条件の grouped GEMV がそのまま使えます。エンジンが読まないテンソル（MTP ヘッド、ビジョン部。`lzllm export` 用に保存）は常に `EH v2` で、予算には数えません。埋め込み層は `ZN4-RS` のままです。
+* **バランス配置（`--policy balanced [--budget-gb <GiB>]`）**
+  ロードする重みが予算に収まるまで、「1 トークンあたりに読む量に対して縮む量」の大きいテンソルから `EH v2` へ切り替えます。ルーティングされる MoE のエキスパートは `top_k / E` のトークンにしか読まれない（Qwen3.5-MoE では 8 / 256）ので、毎トークン読むアテンションや `lm_head` より先に `EH v2` になります。エキスパートは層ごとにまとめて切り替えるので、層ごとに形式が揃っていることが条件の grouped GEMV がそのまま使えます。エンジンが読まないテンソル（MTP ヘッド、ビジョン部。`lzllm export` 用に保存）は常に `EH v2` で、予算には数えません。埋め込み層は `ZN4-RS` のままです。予算を省くと、この PC の GPU に `ctx 8192`・オフロードなしで載る中で最も速い（`ZN4-RS` が最も多い）組み合わせを自動で選びます（[spec](spec/SPEC_25_auto_budget.md)）。
 
 ### 2. なぜ伸長処理が増えてもトークン出力が速くなるのか
 
@@ -143,7 +143,7 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
   ━━━━━━━━━━━━━━━━━━──────────  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 > /estimate Qwen--Qwen3-8B
 > /compress Qwen--Qwen3-8B speed                     # speed (ZN4-RS) | capacity (EH v2) | none
-> /compress Qwen--Qwen3-30B-A3B balanced --budget 41 # VRAM 予算に合わせて圧縮（MoE エキスパートを層ごとに EH v2 化）
+> /compress Qwen--Qwen3-30B-A3B balanced            # この PC の GPU に載るように圧縮（MoE エキスパートを層ごとに EH v2 化。--budget 41 で指定も可）
 > /export Qwen--Qwen3-8B-speed --check               # SHA-256 で元チェックポイントとのバイト完全一致を検証
   ✓ identical to the source (sha256 verified)
 > /load Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192
@@ -161,8 +161,8 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 | :--- | :--- |
 | `/list` / `/gpus` / `/help` | ソース・圧縮済みモデル一覧（方式・サイズ・圧縮率・復元検証状態・ZN4/EH/RAW 数・空き容量）、GPU・利用可能 VRAM、コマンド一覧の表示 |
 | `/pull <org/name>` / `/import <dir> [org/name]` | Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完） |
-| `/estimate <src>` | 圧縮前に各方式（`raw` / `speed` / `capacity`）のサイズを見積もり |
-| `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | 無損失圧縮を実行（`balanced` は `--budget <GiB>` が必須） |
+| `/estimate <src>` | 各方式（`raw` / `speed` / `capacity`）のサイズと `balanced` の予算の範囲を見積もり（任意） |
+| `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | 無損失圧縮を実行（`balanced` で `--budget` を省くと、この PC の GPU に載るように自動で決める） |
 | `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証。Python TUI / CLI） |
 | `/rm <name>... [-y] [--force]` | 圧縮／ソースモデルを削除（復元不能なソースは `--force` なしでは保護。Python TUI / CLI） |
 | `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | 配置計画の確認・指定順での GPU ロード（2 枚以上のオフロード時はデュアル PCIe 並列転送を自動適用）・アンロード |
@@ -180,7 +180,8 @@ lzllm pull Qwen/Qwen3-8B                                   # HF からモデル�
 lzllm import /path/to/model --repo Qwen/Qwen3-8B           # ローカルディレクトリを登録
 lzllm list                                                 # ソース・圧縮済みモデル一覧・ディスク空き容量
 lzllm compress Qwen--Qwen3-8B --policy speed               # speed (ZN4-RS) | capacity (EH v2) | none
-lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced      # この PC の GPU に載るように圧縮（予算は自動）
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g   # 予算を指定
 lzllm import-gguf model-Q4_K_M.gguf --hf unsloth/Llama-3.3-70B-Instruct   # GGUF を登録（config とトークナイザーは --hf から）
 lzllm export Qwen--Qwen3-8B-speed --check                  # 元チェックポイントとのバイト一致検証（--out で復元）
 lzllm rm <name>... [-y] [--force]                          # モデル削除

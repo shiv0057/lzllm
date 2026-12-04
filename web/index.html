@@ -267,7 +267,7 @@
             <span class="card-badge green">BALANCED · EXPORT · SAFE RM</span>
             <h3 data-i18n="usage_tui_exp_h3">予算圧縮（balanced）・完全復元・安全な削除</h3>
             <p data-i18n-html="usage_tui_exp_p">
-              <code>/estimate</code> 後に <code>/compress &lt;src&gt; balanced --budget GiB</code> で VRAM 予算ぴったりに無損失圧縮。<code>/export --check</code> で元 safetensors の SHA-256 一致を検証でき、<code>/rm</code> は復元可能なソースのみ安全に削除します。
+              <code>/compress &lt;src&gt; balanced</code> で、この PC の GPU に載る最も速い組み合わせを自動で選んで無損失圧縮（<code>--budget GiB</code> で指定も可）。<code>/export --check</code> で元 safetensors の SHA-256 一致を検証でき、<code>/rm</code> は復元可能なソースのみ安全に削除します。
             </p>
           </div>
         </div>
@@ -281,7 +281,7 @@
   <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 <span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B
 <span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-8B <span class="c-flag">speed</span>                     <span class="c-dim"># speed (ZN4-RS) | capacity (EH v2) | none</span>
-<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-30B-A3B <span class="c-flag">balanced --budget 41</span> <span class="c-dim"># 予算に合わせて MoE 層ごとに EH v2 化</span>
+<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-30B-A3B <span class="c-flag">balanced</span>             <span class="c-dim"># GPU に載るよう MoE 層ごとに EH v2 化</span>
 <span class="c-prompt">&gt;</span> /export Qwen--Qwen3-8B-speed <span class="c-flag">--check</span>               <span class="c-dim"># SHA-256 で元チェックポイントとのバイト一致を検証</span>
   <span class="c-ok">✓ identical to the source (sha256 verified)</span>
 <span class="c-prompt">&gt;</span> /load Qwen--Qwen3-8B-speed <span class="c-flag">--gpus 1,0 --ctx 8192</span>
@@ -314,7 +314,7 @@
                 </tr>
                 <tr>
                   <td><code>/estimate &lt;src&gt;</code> / <code>/compress &lt;src&gt; [policy] [--budget GiB] [--name N]</code></td>
-                  <td data-i18n-html="usage_tui_2">各方式のサイズ見積もり・無損失圧縮（<code>speed</code> / <code>balanced --budget GiB</code> / <code>capacity</code> / <code>none</code>）</td>
+                  <td data-i18n-html="usage_tui_2">各方式のサイズ見積もり・無損失圧縮（<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>）</td>
                 </tr>
                 <tr>
                   <td><code>/export &lt;model&gt; [--check] [--out DIR]</code></td>
@@ -352,7 +352,7 @@
                 </tr>
                 <tr>
                   <td><code>lzllm pull</code> / <code>import</code> / <code>compress [--policy ...] [--budget-gb GiB]</code></td>
-                  <td data-i18n-html="usage_cli_prep">モデル取得・ローカル登録・無損失圧縮（<code>speed</code> / <code>balanced --budget-gb</code> / <code>capacity</code> / <code>none</code>・<code>--name</code>）</td>
+                  <td data-i18n-html="usage_cli_prep">モデル取得・ローカル登録・無損失圧縮（<code>speed</code> / <code>balanced [--budget-gb]</code> / <code>capacity</code> / <code>none</code>・<code>--name</code>）</td>
                 </tr>
                 <tr>
                   <td><code>lzllm export &lt;model&gt; [--out DIR] [--check]</code> / <code>lzllm rm &lt;name&gt;...</code></td>

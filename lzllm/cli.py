@@ -5,7 +5,7 @@
   lzllm list                            sources and compressed models (sizes, free disk space)
   lzllm export <model> [--out DIR] [--check]   rebuild the original checkpoint byte for byte (--check: verify only)
   lzllm rm <name>... [-y] [--force]     delete compressed models / source models (a source only if restorable)
-  lzllm compress <source> [--policy speed|balanced|capacity] [--budget-gb X] [--name N]
+  lzllm compress <source> [--policy speed|balanced|capacity] [--budget-gb X (balanced; default: fit the GPUs here)] [--name N]
   lzllm plan <model> [--gpus 0,1] [--ctx 8192] [--no-offload]
   lzllm run <model> [--prompt ...]      interactive chat (or one prompt) in the terminal
   lzllm bench <model> [--gpus 0]        prefill / decode speed
@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--force", action="store_true", help="also delete what cannot be restored")
     p = sub.add_parser("compress"); p.add_argument("source"); p.add_argument("--policy", default="speed",
                                                                               choices=["speed", "balanced", "capacity", "none"])
-    p.add_argument("--budget-gb", type=float); p.add_argument("--name"); p.add_argument("--device", default="cuda:0")
+    p.add_argument("--budget-gb", type=float, help="balanced; default: fit the GPUs here"); p.add_argument("--name"); p.add_argument("--device", default="cuda:0")
     for name in ("plan", "run", "bench"):
         p = sub.add_parser(name); p.add_argument("model"); p.add_argument("--gpus"); p.add_argument("--ctx", type=int, default=8192)
         p.add_argument("--no-offload", action="store_true")

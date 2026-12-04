@@ -52,8 +52,8 @@ In BF16 weights (16 bits = 1 sign + 8 exponent + 7 mantissa), exponents within e
   Stores exponent offsets from a per-row base `rbase` as 4-bit nibbles (`nib`), while any outlier exponents outside the 15-value window are stored losslessly in a CSR escape table (`ecol` / `eexp`). Weights live in contiguous `16×256` tiles (`layout: "t16"`) with escape prefetching for high-throughput fused GEMV.
 * **`EH v2` (capacity-oriented · `--policy capacity`, ~1.43× weight compression)**
   Entropy-codes exponents with length-limited canonical Huffman coding (max 12 bits) split into 32 parallel bitstreams per row for parallel GPU decoding. The 32 lane lengths of a row are stored as one `int16` row minimum plus `uint8` offsets (34 B instead of 64 B per row; older models with `int16` lane lengths load unchanged), which matters most for narrow MoE experts (`down_proj`, K = 768: `1.409× → 1.449×`).
-* **Balanced Policy (`--policy balanced --budget-gb <GiB>`)**
-  Switches tensors to `EH v2` until the loaded weights fit the budget, largest saving per byte read per token first: a routed MoE expert is read by only `top_k / E` of the tokens (8 / 256 on Qwen3.5-MoE), so experts go to `EH v2` before attention and `lm_head`, which every token reads. A layer's experts switch together, so the grouped expert GEMV (one format per layer) stays in use. Tensors the engine never loads (MTP head, vision tower; kept for `lzllm export`) are always `EH v2` and do not count against the budget. The token embedding stays `ZN4-RS`.
+* **Balanced Policy (`--policy balanced [--budget-gb <GiB>]`)**
+  Switches tensors to `EH v2` until the loaded weights fit the budget, largest saving per byte read per token first: a routed MoE expert is read by only `top_k / E` of the tokens (8 / 256 on Qwen3.5-MoE), so experts go to `EH v2` before attention and `lm_head`, which every token reads. A layer's experts switch together, so the grouped expert GEMV (one format per layer) stays in use. Tensors the engine never loads (MTP head, vision tower; kept for `lzllm export`) are always `EH v2` and do not count against the budget. The token embedding stays `ZN4-RS`. Without a budget, it picks the fastest mix (most `ZN4-RS`) that fits the GPUs on this machine in VRAM at `ctx 8192` with no offload ([spec](spec/SPEC_25_auto_budget.md)).
 
 ### 2. Why Decode Gets Faster Despite Added Decompression
 
@@ -143,7 +143,7 @@ Run `lzllm` (Python TUI) or `./rust/target/release/lzllm` (Rust inline TUI) with
   ━━━━━━━━━━━━━━━━━━──────────  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 > /estimate Qwen--Qwen3-8B
 > /compress Qwen--Qwen3-8B speed                     # speed (ZN4-RS) | capacity (EH v2) | none
-> /compress Qwen--Qwen3-30B-A3B balanced --budget 41 # fit VRAM budget (MoE experts -> EH v2 per layer)
+> /compress Qwen--Qwen3-30B-A3B balanced            # fit the GPUs here (MoE experts -> EH v2 per layer; or --budget 41)
 > /export Qwen--Qwen3-8B-speed --check               # Verify byte-for-byte SHA-256 match with source checkpoint
   ✓ identical to the source (sha256 verified)
 > /load Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192
@@ -161,8 +161,8 @@ Mount Fuji is approximately 3,776 meters tall...
 | :--- | :--- |
 | `/list` / `/gpus` / `/help` | List sources, compressed models (policy, size, ratio, export status, ZN4/EH/RAW counts) & free disk; inspect GPUs; show help |
 | `/pull <org/name>` / `/import <dir> [org/name]` | Download from Hugging Face or register a local directory (fetches missing tokenizer files) |
-| `/estimate <src>` | Estimate per-policy compressed sizes (`raw`, `speed`, `capacity`) before encoding |
-| `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | Losslessly compress a source model (`balanced` requires `--budget <GiB>`) |
+| `/estimate <src>` | Estimate per-policy compressed sizes (`raw`, `speed`, `capacity`) and the `balanced` budget range (optional) |
+| `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | Losslessly compress a source model (`balanced` without `--budget` fits the GPUs here) |
 | `/export <model> [--check] [--out DIR]` | Rebuild source safetensors byte-for-byte (`--check` verifies SHA-256 without writing; Python TUI & CLI) |
 | `/rm <name>... [-y] [--force]` | Delete compressed or source models (protects non-restorable sources unless `--force`; Python TUI & CLI) |
 | `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | Inspect placement plan, load GPUs in fill order (automatic dual-PCIe offload on 2+ GPUs), or unload |
@@ -180,7 +180,8 @@ lzllm pull Qwen/Qwen3-8B                                   # Download model from
 lzllm import /path/to/model --repo Qwen/Qwen3-8B           # Register local model directory
 lzllm list                                                 # List sources, compressed models, and free disk space
 lzllm compress Qwen--Qwen3-8B --policy speed               # speed (ZN4-RS) | capacity (EH v2) | none
-lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced      # Fit the GPUs here (auto budget)
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g   # Fixed budget
 lzllm import-gguf model-Q4_K_M.gguf --hf unsloth/Llama-3.3-70B-Instruct   # Register a GGUF (config + tokenizer from --hf)
 lzllm export Qwen--Qwen3-8B-speed --check                  # Verify byte-for-byte SHA-256 (--out to rebuild)
 lzllm rm <name>... [-y] [--force]                          # Safely remove models

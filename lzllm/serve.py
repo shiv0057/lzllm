@@ -39,7 +39,7 @@ Ops (arguments -> result of "done"):
                                             -> token_ids, text   (reference rendering by transformers, for
                                                checking the front end's own template / tokenizer)
     estimate {source}                       -> raw, speed, capacity (bytes), progress per tensor
-    compress {source, policy?, budget_bytes?, name?}   progress per tensor
+    compress {source, policy?, budget_bytes?, name?}   progress per tensor (balanced without budget: auto)
                                             -> name, path, size, ratio, seconds
     bench {token_ids, steps?}               -> prompt_tokens, steps, prefill_tps, decode_tps, decode_ms
     pull {repo}                             -> path; progress i / n = bytes done / total (interim, not cancellable)
@@ -411,8 +411,6 @@ class Server:
         s = self._source(req["source"])
         policy = req.get("policy", "speed")
         budget = req.get("budget_bytes")
-        if policy == "balanced" and budget is None:
-            raise ValueError("balanced needs budget_bytes")
         name = req.get("name") or f"{s.name}-{policy}"
         dest = store.models_dir() / name
         existed = dest.exists()
@@ -426,7 +424,8 @@ class Server:
             raise
         m = store.CompressedModel.open(out)
         st = m.manifest["stats"]
-        return {"name": name, "path": str(out), "size": m.size, "ratio": st["ratio"], "seconds": st["seconds"]}
+        return {"name": name, "path": str(out), "size": m.size, "ratio": st["ratio"], "seconds": st["seconds"],
+                "budget_bytes": m.manifest.get("budget_bytes"), "budget_auto": bool(m.manifest.get("budget_auto"))}
 
     # -------------------------------------------------------------- listen
     def serve_forever(self) -> None:

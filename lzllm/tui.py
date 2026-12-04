@@ -27,7 +27,7 @@ from textual.widgets import Input, Static
 from . import store
 
 POLICIES = {"speed": "ZN4-RS ~1.3x, faster than BF16 at batch 1",
-            "balanced": "EH only where needed to fit --budget",
+            "balanced": "EH only where needed to fit --budget (default: the GPUs here)",
             "capacity": "EH ~1.43x, smallest, slower",
             "none": "BF16 as is"}
 
@@ -76,7 +76,7 @@ def _parsers() -> dict[str, argparse.ArgumentParser]:
     ps["estimate"] = p = P("estimate"); p.add_argument("source")
     ps["compress"] = p = P("compress"); p.add_argument("source"); p.add_argument("policy", nargs="?", default="speed",
                                                                                   choices=list(POLICIES))
-    p.add_argument("--budget", type=float, help="GiB (balanced)"); p.add_argument("--name")
+    p.add_argument("--budget", type=float, help="GiB (balanced; default: fit the GPUs here)"); p.add_argument("--name")
     ps["plan"] = p = P("plan"); p.add_argument("model"); _load_opts(p)
     ps["load"] = p = P("load"); p.add_argument("model"); _load_opts(p)
     ps["set"] = p = P("set"); p.add_argument("key", nargs="?"); p.add_argument("value", nargs="*")
@@ -595,15 +595,13 @@ class LzllmApp(App):
             self.tset(line, f"  none      {gib(raw):>10s}\n"
                             f"  speed     {gib(spd):>10s}  {raw / spd:.3f}x\n"
                             f"  capacity  {gib(cap):>10s}  {raw / cap:.3f}x\n"
-                            f"  [dim]balanced: --budget between {spd / 2**30:.1f} and {cap / 2**30:.1f}[/dim]")
+                            f"  [dim]balanced: --budget between {spd / 2**30:.1f} and {cap / 2**30:.1f} (omit it to fit the GPUs here)[/dim]")
         except Exception as e:
             self.tset(line, f"  [red]error:[/red] {escape(str(e))}")
         self._end("gpu")
 
     def cmd_compress(self, a) -> None:
         s = self._source(a.source)
-        if a.policy == "balanced" and a.budget is None:
-            raise ValueError("balanced needs --budget <GiB> (see /estimate)")
         name = a.name or f"{s.name}-{a.policy}"
         if self._begin("gpu", f"compress {name}"):
             self.compress(s, a.policy, int(a.budget * 2**30) if a.budget else None, name)
@@ -619,7 +617,9 @@ class LzllmApp(App):
                                 f"{escape(p.tensor[-48:])} {escape(p.message)}  {time.time() - t0:.0f}s[/dim]")
             out = compress(s.path, store.models_dir() / name, policy, budget, cb=cb, source_name=s.name)
             st = store.CompressedModel.open(out).manifest["stats"]
-            self.tset(line, f"  [green]✓[/green] {escape(name)}  {st['ratio']:.3f}x  ({st['seconds']:.0f}s)")
+            mf = store.CompressedModel.open(out).manifest
+            auto = f"  [dim]budget {mf['budget_bytes'] / 2**30:.1f} GiB (auto)[/dim]" if mf.get("budget_auto") else ""
+            self.tset(line, f"  [green]✓[/green] {escape(name)}  {st['ratio']:.3f}x  ({st['seconds']:.0f}s){auto}")
         except Exception as e:
             self.tset(line, f"  [red]error:[/red] {escape(str(e))}")
         self._end("gpu")

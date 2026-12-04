@@ -92,14 +92,14 @@
       usage_tui_rust_h3: '起動ロゴ＆ライブ GPU 負荷表示付き TUI',
       usage_tui_rust_p: 'Python 版（ドラッグ選択コピー・<code>/export</code>・<code>/rm</code> 対応）と、端末本来のスクロールバックへ出力し下部 7 行だけ再描画する Rust 製インライン TUI の両方を用意。起動時の 3×3 ドットロゴとリアルタイム GPU 使用率／VRAM 表示を共通搭載します。',
       usage_tui_exp_h3: '予算圧縮（balanced）・完全復元・安全な削除',
-      usage_tui_exp_p: '<code>/estimate</code> 後に <code>/compress &lt;src&gt; balanced --budget GiB</code> で VRAM 予算ぴったりに無損失圧縮。<code>/export --check</code> で元 safetensors の SHA-256 一致を検証でき、<code>/rm</code> は復元可能なソースのみ安全に削除します。',
+      usage_tui_exp_p: '<code>/compress &lt;src&gt; balanced</code> で、この PC の GPU に載る最も速い組み合わせを自動で選んで無損失圧縮（<code>--budget GiB</code> で指定も可）。<code>/export --check</code> で元 safetensors の SHA-256 一致を検証でき、<code>/rm</code> は復元可能なソースのみ安全に削除します。',
       usage_wf_title: '基本ワークフロー（TUI）',
       usage_wf_keys: 'Tab / →: 補完 · ↑↓: 履歴 · Esc / Ctrl+C: 停止 · Ctrl+D: 終了',
       usage_wf_code: `<span class="c-prompt">&gt;</span> /pull Qwen/Qwen3-8B
   <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 <span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B
 <span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-8B <span class="c-flag">speed</span>                     <span class="c-dim"># speed (ZN4-RS) | capacity (EH v2) | none</span>
-<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-30B-A3B <span class="c-flag">balanced --budget 41</span> <span class="c-dim"># 予算に合わせて MoE 層ごとに EH v2 化</span>
+<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-30B-A3B <span class="c-flag">balanced</span>             <span class="c-dim"># GPU に載るよう MoE 層ごとに EH v2 化</span>
 <span class="c-prompt">&gt;</span> /export Qwen--Qwen3-8B-speed <span class="c-flag">--check</span>               <span class="c-dim"># SHA-256 で元チェックポイントとのバイト一致を検証</span>
   <span class="c-ok">✓ identical to the source (sha256 verified)</span>
 <span class="c-prompt">&gt;</span> /load Qwen--Qwen3-8B-speed <span class="c-flag">--gpus 1,0 --ctx 8192</span>
@@ -113,7 +113,7 @@
       usage_th_desc: '内容',
       usage_tui_4: 'ソース・圧縮済みモデル一覧（方式・圧縮率・ZN4/EH/RAW 数・空き容量）、GPU・利用可能 VRAM、ヘルプを表示',
       usage_tui_1: 'Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完）',
-      usage_tui_2: '各方式のサイズ見積もり・無損失圧縮（<code>speed</code> / <code>balanced --budget GiB</code> / <code>capacity</code> / <code>none</code>）',
+      usage_tui_2: '各方式のサイズ見積もり・無損失圧縮（<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>）',
       usage_tui_export: '元 safetensors をバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証。Python TUI / CLI）',
       usage_tui_rm: '圧縮／ソースモデルを削除（復元不能なソースは <code>--force</code> なしでは保護。Python TUI / CLI）',
       usage_tui_3: '配置計画の確認・指定順での GPU ロード（2 枚以上オフロード時はデュアル PCIe 並列転送）・アンロード',
@@ -121,7 +121,7 @@
       usage_th_cli: 'CLI サブコマンド',
       usage_th_use: '用途',
       usage_cli_0: 'TUI 起動（既定）、モデル一覧（Rust 版はデーモン不要で約 10 ms）、GPU・利用可能 VRAM 確認',
-      usage_cli_prep: 'モデル取得・ローカル登録・無損失圧縮（<code>speed</code> / <code>balanced --budget-gb</code> / <code>capacity</code> / <code>none</code>・<code>--name</code>）',
+      usage_cli_prep: 'モデル取得・ローカル登録・無損失圧縮（<code>speed</code> / <code>balanced [--budget-gb]</code> / <code>capacity</code> / <code>none</code>・<code>--name</code>）',
       usage_cli_export: '元 safetensors のバイト完全再構築・SHA-256 検証、安全なモデル削除',
       usage_cli_gguf: 'llama.cpp の GGUF（llama 系・Q4_K / Q5_K / Q6_K / Q8_0）を登録し、そのまま実行（無損失圧縮の対象外）',
       usage_cli_1: 'GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行（<code>--seed</code> / <code>--template-var</code> は Rust CLI）',
@@ -266,14 +266,14 @@
       usage_tui_rust_h3: 'Python & Rust Inline TUI with Live GPU Stats',
       usage_tui_rust_p: 'Both the Python TUI (drag-to-copy, <code>/export</code>, <code>/rm</code>) and the Rust inline TUI (native terminal scrollback, redrawing only the bottom 7 rows) display the 3×3 dot startup banner and live per-GPU utilization/VRAM status.',
       usage_tui_exp_h3: 'Budget Compression (balanced), Export & Safe RM',
-      usage_tui_exp_p: 'Run <code>/estimate</code> then <code>/compress &lt;src&gt; balanced --budget GiB</code> to fit an exact VRAM budget. <code>/export --check</code> verifies byte-for-byte SHA-256 against source safetensors, and <code>/rm</code> protects non-restorable sources unless <code>--force</code> is given.',
+      usage_tui_exp_p: '<code>/compress &lt;src&gt; balanced</code> picks the fastest mix that fits the GPUs on this machine (or give <code>--budget GiB</code>). <code>/export --check</code> verifies byte-for-byte SHA-256 against source safetensors, and <code>/rm</code> protects non-restorable sources unless <code>--force</code> is given.',
       usage_wf_title: 'Basic Workflow (TUI)',
       usage_wf_keys: 'Tab / →: Complete · ↑↓: History · Esc / Ctrl+C: Stop · Ctrl+D: Quit',
       usage_wf_code: `<span class="c-prompt">&gt;</span> /pull Qwen/Qwen3-8B
   <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 <span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B
 <span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-8B <span class="c-flag">speed</span>                     <span class="c-dim"># speed (ZN4-RS) | capacity (EH v2) | none</span>
-<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-30B-A3B <span class="c-flag">balanced --budget 41</span> <span class="c-dim"># fit VRAM budget (MoE experts -&gt; EH v2 per layer)</span>
+<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-30B-A3B <span class="c-flag">balanced</span>             <span class="c-dim"># fit the GPUs here (MoE experts -&gt; EH v2 per layer)</span>
 <span class="c-prompt">&gt;</span> /export Qwen--Qwen3-8B-speed <span class="c-flag">--check</span>               <span class="c-dim"># Verify byte-for-byte SHA-256 match with source</span>
   <span class="c-ok">✓ identical to the source (sha256 verified)</span>
 <span class="c-prompt">&gt;</span> /load Qwen--Qwen3-8B-speed <span class="c-flag">--gpus 1,0 --ctx 8192</span>
@@ -287,7 +287,7 @@ Mount Fuji is approximately 3,776 meters tall...
       usage_th_desc: 'Description',
       usage_tui_4: 'List sources &amp; compressed models (policy, ratio, ZN4/EH/RAW counts, free disk), inspect GPUs, or show help',
       usage_tui_1: 'Download from Hugging Face or register a local directory (fetches missing tokenizer)',
-      usage_tui_2: 'Estimate compressed sizes or compress (<code>speed</code> / <code>balanced --budget GiB</code> / <code>capacity</code> / <code>none</code>)',
+      usage_tui_2: 'Estimate compressed sizes or compress (<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>)',
       usage_tui_export: 'Rebuild source checkpoint byte-for-byte (<code>--check</code> verifies SHA-256 without writing; Python TUI &amp; CLI)',
       usage_tui_rm: 'Delete compressed or source models (protects non-restorable sources without <code>--force</code>; Python TUI &amp; CLI)',
       usage_tui_3: 'Inspect placement plan, load across GPUs in fill order (automatic dual-PCIe offload on 2+ GPUs), or unload',
@@ -295,7 +295,7 @@ Mount Fuji is approximately 3,776 meters tall...
       usage_th_cli: 'CLI Subcommand',
       usage_th_use: 'Purpose',
       usage_cli_0: 'Launch TUI (default), list models (~10 ms in Rust without daemon), inspect GPUs &amp; usable VRAM',
-      usage_cli_prep: 'Download, register local models, or compress (<code>speed</code> / <code>balanced --budget-gb</code> / <code>capacity</code> / <code>none</code>, <code>--name</code>)',
+      usage_cli_prep: 'Download, register local models, or compress (<code>speed</code> / <code>balanced [--budget-gb]</code> / <code>capacity</code> / <code>none</code>, <code>--name</code>)',
       usage_cli_export: 'Rebuild original safetensors byte-for-byte with SHA-256 check, or safely remove models',
       usage_cli_gguf: 'Register a llama.cpp GGUF file (llama family; Q4_K / Q5_K / Q6_K / Q8_0) and run it as is (not losslessly compressed)',
       usage_cli_1: 'Inspect GPU/offload placement, or run chat / one-shot prompt (<code>--seed</code> &amp; <code>--template-var</code> in Rust CLI)',
