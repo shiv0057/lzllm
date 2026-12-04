@@ -241,6 +241,38 @@ def status_lines(app) -> list[Text]:
     return [model, sample, state] + gpu
 
 
+# assets/logo.svg as text (spec/SPEC_23_tui_logo.md): 3 x 3 dots in a rounded box; rust/src/tui.rs draws the same
+LOGO_FRAME, LOGO_LIGHT, LOGO_DARK, LOGO_ACCENT = "#525868", "#eceef2", "#6a707e", "#7ece9c"
+LOGO_DOTS = ((LOGO_LIGHT, LOGO_DARK, LOGO_LIGHT), (LOGO_DARK, "center", LOGO_DARK), (LOGO_LIGHT, LOGO_DARK, LOGO_ACCENT))
+
+
+def logo_lines(home: str, n_sources: int, n_models: int) -> list[Text]:
+    """The startup banner: the logo, and beside it name, version, data directory, model counts and key hints."""
+    try:
+        from importlib.metadata import version
+        ver = version("lzllm")
+    except Exception:
+        ver = ""
+    hd = str(Path.home())
+    if home == hd or home.startswith(hd + "/"):
+        home = "~" + home[len(hd):]
+    info = [Text.assemble(("lzllm", "bold"), (f" {ver}" if ver else "", "bright_black")),
+            Text("lossless-compressed LLM runtime", style="bright_black"),
+            Text(f"{home} · {n_sources} sources, {n_models} compressed models", style="bright_black"),
+            Text("/help for commands · Tab completes · Esc stops generation · drag to copy · Ctrl+D quits",
+                 style="bright_black")]
+    rows = [Text("╭───────╮", style=LOGO_FRAME)]
+    for dots in LOGO_DOTS:
+        t = Text("│", style=LOGO_FRAME)
+        for c in dots:
+            t.append(" ")
+            t.append("●", style=f"bold {LOGO_LIGHT}" if c == "center" else c)
+        t.append(" │", style=LOGO_FRAME)
+        rows.append(t)
+    rows.append(Text("╰───────╯", style=LOGO_FRAME))
+    return [r + Text("  ") + i if i is not None else r for r, i in zip(rows, [None] + info)]
+
+
 class LzllmApp(App):
     TITLE = "lzllm"
     CSS = """
@@ -311,9 +343,8 @@ class LzllmApp(App):
 
     def on_mount(self) -> None:
         self.theme = "ansi-dark"
-        self.out(f"[bold]lzllm[/bold] [dim]lossless-compressed LLM runtime — {store.HOME}[/dim]")
-        self.out(f"[dim]{len(store.list_sources())} sources, {len(store.list_compressed())} compressed models. "
-                 "/help for commands, Tab completes, Esc stops generation, drag to copy, Ctrl+D quits.[/dim]")
+        for t in logo_lines(str(store.HOME), len(store.list_sources()), len(store.list_compressed())):
+            self.out(t)
         self.update_status()
         self.query_one(Prompt).focus()
         self.detect_gpus()

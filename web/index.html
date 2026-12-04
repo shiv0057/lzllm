@@ -130,17 +130,17 @@
             </p>
           </div>
           <div class="card">
-            <span class="card-badge mauve">ZN4-RS &amp; EH v2</span>
-            <h3 data-i18n="about_c2_h3">用途で選べる 2 つの圧縮形式</h3>
+            <span class="card-badge mauve">ZN4-RS · EH v2 · BALANCED</span>
+            <h3 data-i18n="about_c2_h3">用途で選べる圧縮形式と balanced 配置</h3>
             <p data-i18n-html="about_c2_p">
-              速度重視の <code>ZN4-RS</code>（約 1.30×、16×256 タイル配置）と、容量重視の <code>EH v2</code>（約 1.43×、正準ハフマン符号）を用意。混合の <code>balanced</code> にも対応。
+              速度重視の <code>ZN4-RS</code>（約 1.30×、16×256 タイル）と、レーン長圧縮を備えた <code>EH v2</code>（最大 1.47×）を用意。<code>balanced</code> は予算に合わせて MoE エキスパートを層ごとに <code>EH v2</code> 化し、アテンションは高速な <code>ZN4-RS</code> のまま維持します。
             </p>
           </div>
           <div class="card">
             <span class="card-badge green">DISK = VRAM FORMAT</span>
-            <h3 data-i18n="about_c3_h3">変換ゼロで即ロード</h3>
+            <h3 data-i18n="about_c3_h3">変換ゼロで即ロード＆デュアル PCIe オフロード</h3>
             <p data-i18n="about_c3_p">
-              ディスク上の safetensors と VRAM 上のメモリ配置が同一のためロード時の再変換が不要。複数 GPU への自動分割やホストメモリへのオフロードにも対応します。
+              ディスク上の safetensors と VRAM 配置が同一のため変換不要。複数 GPU 自動分割に加え、2 枚以上の GPU での dense オフロード時は 2 本の PCIe で並列転送し 1.5〜2.0× 高速化します。
             </p>
           </div>
         </div>
@@ -186,7 +186,7 @@
         <span class="section-kicker">02 · Installation</span>
         <h2 data-i18n="install_h2">インストール</h2>
         <p class="section-desc" data-i18n-html="install_desc">
-          Python 環境の管理には <code>uv</code> を使用します。AMD（ROCm）と NVIDIA（CUDA）の両方に対応し、より軽快な Rust 製 CLI / インライン TUI もビルドできます。
+          Linux x86_64 なら 1 行で入ります：<code>bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"</code>（GPU を判別して ROCm / CUDA の環境を作り、ビルド済みの Rust 製 TUI も入れます）。ソースから入れる場合は、Python 環境の管理に <code>uv</code> を使用します。AMD（ROCm）と NVIDIA（CUDA）の両方に対応し、より軽快な Rust 製 CLI / インライン TUI もビルドできます。
         </p>
 
         <div class="code-panel">
@@ -238,7 +238,7 @@
         </div>
 
         <p class="footnote" data-i18n-html="install_note">
-          データ保存先は <code>$LZLLM_HOME</code>（既定 <code>~/.lzllm</code>）。VRAM 利用上限は既定 85%（<code>LZLLM_GPU_MEM_FRACTION</code> で変更可能、画面出力なしのサーバーでは <code>0.95</code> 程度まで引き上げ可能）。
+          データ保存先は <code>$LZLLM_HOME</code>（既定 <code>~/.lzllm</code>）。VRAM 利用上限は既定 85%（<code>LZLLM_GPU_MEM_FRACTION</code> で変更可能、画面出力なしのサーバーでは <code>0.95</code> 程度まで引き上げ可能）。複数 GPU オフロード並列化（<code>LZLLM_OFFLOAD_DUAL=1</code>）および <code>EH v2</code> レーン長圧縮（<code>LZLLM_EH_COMPACT=1</code>）は既定で有効です。
         </p>
       </div>
     </section>
@@ -257,17 +257,17 @@
         <!-- TUI Highlights (Rust Inline TUI & Python TUI) -->
         <div class="grid-2" style="margin-bottom: 18px;">
           <div class="card">
-            <span class="card-badge mauve">RUST INLINE TUI</span>
-            <h3 data-i18n="usage_tui_rust_h3">画面を占有しないインライン TUI</h3>
+            <span class="card-badge mauve">PYTHON &amp; RUST INLINE TUI</span>
+            <h3 data-i18n="usage_tui_rust_h3">起動ロゴ＆ライブ GPU 負荷表示付き TUI</h3>
             <p data-i18n-html="usage_tui_rust_p">
-              会話ログは端末本来のスクロールバックへ流れ、終了後も検索・コピーが可能。画面下部 7 行（進捗／回答行・角丸入力枠・GPU 負荷＆ステータス行）だけを再描画します。<code>Ctrl+A/E/U/K/W</code> 編集・貼り付け対応。
+              Python 版（ドラッグ選択コピー・<code>/export</code>・<code>/rm</code> 対応）と、端末本来のスクロールバックへ出力し下部 7 行だけ再描画する Rust 製インライン TUI の両方を用意。起動時の 3×3 ドットロゴとリアルタイム GPU 使用率／VRAM 表示を共通搭載します。
             </p>
           </div>
           <div class="card">
-            <span class="card-badge green">BYTE-FOR-BYTE EXPORT &amp; SAFE RM</span>
-            <h3 data-i18n="usage_tui_exp_h3">元チェックポイントの完全復元と安全な削除</h3>
+            <span class="card-badge green">BALANCED · EXPORT · SAFE RM</span>
+            <h3 data-i18n="usage_tui_exp_h3">予算圧縮（balanced）・完全復元・安全な削除</h3>
             <p data-i18n-html="usage_tui_exp_p">
-              <code>/export --check</code> で圧縮モデルから元 safetensors をバイト単位で再構築し SHA-256 を検証可能。<code>/rm</code> は復元可能なソースのみ安全に削除し、ディスク容量を節約できます。
+              <code>/estimate</code> 後に <code>/compress &lt;src&gt; balanced --budget GiB</code> で VRAM 予算ぴったりに無損失圧縮。<code>/export --check</code> で元 safetensors の SHA-256 一致を検証でき、<code>/rm</code> は復元可能なソースのみ安全に削除します。
             </p>
           </div>
         </div>
@@ -280,8 +280,9 @@
           <pre class="code-body" data-i18n-html="usage_wf_code"><span class="c-prompt">&gt;</span> /pull Qwen/Qwen3-8B
   <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 <span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B
-<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-8B <span class="c-flag">speed</span>          <span class="c-dim"># speed (ZN4-RS) | balanced --budget GiB | capacity (EH v2) | none</span>
-<span class="c-prompt">&gt;</span> /export Qwen--Qwen3-8B-speed <span class="c-flag">--check</span>    <span class="c-dim"># SHA-256 で元チェックポイントとのバイト完全一致を検証</span>
+<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-8B <span class="c-flag">speed</span>                     <span class="c-dim"># speed (ZN4-RS) | capacity (EH v2) | none</span>
+<span class="c-prompt">&gt;</span> /compress Qwen--Qwen3-30B-A3B <span class="c-flag">balanced --budget 41</span> <span class="c-dim"># 予算に合わせて MoE 層ごとに EH v2 化</span>
+<span class="c-prompt">&gt;</span> /export Qwen--Qwen3-8B-speed <span class="c-flag">--check</span>               <span class="c-dim"># SHA-256 で元チェックポイントとのバイト一致を検証</span>
   <span class="c-ok">✓ identical to the source (sha256 verified)</span>
 <span class="c-prompt">&gt;</span> /load Qwen--Qwen3-8B-speed <span class="c-flag">--gpus 1,0 --ctx 8192</span>
   <span class="c-dim">cuda:1   36 layers + embed, head          14.9 / 20.4 GiB</span>
@@ -305,7 +306,7 @@
               <tbody>
                 <tr>
                   <td><code>/list</code> / <code>/gpus</code> / <code>/help</code></td>
-                  <td data-i18n="usage_tui_4">ソース・圧縮済みモデル一覧、GPU・利用可能 VRAM、コマンド一覧を表示</td>
+                  <td data-i18n="usage_tui_4">ソース・圧縮済みモデル一覧（方式・圧縮率・ZN4/EH/RAW 数・空き容量）、GPU・利用可能 VRAM、ヘルプを表示</td>
                 </tr>
                 <tr>
                   <td><code>/pull &lt;org/name&gt;</code> / <code>/import &lt;dir&gt; [org/name]</code></td>
@@ -313,23 +314,23 @@
                 </tr>
                 <tr>
                   <td><code>/estimate &lt;src&gt;</code> / <code>/compress &lt;src&gt; [policy] [--budget GiB] [--name N]</code></td>
-                  <td data-i18n-html="usage_tui_2">各方式のサイズ見積もり・圧縮（<code>speed</code> / <code>balanced</code> / <code>capacity</code> / <code>none</code>）</td>
+                  <td data-i18n-html="usage_tui_2">各方式のサイズ見積もり・無損失圧縮（<code>speed</code> / <code>balanced --budget GiB</code> / <code>capacity</code> / <code>none</code>）</td>
                 </tr>
                 <tr>
                   <td><code>/export &lt;model&gt; [--check] [--out DIR]</code></td>
-                  <td data-i18n-html="usage_tui_export">元チェックポイントをバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証）</td>
+                  <td data-i18n-html="usage_tui_export">元 safetensors をバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証。Python TUI / CLI）</td>
                 </tr>
                 <tr>
                   <td><code>/rm &lt;name&gt;... [-y] [--force]</code></td>
-                  <td data-i18n-html="usage_tui_rm">圧縮／ソースモデルを削除（復元不能なソースは <code>--force</code> なしでは保護）</td>
+                  <td data-i18n-html="usage_tui_rm">圧縮／ソースモデルを削除（復元不能なソースは <code>--force</code> なしでは保護。Python TUI / CLI）</td>
                 </tr>
                 <tr>
-                  <td><code>/plan</code> / <code>/load &lt;model&gt; [--gpus 1,0] [--ctx 8192] [--no-offload]</code> / <code>/unload</code></td>
-                  <td data-i18n-html="usage_tui_3">配置計画の確認・指定順での GPU ロード・アンロード</td>
+                  <td><code>/plan &lt;model&gt;</code> / <code>/load &lt;model&gt; [--gpus 1,0] [--ctx 8192] [--no-offload]</code> / <code>/unload</code></td>
+                  <td data-i18n-html="usage_tui_3">配置計画の確認・指定順での GPU ロード（2 枚以上オフロード時はデュアル PCIe 並列転送）・アンロード</td>
                 </tr>
                 <tr>
                   <td><code>/set [key] [value]</code> / <code>/reset</code> / <code>/clear</code> / <code>/quit</code></td>
-                  <td data-i18n-html="usage_tui_5"><code>temperature</code>・<code>max_tokens</code>・<code>top_p</code>・<code>top_k</code>・<code>seed</code>・<code>system</code>・<code>template.&lt;var&gt;</code> の設定、履歴消去、終了</td>
+                  <td data-i18n-html="usage_tui_5"><code>temperature</code>・<code>max_tokens</code>・<code>top_p</code>・<code>top_k</code>・<code>system</code>（Rust TUI は <code>seed</code>・<code>template.&lt;var&gt;</code> も対応）の設定、履歴消去、終了</td>
                 </tr>
               </tbody>
             </table>
@@ -346,24 +347,24 @@
               </thead>
               <tbody>
                 <tr>
-                  <td><code>lzllm</code> / <code>lzllm tui</code> / <code>lzllm list</code> / <code>lzllm gpus</code></td>
-                  <td data-i18n="usage_cli_0">TUI 起動（既定）、モデル一覧（Rust 版はデーモン不要で約 10 ms）、GPU 確認</td>
+                  <td><code>lzllm</code> / <code>lzllm tui</code> / <code>lzllm list</code> / <code>lzllm gpus</code> (Rust)</td>
+                  <td data-i18n="usage_cli_0">TUI 起動（既定）、モデル一覧（Rust 版はデーモン不要で約 10 ms）、GPU・利用可能 VRAM 確認</td>
                 </tr>
                 <tr>
-                  <td><code>lzllm pull</code> / <code>import</code> / <code>compress</code></td>
-                  <td data-i18n-html="usage_cli_prep">モデル取得・ローカル登録・無損失圧縮（<code>--policy</code> / <code>--budget-gb</code> / <code>--name</code>）</td>
+                  <td><code>lzllm pull</code> / <code>import</code> / <code>compress [--policy ...] [--budget-gb GiB]</code></td>
+                  <td data-i18n-html="usage_cli_prep">モデル取得・ローカル登録・無損失圧縮（<code>speed</code> / <code>balanced --budget-gb</code> / <code>capacity</code> / <code>none</code>・<code>--name</code>）</td>
                 </tr>
                 <tr>
                   <td><code>lzllm export &lt;model&gt; [--out DIR] [--check]</code> / <code>lzllm rm &lt;name&gt;...</code></td>
-                  <td data-i18n="usage_cli_export">元 safetensors のバイト完全再構築・SHA-256 検証、モデル削除</td>
+                  <td data-i18n="usage_cli_export">元 safetensors のバイト完全再構築・SHA-256 検証、安全なモデル削除</td>
                 </tr>
                 <tr>
-                  <td><code>lzllm import-gguf &lt;file.gguf&gt; --hf &lt;repo|dir&gt;</code></td>
+                  <td><code>lzllm import-gguf &lt;file.gguf&gt; --hf &lt;repo|dir&gt; [--name N]</code></td>
                   <td data-i18n-html="usage_cli_gguf">llama.cpp の GGUF（llama 系・Q4_K / Q5_K / Q6_K / Q8_0）を登録し、そのまま実行（無損失圧縮の対象外）</td>
                 </tr>
                 <tr>
                   <td><code>lzllm plan &lt;model&gt;</code> / <code>lzllm run &lt;model&gt; [--prompt "..."] [--seed N] [--template-var k=v]</code></td>
-                  <td data-i18n="usage_cli_1">GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行</td>
+                  <td data-i18n-html="usage_cli_1">GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行（<code>--seed</code> / <code>--template-var</code> は Rust CLI）</td>
                 </tr>
                 <tr>
                   <td><code>lzllm bench &lt;model&gt; [--gpus 0] [--ctx 4096]</code></td>
@@ -374,7 +375,7 @@
                   <td data-i18n="usage_cli_4">カーネルのビット一致検証（モデル不要）と GPU ごとの最適パラメータ探索</td>
                 </tr>
                 <tr>
-                  <td><code>lzllm serve [--socket PATH]</code> / <code>lzllm check-template [model...]</code></td>
+                  <td><code>lzllm serve [--socket PATH]</code> / <code>lzllm check-template [model...]</code> (Rust)</td>
                   <td data-i18n-html="usage_cli_5">Rust フロントエンド用常駐デーモン起動、<code>transformers</code> とのテンプレート一致検証</td>
                 </tr>
               </tbody>
@@ -505,10 +506,21 @@
                 <td>R9700 + 7900 XTX</td>
                 <td><code>ZN4-RS</code></td>
                 <td class="num raw-val group-sep">—</td>
-                <td class="num comp-val">43.0</td>
+                <td class="num comp-val">42.9</td>
                 <td class="num"><span class="delta-badge fit">1.33×</span></td>
                 <td class="num raw-val group-sep">—</td>
                 <td class="num speed-val">17.5</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-30B-A3B</strong><span class="sub">48 layers · MoE · balanced --budget-gb 41</span></td>
+                <td>R9700 + 7900 XTX</td>
+                <td><code>EH v2</code> + <code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">41.0</td>
+                <td class="num"><span class="delta-badge fit">1.39×</span></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">17.3</td>
                 <td class="num raw-val">—</td>
               </tr>
               <tr>
@@ -520,6 +532,17 @@
                 <td class="num"><span class="delta-badge fit">1.44×</span></td>
                 <td class="num raw-val group-sep">—</td>
                 <td class="num speed-val">17.5</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3.5-MoE (35B-A3B)</strong><span class="sub" data-i18n="bench_sub_q35_bal">Ornith-1.5 · 全40層 VRAM · balanced --budget-gb 44.4</span></td>
+                <td>R9700 + 7900 XTX</td>
+                <td><code>EH v2</code> + <code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">44.4</td>
+                <td class="num"><span class="delta-badge fit">1.45×</span></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">18.9</td>
                 <td class="num raw-val">—</td>
               </tr>
               <tr>
@@ -538,10 +561,10 @@
                 <td>R9700 + 7900 XTX</td>
                 <td><code>ZN4-RS</code></td>
                 <td class="num raw-val group-sep">—</td>
-                <td class="num comp-val">—</td>
-                <td class="num raw-val">—</td>
+                <td class="num comp-val">49.1</td>
+                <td class="num"><span class="delta-badge fit">1.31×</span></td>
                 <td class="num raw-val group-sep">—</td>
-                <td class="num speed-val">12.9</td>
+                <td class="num speed-val">14.9</td>
                 <td class="num raw-val">—</td>
               </tr>
             </tbody>
@@ -715,7 +738,7 @@
         </div>
 
         <p class="footnote" data-i18n-html="bench_note">
-          ※ サイズ倍率は表内の実測 VRAM（Embedding 層・KV キャッシュ等を含む総量）に対する比です（重み単体の ZN4-RS 圧縮率は Qwen3-8B で 1.30×）。Tok/s は GPU 単体・256 トークン連続デコード時の代表値（最大値）で、RX 7900 XTX は電力上限により温度で 49.2〜57.9 Tok/s の幅があります。非圧縮では R9700 1 枚に収まらない Qwen2.5-14B（ctx 16384）も ZN4-RS では単体稼働し 26.7 Tok/s（2 枚構成・ctx 8192 では 34.8 Tok/s）で動作します。プロンプト処理（Prefill）は伸長後に GEMM を行うため非圧縮比で約 0.6× となり、0.6B 級の極小モデルはカーネル起動コストが支配的になるため非圧縮の方が速くなります。
+          ※ サイズ倍率は表内の実測 VRAM（Embedding 層・KV キャッシュ等を含む総量）に対する比です（重み単体の ZN4-RS 圧縮率は Qwen3-8B で 1.30×）。<code>balanced</code> はルーティングされる MoE エキスパートを層単位でレーン長圧縮版 <code>EH v2</code> へ切り替え、アテンションと <code>lm_head</code> を <code>ZN4-RS</code> に残すことで、Qwen3.5-MoE を全層 VRAM に収め 18.9 Tok/s（<code>EH v2</code> レーン長圧縮では Qwen3-30B-A3B も 38.6 GiB / 1.474× 見込）を実現します。2 枚以上の GPU での dense オフロード時はデュアル PCIe 並列転送（<code>LZLLM_OFFLOAD_DUAL=1</code>）により 1.5〜2.0× 高速化（Qwen2.5-14B・12 層オフロードで 2.7 → 5.4 Tok/s）。非圧縮では R9700 1 枚に収まらない Qwen2.5-14B（ctx 16384）も ZN4-RS では単体稼働し 26.7 Tok/s（2 枚・ctx 8192 で 34.8 Tok/s）。Prefill は伸長後に GEMM を行うため非圧縮比で約 0.6× となり、0.6B 級の極小モデルはカーネル起動コストが支配的になるため非圧縮の方が速くなります。
         </p>
       </div>
     </section>

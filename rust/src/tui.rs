@@ -116,6 +116,52 @@ struct App {
 fn dim(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::new().fg(Color::DarkGray))
 }
+// assets/logo.svg as text (spec/SPEC_23_tui_logo.md): 3 x 3 dots in a rounded box; lzllm/tui.py draws the same
+const LOGO_FRAME: Color = Color::Rgb(0x52, 0x58, 0x68);
+const LOGO_LIGHT: Color = Color::Rgb(0xec, 0xee, 0xf2);
+const LOGO_DARK: Color = Color::Rgb(0x6a, 0x70, 0x7e);
+const LOGO_ACCENT: Color = Color::Rgb(0x7e, 0xce, 0x9c);
+
+/// The startup banner: the logo, and beside it name, version, data directory, model counts and key hints.
+fn logo_lines(home: &str, n_sources: usize, n_models: usize) -> Vec<Vec<Span<'static>>> {
+    let hd = std::env::var("HOME").unwrap_or_default();
+    let home = if !hd.is_empty() && (home == hd || home.starts_with(&format!("{hd}/"))) {
+        format!("~{}", &home[hd.len()..])
+    } else {
+        home.to_string()
+    };
+    let info: [Vec<Span<'static>>; 4] = [
+        vec![Span::raw("lzllm").bold(), dim(format!(" {}", env!("CARGO_PKG_VERSION")))],
+        vec![dim("lossless-compressed LLM runtime")],
+        vec![dim(format!("{home} · {n_sources} sources, {n_models} compressed models"))],
+        vec![dim("/help for commands · Tab completes · Esc stops generation · Ctrl+D quits")],
+    ];
+    let frame = |s: &str| Span::styled(s.to_string(), Style::new().fg(LOGO_FRAME));
+    let dot = |c: Color, bold: bool| {
+        let st = Style::new().fg(c);
+        Span::styled("●", if bold { st.add_modifier(Modifier::BOLD) } else { st })
+    };
+    let dots = [[(LOGO_LIGHT, false), (LOGO_DARK, false), (LOGO_LIGHT, false)],
+                [(LOGO_DARK, false), (LOGO_LIGHT, true), (LOGO_DARK, false)],
+                [(LOGO_LIGHT, false), (LOGO_DARK, false), (LOGO_ACCENT, false)]];
+    let mut rows = vec![vec![frame("╭───────╮")]];
+    for r in dots {
+        let mut l = vec![frame("│")];
+        for (c, b) in r {
+            l.push(Span::raw(" "));
+            l.push(dot(c, b));
+        }
+        l.push(frame(" │"));
+        rows.push(l);
+    }
+    rows.push(vec![frame("╰───────╯")]);
+    for (r, i) in rows.iter_mut().skip(1).zip(info) {
+        r.push(Span::raw("  "));
+        r.extend(i);
+    }
+    rows
+}
+
 fn err_line(msg: impl std::fmt::Display) -> Vec<Span<'static>> {
     vec![Span::styled("error: ", Style::new().fg(Color::Red)), Span::raw(msg.to_string())]
 }
@@ -970,9 +1016,9 @@ pub fn run(socket: Option<PathBuf>) -> Result<()> {
     };
     let mut rows = app.view_rows();
     let res = (|| -> Result<()> {
-        app.print(vec![Span::raw("lzllm").bold(), dim(format!(" lossless-compressed LLM runtime — {}", store::home().display()))]);
-        app.print(vec![dim(format!("{} sources, {} compressed models. /help for commands, Tab completes, Esc stops generation, Ctrl+D quits.",
-                                   app.source_names.len(), app.model_names.len()))]);
+        for l in logo_lines(&store::home().display().to_string(), app.source_names.len(), app.model_names.len()) {
+            app.print(l);
+        }
         loop {
             flush_out(&mut term, &mut app)?;
             if app.view_rows() != rows {

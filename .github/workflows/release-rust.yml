@@ -1,0 +1,63 @@
+# Build the Rust frontend and publish it as the `main-latest` prerelease (spec/SPEC_24_install_script.md).
+# install.sh downloads lzllm-x86_64-linux.tar.gz (+ .sha256) from there.
+name: Release Rust frontend (main-latest)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "rust/**"
+      - ".github/workflows/release-rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-rust
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # glibc 2.35: the binary also runs on newer distributions
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --release --locked
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -C rust/target/release -czf dist/lzllm-x86_64-linux.tar.gz lzllm
+          (cd dist && sha256sum lzllm-x86_64-linux.tar.gz > lzllm-x86_64-linux.tar.gz.sha256)
+          cat dist/*.sha256
+
+      - name: Publish to the main-latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f main-latest "$GITHUB_SHA"
+          git push -f origin refs/tags/main-latest
+          if ! gh release view main-latest >/dev/null 2>&1; then
+            gh release create main-latest --prerelease --title "main (latest build)" \
+              --notes "Rust frontend built from the latest main. Installed by install.sh."
+          fi
+          gh release upload main-latest dist/lzllm-x86_64-linux.tar.gz dist/lzllm-x86_64-linux.tar.gz.sha256 --clobber
+          gh release edit main-latest --notes "Rust frontend built from main @ ${GITHUB_SHA::7}. Installed by install.sh."

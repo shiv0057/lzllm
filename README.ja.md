@@ -80,7 +80,15 @@ Python 環境の管理には [`uv`](https://docs.astral.sh/uv/) を使用しま�
 * **AMD GPU**：ROCm 7.2（RX 7900 XTX `gfx1100` / Radeon AI PRO R9700 `gfx1201` で検証済み）
 * **NVIDIA GPU**：Ampere 以降（compute capability `sm_80+`、BF16 `tl.dot` 対応が必要。RTX 3070 `sm_86` で検証済み）
 
-### 1. Python ランタイムの導入
+### かんたんインストール（Linux x86_64）
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"
+```
+
+GPU を判別し（AMD → ROCm、NVIDIA → CUDA。`LZLLM_GPU=rocm|cuda` で指定も可）、`uv` がなければ入れ、最新の `main` を `~/.local/share/lzllm` に clone して `uv sync` します。Rust のフロントエンドは CI がビルドした [`main-latest`](https://github.com/shiv0057/lzllm/releases/tag/main-latest) リリースからダウンロードします。コマンドは `~/.local/bin` の `lzllm`（Rust の TUI / CLI）と `lzllm-py`（Python の CLI：`selftest`、`compress`、`export` など）です。同じ 1 行をもう一度実行すると更新、`bash ~/.local/share/lzllm/install.sh --uninstall` で削除します（`~/.lzllm` のモデルは残ります）。先に中身を見たいときは `curl -fsSLO https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh` でダウンロードしてから `bash install.sh` を実行してください。
+
+### 1. Python ランタイムの導入（ソースから）
 
 **AMD (ROCm 7.2):**
 
@@ -128,14 +136,15 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 
 ### 基本ワークフロー（TUI）
 
-引数なしで `lzllm` を起動すると対話 TUI が開きます。通常の文章はロード中のモデルへ送信され、`/` で始まる行がコマンドとして実行されます（`Tab / →` で補完、`↑↓` で履歴、`Esc / Ctrl+C` で生成停止、`Ctrl+D` で終了）。
+引数なしで `lzllm`（Python 版 TUI）または `./rust/target/release/lzllm`（Rust 製インライン TUI）を起動すると、3×3 ドットの起動画面とライブ GPU 負荷表示付きの対話 TUI が開きます。通常の文章はロード中のモデルへ送信され、`/` で始まる行がコマンドとして実行されます（`Tab / →` で補完、`↑↓` で履歴、`Esc / Ctrl+C` で生成停止、`Ctrl+D` で終了）。
 
 ```text
 > /pull Qwen/Qwen3-8B
   ━━━━━━━━━━━━━━━━━━──────────  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 > /estimate Qwen--Qwen3-8B
-> /compress Qwen--Qwen3-8B speed          # speed (ZN4-RS) | balanced --budget GiB | capacity (EH v2) | none
-> /export Qwen--Qwen3-8B-speed --check    # SHA-256 で元チェックポイントとのバイト完全一致を検証
+> /compress Qwen--Qwen3-8B speed                     # speed (ZN4-RS) | capacity (EH v2) | none
+> /compress Qwen--Qwen3-30B-A3B balanced --budget 41 # VRAM 予算に合わせて圧縮（MoE エキスパートを層ごとに EH v2 化）
+> /export Qwen--Qwen3-8B-speed --check               # SHA-256 で元チェックポイントとのバイト完全一致を検証
   ✓ identical to the source (sha256 verified)
 > /load Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192
   cuda:1   36 layers + embed, head          14.9 / 20.4 GiB
@@ -150,31 +159,49 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 
 | コマンド | 内容 |
 | :--- | :--- |
-| `/list` / `/gpus` / `/help` | モデル一覧、GPU と利用可能 VRAM、コマンド一覧の表示 |
-| `/pull <org/name>` / `/import <dir> [org/name]` | Hugging Face から取得、またはローカルディレクトリを登録 |
-| `/estimate <src>` / `/compress <src> [policy] [--budget GiB] [--name N]` | 圧縮後サイズの見積もり・圧縮（`speed` / `balanced` / `capacity` / `none`） |
-| `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証） |
-| `/rm <name>... [-y] [--force]` | 圧縮／ソースモデルを削除（復元不能なソースは `--force` なしでは保護） |
-| `/plan` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | 配置計画の確認・指定順での GPU ロード・アンロード |
-| `/set [key] [value]` / `/reset` / `/clear` / `/quit` | `temperature` / `max_tokens` / `top_p` / `top_k` / `seed` / `system` / `template.<var>` の設定、履歴消去、終了 |
+| `/list` / `/gpus` / `/help` | ソース・圧縮済みモデル一覧（方式・サイズ・圧縮率・復元検証状態・ZN4/EH/RAW 数・空き容量）、GPU・利用可能 VRAM、コマンド一覧の表示 |
+| `/pull <org/name>` / `/import <dir> [org/name]` | Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完） |
+| `/estimate <src>` | 圧縮前に各方式（`raw` / `speed` / `capacity`）のサイズを見積もり |
+| `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | 無損失圧縮を実行（`balanced` は `--budget <GiB>` が必須） |
+| `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証。Python TUI / CLI） |
+| `/rm <name>... [-y] [--force]` | 圧縮／ソースモデルを削除（復元不能なソースは `--force` なしでは保護。Python TUI / CLI） |
+| `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | 配置計画の確認・指定順での GPU ロード（2 枚以上のオフロード時はデュアル PCIe 並列転送を自動適用）・アンロード |
+| `/set [key] [value]` / `/reset` / `/clear` / `/quit` | `temperature` / `max_tokens` / `top_p` / `top_k` / `system`（Rust TUI は `seed` / `template.<var>` も対応）の設定、履歴消去、終了 |
+
+> Python TUI（`lzllm`）はドラッグ選択コピー（OS クリップボード＋OSC 52）や `PgUp`/`PgDn` スクロールにも対応します。Rust TUI（`./rust/target/release/lzllm`）は端末本来のスクロールバックへ出力します。
 
 ### CLI サブコマンド一覧
 
+**Python CLI（`lzllm`）：**
+
 ```bash
-lzllm                                                      # TUI を起動（既定）
+lzllm                                                      # Python TUI を起動（既定、`lzllm tui` でも可）
 lzllm pull Qwen/Qwen3-8B                                   # HF からモデルを取得
 lzllm import /path/to/model --repo Qwen/Qwen3-8B           # ローカルディレクトリを登録
-lzllm list                                                 # ソース・圧縮済みモデル一覧
-lzllm compress Qwen--Qwen3-8B --policy speed               # speed | balanced --budget-gb X | capacity | none
+lzllm list                                                 # ソース・圧縮済みモデル一覧・ディスク空き容量
+lzllm compress Qwen--Qwen3-8B --policy speed               # speed (ZN4-RS) | capacity (EH v2) | none
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g
 lzllm import-gguf model-Q4_K_M.gguf --hf unsloth/Llama-3.3-70B-Instruct   # GGUF を登録（config とトークナイザーは --hf から）
 lzllm export Qwen--Qwen3-8B-speed --check                  # 元チェックポイントとのバイト一致検証（--out で復元）
 lzllm rm <name>... [-y] [--force]                          # モデル削除
 lzllm plan Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192      # GPU 配置・オフロード見積もり
-lzllm run Qwen--Qwen3-8B-speed --prompt "..." [--seed N]   # 端末チャット / 単発実行
+lzllm run Qwen--Qwen3-8B-speed --prompt "..." [--max-tokens 512] [--temperature 0.7]
 lzllm bench Qwen--Qwen3-8B-speed --gpus 0 --ctx 4096       # Prefill / Decode (256 tok) 実測
 lzllm selftest [--gpus 0,1]                                # カーネルのビット一致検証
 lzllm tune [--gpus 0] [--keys zn4.m1 eh.m1]                # GPU ごとのカーネル最適化
-lzllm serve [--socket PATH]                                # Rust フロントエンド用エンジンデーモン
+lzllm serve [--socket PATH] [--exit-with-stdin]            # Rust フロントエンド用エンジンデーモン
+```
+
+**Rust CLI（`./rust/target/release/lzllm`）：**
+
+```bash
+./rust/target/release/lzllm                                # インライン TUI を起動（既定、`tui` でも可）
+./rust/target/release/lzllm list                           # モデル一覧（デーモン不要で約 10 ms）
+./rust/target/release/lzllm gpus                           # GPU と利用可能 VRAM を表示
+./rust/target/release/lzllm plan <model> --gpus 1,0 --ctx 8192
+./rust/target/release/lzllm run <model> --prompt "..." --seed 42 --template-var enable_thinking=false
+./rust/target/release/lzllm bench <model> --gpus 0 --ctx 4096
+./rust/target/release/lzllm check-template [model...] [--dir DIR]   # transformers とのテンプレート一致検証
 ```
 
 ---
@@ -204,16 +231,17 @@ lzllm serve [--socket PATH]                                # Rust フロント�
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
 | **OLMo-2-1B-Instruct** (16層, Dense) | AMD R9700 | `ZN4-RS` | — | 1.27× | **62.4** | 15,362 |
 | **Gemma-3-1B-it** (26層, Dense) | AMD R9700 | `ZN4-RS` | — | 1.25× | **29.4** | 9,045 |
-| **Qwen3-30B-A3B** (48層, MoE) | R9700 + 7900 XTX | `ZN4-RS` | 43.0 | 1.33× | **17.5** | 344 |
+| **Qwen3-30B-A3B** (48層, MoE) | R9700 + 7900 XTX | `ZN4-RS` | 42.9 | 1.33× | **17.5** | 344 |
+| **Qwen3-30B-A3B** (48層, MoE · `--budget-gb 41`) | R9700 + 7900 XTX | `balanced`（`EH v2` + `ZN4-RS`） | 41.0 | 1.39× | **17.3** | 349 |
 | **Qwen3-30B-A3B** (48層, MoE) | R9700 + 7900 XTX | `EH v2` | 40.0 | 1.44× | **17.5** | 335 |
 | **Qwen3.5-MoE (35B-A3B)** (全40層 VRAM, grouped) | R9700 + 7900 XTX | `EH v2` | — | — | **15.1** | 74 |
 | **Qwen3.5-MoE (35B-A3B)** (4層オフロード, grouped) | R9700 + 7900 XTX | `ZN4-RS` | — | — | **12.9** | 78 |
 | **Qwen3.5-MoE (35B-A3B)** (4層オフロード, 2026-12-04) | R9700 + 7900 XTX | `ZN4-RS` | 49.1 | 1.31× | **14.9** | 91 |
-| **Qwen3.5-MoE (35B-A3B)** (全層 VRAM, 2026-12-04) | R9700 + 7900 XTX | `EH v2`（エキスパート）+ `ZN4-RS` | 44.4 | 1.45× | **18.9** | 78 |
+| **Qwen3.5-MoE (35B-A3B)** (全層 VRAM, 2026-12-04) | R9700 + 7900 XTX | `balanced`（`EH v2` エキスパート + `ZN4-RS`） | 44.4 | 1.45× | **18.9** | 78 |
 
 > 2026-12-04 の 2 行は、同じ日に別々に `lzllm bench`（`ctx 4096`）で測った値です。圧縮後のサイズはエンジンがロードする重みです（2 行目は `--policy balanced --budget-gb 44.4` で、ルーティングされるエキスパートは全部レーン長圧縮の `EH v2`、アテンションと `lm_head` は `ZN4-RS`。このモデルは `lzllm export` 用に MTP・ビジョン部 1.9 GiB も保存。`export --check` で元の 16 ファイルすべてが一致）。レーン長の圧縮により、Qwen3-30B-A3B を `EH v2` にした場合は `38.6 GiB`（`1.474×`、同じテンソルで以前は `1.450×`）と見積もられます。
 >
-> Qwen3.5-MoE では選択された 8 個の専門家を 1 回のカーネル起動にまとめる grouped GEMV により、`EH v2` で `1.93×`（`7.85 → 15.1 Tok/s`）、`ZN4-RS` で `1.69×`（`7.63 → 12.9 Tok/s`）の高速化を達成しています。
+> Qwen3.5-MoE では選択された 8 個の専門家を 1 回のカーネル起動にまとめる grouped GEMV により、`EH v2` で `1.93×`（`7.85 → 15.1 Tok/s`）、`ZN4-RS` で `1.69×`（`7.63 → 12.9 Tok/s`）の高速化を達成しています。また、2 枚以上の GPU での dense オフロード時はデュアル PCIe 並列転送（`LZLLM_OFFLOAD_DUAL=1`、[spec/SPEC_22_dual_pcie_offload.md](spec/SPEC_22_dual_pcie_offload.md)）により decode が **1.5×〜2.0×** 高速化します（Qwen2.5-14B `speed`・R9700 + RX 7900 XTX、12 層オフロード時 `2.7 → 5.4 Tok/s`）。
 
 ### 3. 長文品質検証（WikiText-2 · 2,048 トークン）
 
@@ -246,6 +274,10 @@ lzllm serve [--socket PATH]                                # Rust フロント�
 
 ## 関連ドキュメント
 
+* [spec/SPEC_20_moe_compression.md](spec/SPEC_20_moe_compression.md) — `EH v2` レーン長圧縮および読む量で重み付けした `balanced` 圧縮仕様
+* [spec/SPEC_22_dual_pcie_offload.md](spec/SPEC_22_dual_pcie_offload.md) — dense モデルの 2 枚 GPU デュアル PCIe 並列オフロード仕様
+* [spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md) — GGUF k-quant モデルの直接実行仕様
+* [spec/SPEC_23_tui_logo.md](spec/SPEC_23_tui_logo.md) — TUI 起動時のロゴ表示仕様
 * [spec/SPEC_rust_frontend.md](spec/SPEC_rust_frontend.md) — Rust 製 CLI / インライン TUI とエンジンデーモンの設計仕様
 * [spec/SPEC_cuda_validation.md](spec/SPEC_cuda_validation.md) — NVIDIA CUDA 環境での検証記録
 * [AGENTS.md](AGENTS.md) — 開発・テスト手順および仕様作成ルール（`spec/`）
