@@ -198,7 +198,7 @@ All numbers are measured with `lzllm bench` (continuous 256-token decode). Units
 | **Qwen3.5-MoE (35B-A3B)** (4L offload, 2026-12-04) | R9700 + 7900 XTX | `ZN4-RS` | 49.1 | 1.31× | **14.9** | 91 |
 | **Qwen3.5-MoE (35B-A3B)** (all VRAM, 2026-12-04) | R9700 + 7900 XTX | `EH v2` experts + `ZN4-RS` | 44.4 | 1.45× | **18.9** | 78 |
 
-> The two 2026-12-04 rows were measured back to back with `lzllm bench` (`ctx 4096`). Compressed size is the weights the engine loads (the balanced model, `--policy balanced --budget-gb 44.4`: every routed expert in `EH v2` with compact lane lengths, attention and `lm_head` in `ZN4-RS`; it also stores 1.9 GiB of MTP / vision tensors for `lzllm export`; `export --check` reproduces all 16 source files). With compact lane lengths, Qwen3-30B-A3B in `EH v2` is estimated at `38.6 GiB` (`1.474×`, previously `1.450×` for the same tensors).
+> The two 2026-12-04 rows were measured with `lzllm bench` (`ctx 4096`) on the same day, in separate runs. Compressed size is the weights the engine loads (the balanced model, `--policy balanced --budget-gb 44.4`: every routed expert in `EH v2` with compact lane lengths, attention and `lm_head` in `ZN4-RS`; it also stores 1.9 GiB of MTP / vision tensors for `lzllm export`; `export --check` reproduces all 16 source files). With compact lane lengths, Qwen3-30B-A3B in `EH v2` is estimated at `38.6 GiB` (`1.474×`, previously `1.450×` for the same tensors).
 >
 > On Qwen3.5-MoE, grouping the 8 routed experts into a single grouped GEMV launch sped up decode by `1.93×` on `EH v2` (`7.85 → 15.1 Tok/s`) and `1.69×` on `ZN4-RS` (`7.63 → 12.9 Tok/s`).
 
