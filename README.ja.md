@@ -147,6 +147,7 @@ cd rust && cargo build --release && cd ..
 | `/pull <org/name>` / `/import <dir> [org/name]` | Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完） |
 | `/import-gguf <file> --hf <org/name\|dir> [--name N]` | GGUF ファイルを登録（config とトークナイザーは `--hf` から） |
 | `/estimate <src>` | 各方式（`raw` / `speed` / `capacity`）のサイズと `balanced` の予算の範囲を見積もり（任意）。`/tune` の後は、この PC での decode の予測で方式に順位を付ける |
+| `/api` | TUI と一緒に起動した OpenAI 互換 API（既定 `127.0.0.1:8000`）: URL、`/health` の到達確認、リクエスト数、最後のエラー |
 | `/tune [--kernels]` | この PC を測る（[ハードウェアの自動チューニング](#ハードウェアの自動チューニング)） |
 | `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | 無損失圧縮を実行（`balanced` で `--budget` を省くと、この PC の GPU に載るように自動で決める） |
 | `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証） |
@@ -175,9 +176,25 @@ lzllm bench Qwen--Qwen3-8B-speed --gpus 0 --ctx 4096       # Prefill / Decode (2
 lzllm selftest [--gpus 0,1]                                # カーネルのビット一致検証
 lzllm tune [--kernels] [--gpus 0] [--keys zn4.m1 eh.m1]    # この PC を測る。必要な GPU はカーネル設定も
 lzllm check-template [model...] [--dir DIR]                # Rust のチャットテンプレートと transformers の一致検証
+lzllm api --model Qwen--Qwen3-8B-speed --port 8000         # OpenAI 互換の HTTP API（/v1/chat/completions など）
 ```
 
 ---
+
+### OpenAI 互換の API
+
+```bash
+lzllm api --model Qwen--Qwen3-8B-speed [--port 8000] [--host 127.0.0.1] [--gpus 1,0] [--ctx 8192] [--api-key KEY]
+```
+
+`GET /v1/models`、`POST /v1/chat/completions`（ストリームあり / なし、`usage`、`stop`、`seed`、`stream_options.include_usage`）、`POST /v1/completions`、`GET /health` に答えるので、`openai` SDK や Open WebUI、エディタの拡張から圧縮済みモデルを使えます（[spec](spec/SPEC_28_openai_api.md)）。リクエストの `model` が別の圧縮済みモデルなら、それを読み込み直します（同時に 1 つ）。`chat_template_kwargs` でテンプレートの変数（例: `{"enable_thinking": false}`）を渡せ、`top_k` も拡張として受け付けます。未対応（400 を返す）: tools / function calling、`n > 1`、`logprobs`、画像。既定では `127.0.0.1` だけで待ち受けます。`--host 0.0.0.0` で外に出すときは `--api-key`（または `LZLLM_API_KEY`）を付けてください。
+
+TUI も起動と同時に同じ API を立ち上げます（`lzllm` で `127.0.0.1:8000`。`--api-port`、`--api-host`、`--api-key`、`--no-api` か `LZLLM_TUI_API=0` で変更・停止）。答えるのは `/load` で読み込んだモデルです（別のモデル名は 409、未読み込みは 503）。ステータスに `api` の行（URL、ready / no model、リクエスト数、最後のリクエスト、エラー）が出て、`/api` で実際に `GET /health` を送って確かめた結果を含む詳細を見られます（[spec](spec/SPEC_29_tui_api.md)）。
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "Qwen--Qwen3-8B-speed", "messages": [{"role": "user", "content": "こんにちは"}], "stream": true}'
+```
 
 ### ハードウェアの自動チューニング
 

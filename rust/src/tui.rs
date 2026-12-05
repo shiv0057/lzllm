@@ -31,6 +31,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 use serde_json::{json, Map, Value};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::api::{self, Api};
 use crate::chat::{Chat, Detok};
 use crate::engine::Engine;
 use crate::store::{self, gib};
@@ -50,6 +51,7 @@ const HELP: &[(&str, &str)] = &[
     ("/import-gguf <file> --hf <org/name|dir> [--name N]", "register a GGUF file (config + tokenizer from --hf)"),
     ("/export <model> [--check] [--out DIR]", "rebuild the source checkpoint byte for byte (--check: verify only)"),
     ("/rm <name>... [--force] [-y]", "delete compressed / source models (a source only if restorable)"),
+    ("/api", "OpenAI-compatible API started with the TUI: URL, health, requests (lzllm --api-port / --no-api)"),
     ("/plan <model> [--gpus 1,0] [--ctx 8192] [--no-offload]", "placement only"),
     ("/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]", ""),
     ("/unload", ""),
@@ -58,7 +60,7 @@ const HELP: &[(&str, &str)] = &[
     ("/clear", "clear the screen"),
     ("/quit", "exit (also Ctrl+D)"),
 ];
-const COMMANDS: [&str; 19] = ["list", "gpus", "pull", "import", "import-gguf", "estimate", "tune", "compress", "export", "rm",
+const COMMANDS: [&str; 20] = ["api", "list", "gpus", "pull", "import", "import-gguf", "estimate", "tune", "compress", "export", "rm",
                               "plan", "load", "unload", "set",
                               "reset", "clear", "help", "quit", "exit"];
 
@@ -88,7 +90,7 @@ struct Loaded {
     name: String,
     ctx: u64,
     devices: String,
-    chat: Chat,
+    chat: Arc<Chat>,
 }
 
 struct App {
@@ -115,6 +117,9 @@ struct App {
     source_names: Vec<String>,
     out: Vec<Vec<Span<'static>>>, // lines to print above the viewport
     pending_rm: Option<(Vec<String>, bool)>, // /rm waiting for y/N: names, --force
+    api_opts: Option<api::Opts>,           // taken when the engine is ready (None: --no-api)
+    api: Option<Arc<Api>>,
+    api_err: Option<String>,
     quit: bool,
 }
 
@@ -239,6 +244,29 @@ fn wrap(spans: &[Span<'static>], w: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn ago(secs: f64) -> String {
+    match secs as u64 {
+        s if s < 60 => format!("{s}s ago"),
+        s if s < 3600 => format!("{}m ago", s / 60),
+        s => format!("{}h ago", s / 3600),
+    }
+}
+
+/// GET /health over a fresh TCP connection to the API's own address: is it reachable from outside the process?
+fn probe_health(url: &str) -> Result<String> {
+    use std::io::{Read, Write};
+    let hostport = url.trim_start_matches("http://").trim_end_matches("/v1");
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(hostport)?.next().ok_or_else(|| anyhow!("no address"))?;
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.write_all(format!("GET /health HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n").as_bytes())?;
+    let mut buf = String::new();
+    s.read_to_string(&mut buf)?;
+    let status = buf.lines().next().unwrap_or("").splitn(2, ' ').nth(1).unwrap_or("?").to_string();
+    let body = buf.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+    Ok(format!("{status} {body}"))
+}
+
 fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.0)
 }
@@ -256,7 +284,7 @@ impl App {
         let mut a = App {
             engine: None, engine_err: None, tx, jobs: HashMap::new(), next_job: 1, loaded: None, messages: vec![],
             params, tvars: Map::new(), last_tps: String::new(), gpu_devs: None, gpu_load: vec![], live: vec![], input: String::new(), cursor: 0,
-            history: vec![], hpos: 0, model_names: vec![], source_names: vec![], out: vec![], pending_rm: None, quit: false,
+            history: vec![], hpos: 0, model_names: vec![], source_names: vec![], out: vec![], pending_rm: None, api_opts: None, api: None, api_err: None, quit: false,
         };
         a.refresh_names();
         a
@@ -415,6 +443,8 @@ impl App {
                     let name = model.clone();
                     match store::model(&name).and_then(|m| Chat::open(&m.path)) {
                         Ok(chat) => {
+                            let chat = Arc::new(chat);
+                            self.api_model(Some((name.clone(), chat.clone(), ev["ctx"].as_u64().unwrap_or(0))));
                             let layers: Vec<String> = serde_json::from_value(ev["plan"]["layers"].clone()).unwrap_or_default();
                             let mut devs: Vec<String> = vec![];
                             for l in layers {
@@ -555,6 +585,79 @@ impl App {
         }
     }
 
+    /// Hand the loaded model to the embedded API (off the UI thread: it waits for API generations in flight).
+    fn api_model(&self, m: Option<(String, Arc<Chat>, u64)>) {
+        if let Some(a) = self.api.clone() {
+            std::thread::spawn(move || a.set_model(m));
+        }
+    }
+
+    fn start_api(&mut self, eng: Arc<Engine>) {
+        let Some(o) = self.api_opts.take() else { return };
+        let addr = format!("{}:{}", o.host, o.port);
+        match api::start(eng, o, true) {
+            Ok(a) => self.api = Some(a),
+            Err(e) => {
+                self.print(vec![Span::styled(format!("  api: not started ({e:#}); lzllm --api-port <port> to use another port"),
+                                             Style::new().fg(Color::Yellow))]);
+                self.api_err = Some(format!("{e:#}").replace(&format!("{addr}: "), ""));
+            }
+        }
+    }
+
+    fn api_row(&self) -> Vec<Span<'static>> {
+        let Some(a) = &self.api else {
+            return match &self.api_err {
+                Some(e) => vec![Span::raw("off").red(), dim(e.clone())],
+                None if self.api_opts.is_some() => vec![dim("starting…")],
+                None => vec![dim("off (--no-api)")],
+            };
+        };
+        let h = a.health();
+        let mut v = vec![Span::raw(h["url"].as_str().unwrap_or("").to_string())];
+        v.push(if self.loaded.is_some() { Span::raw("● ready").green() } else { Span::raw("● no model").yellow() });
+        v.push(Span::raw(format!("{} req", h["requests"])));
+        if h["active"].as_u64().unwrap_or(0) > 0 {
+            v.push(Span::raw(format!("{} active", h["active"])).yellow());
+        }
+        if let Some(l) = h["last"].as_object() {
+            let st = l["status"].as_u64().unwrap_or(0);
+            let txt = format!("last {st} {} {}", l["what"].as_str().unwrap_or(""), ago(f(&l["ago"])));
+            v.push(if st >= 400 { Span::raw(txt).yellow() } else { dim(txt) });
+        }
+        let errs = h["errors"].as_u64().unwrap_or(0);
+        if errs > 0 {
+            v.push(Span::raw(format!("{errs} errors")).red());
+        }
+        v
+    }
+
+    fn api_details(&mut self) {
+        let Some(a) = self.api.clone() else {
+            let why = self.api_err.clone().unwrap_or_else(|| if self.api_opts.is_some() { "starting".into() } else { "disabled (--no-api)".into() });
+            self.print(vec![dim(format!("  api: off: {why}"))]);
+            return;
+        };
+        let h = a.health();
+        let url = h["url"].as_str().unwrap_or("").to_string();
+        let probe = probe_health(&url);
+        let rows: Vec<(String, String)> = vec![
+            ("url".into(), url.clone()),
+            ("health".into(), match &probe { Ok(s) => format!("reachable: GET /health -> {s}"), Err(e) => format!("NOT reachable: {e}") }),
+            ("api key".into(), if h["key"] == true { "required (Authorization: Bearer)".into() } else { "none".into() }),
+            ("model".into(), h["model"].as_str().map(String::from).unwrap_or_else(|| "none (/load <model>)".into())),
+            ("requests".into(), format!("{} ({} active, {} errors, {} tokens generated)", h["requests"], h["active"], h["errors"], h["tokens"])),
+            ("last".into(), h["last"].as_object().map(|l| format!("{} {} {}", l["status"], l["what"].as_str().unwrap_or(""),
+                                                                    ago(f(&l["ago"])))).unwrap_or_else(|| "-".into())),
+            ("last error".into(), h["last_error"].as_str().unwrap_or("-").to_string()),
+        ];
+        for (k, v) in rows {
+            let bad = k == "health" && probe.is_err();
+            self.print(vec![dim(format!("  {k:<11}")), if bad { Span::raw(v).red() } else { Span::raw(v) }]);
+        }
+        self.print(vec![dim(format!("  try: curl {url}/chat/completions -H 'Content-Type: application/json' -d '{{\"messages\": [{{\"role\": \"user\", \"content\": \"hi\"}}]}}'"))]);
+    }
+
     fn rm(&mut self, names: Vec<String>, force: bool) -> Result<()> {
         let r = self.engine()?.call("rm", json!({"names": names, "force": force}))?;
         for it in r["items"].as_array().into_iter().flatten() {
@@ -665,6 +768,7 @@ impl App {
                                                                                   r["arch"].as_str().unwrap_or(""), gib(r["size"].as_u64().unwrap_or(0))))]);
                 self.refresh_names();
             }
+            "api" => self.api_details(),
             "import-gguf" => {
                 let (mut pos, mut hf, mut name) = (vec![], None, None);
                 let mut it = args.iter();
@@ -789,6 +893,7 @@ impl App {
                     return Ok(());
                 };
                 self.start(Group::Gpu, "unload", json!({}), Job::Simple)?;
+                self.api_model(None);
                 self.say(format!("  unloaded {}", l.name));
                 self.messages.clear();
                 self.last_tps.clear();
@@ -999,7 +1104,7 @@ impl App {
     }
 
     // -------------------------------------------------------------- drawing
-    /// Three lines under the input box: model and placement / sampling and speed / running jobs or keys.
+    /// Four lines under the input box: model and placement / sampling and speed / API (SPEC_29) / running jobs or keys.
     fn status(&self) -> Vec<Line<'static>> {
         fn row(label: &str, parts: Vec<Span<'static>>) -> Line<'static> {
             let mut v = vec![dim(format!("{label:<8}"))];
@@ -1031,7 +1136,7 @@ impl App {
         } else {
             row("busy", busy.into_iter().chain([dim("Esc stops generation")]).collect())
         };
-        let mut lines = vec![model, row("sample", sp), state];
+        let mut lines = vec![model, row("sample", sp), row("api", self.api_row()), state];
         let gpu: Vec<Vec<Span<'static>>> = match &self.gpu_devs {
             None => vec![vec![dim(if self.engine_err.is_some() { "n/a" } else { "detecting…" })]],
             Some(d) if d.is_empty() => vec![vec![dim("none")]],
@@ -1048,10 +1153,10 @@ impl App {
         lines
     }
 
-    /// Rows of the inline viewport: live row, input box (3), status (3), GPU rows.
+    /// Rows of the inline viewport: live row, input box (3), status (4), GPU rows.
     fn view_rows(&self) -> u16 {
         let n = self.gpu_devs.as_ref().map_or(1, |d| d.len().clamp(1, gpustat::MAX_ROWS));
-        (1 + 3 + 3 + n) as u16
+        (1 + 3 + 4 + n) as u16
     }
 
     fn draw(&self, frame: &mut ratatui::Frame) {
@@ -1152,9 +1257,10 @@ fn flush_out(term: &mut Term, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-pub fn run(socket: Option<PathBuf>) -> Result<()> {
+pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
     let (tx, rx): (Sender<Ev>, Receiver<Ev>) = channel();
     let mut app = App::new(tx.clone());
+    app.api_opts = api_opts;
     // engine: shared daemon or a private child (its stderr goes to a log, not over the UI)
     let log = store::home().join("run").join(format!("engine-{}.log", std::process::id()));
     {
@@ -1227,6 +1333,7 @@ pub fn run(socket: Option<PathBuf>) -> Result<()> {
                     Ev::EngineReady(Ok(e)) => {
                         let e = Arc::new(e);
                         app.engine = Some(e.clone());
+                        app.start_api(e.clone());
                         if let Ok(g) = e.call("gpus", json!({})) {
                             app.print_gpus(&g);
                             let devs = gpustat::devs(&g);

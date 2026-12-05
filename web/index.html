@@ -320,6 +320,10 @@
                   <td data-i18n-html="usage_tui_2">各方式のサイズ見積もり（<code>/tune</code> 後はこの PC での速さの順位も）・無損失圧縮（<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>）</td>
                 </tr>
                 <tr>
+                  <td><code>/api</code></td>
+                  <td data-i18n-html="usage_tui_api">TUI と一緒に起動した OpenAI 互換 API（既定 <code>127.0.0.1:8000</code>、<code>--api-port</code> / <code>--no-api</code>）の URL・<code>/health</code> の到達確認・リクエスト数・最後のエラー</td>
+                </tr>
+                <tr>
                   <td><code>/tune [--kernels]</code></td>
                   <td data-i18n-html="usage_tui_tune">この PC を測って <code>~/.lzllm/hardware.json</code> に保存（GPU の順番・PCIe の転送方式・<code>/estimate</code> の方式の順位・未測定 GPU のカーネル設定に使用）</td>
                 </tr>
@@ -372,6 +376,10 @@
                 <tr>
                   <td><code>lzllm plan &lt;model&gt;</code> / <code>lzllm run &lt;model&gt; [--prompt "..."] [--seed N] [--template-var k=v]</code></td>
                   <td data-i18n-html="usage_cli_1">GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行</td>
+                </tr>
+                <tr>
+                  <td><code>lzllm api --model &lt;model&gt; [--port 8000] [--api-key KEY]</code></td>
+                  <td data-i18n-html="usage_cli_api">OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム対応）。<code>openai</code> SDK や Open WebUI から利用可能</td>
                 </tr>
                 <tr>
                   <td><code>lzllm bench &lt;model&gt; [--gpus 0] [--ctx 4096]</code></td>

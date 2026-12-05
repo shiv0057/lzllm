@@ -147,6 +147,7 @@ Mount Fuji is approximately 3,776 meters tall...
 | `/pull <org/name>` / `/import <dir> [org/name]` | Download from Hugging Face or register a local directory (fetches missing tokenizer files) |
 | `/import-gguf <file> --hf <org/name\|dir> [--name N]` | Register a GGUF file (config + tokenizer from `--hf`) |
 | `/estimate <src>` | Estimate per-policy compressed sizes (`raw`, `speed`, `capacity`) and the `balanced` budget range (optional); after `/tune`, also ranks the policies by predicted decode speed on this machine |
+| `/api` | The OpenAI-compatible API started with the TUI (default `127.0.0.1:8000`): URL, live `/health` check, requests, last error |
 | `/tune [--kernels]` | Measure this machine (see [Hardware Auto-Tuning](#hardware-auto-tuning)) |
 | `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | Losslessly compress a source model (`balanced` without `--budget` fits the GPUs here) |
 | `/export <model> [--check] [--out DIR]` | Rebuild source safetensors byte-for-byte (`--check` verifies SHA-256 without writing) |
@@ -175,9 +176,25 @@ lzllm bench Qwen--Qwen3-8B-speed --gpus 0 --ctx 4096       # Prefill & 256-token
 lzllm selftest [--gpus 0,1]                                # Bit-exact kernel self-test
 lzllm tune [--kernels] [--gpus 0] [--keys zn4.m1 eh.m1]    # Measure this machine; kernel configs where needed
 lzllm check-template [model...] [--dir DIR]                # Verify the Rust chat templates vs transformers
+lzllm api --model Qwen--Qwen3-8B-speed --port 8000         # OpenAI-compatible HTTP API (/v1/chat/completions, ...)
 ```
 
 ---
+
+### OpenAI-Compatible API
+
+```bash
+lzllm api --model Qwen--Qwen3-8B-speed [--port 8000] [--host 127.0.0.1] [--gpus 1,0] [--ctx 8192] [--api-key KEY]
+```
+
+Serves `GET /v1/models`, `POST /v1/chat/completions` (streaming or not, `usage`, `stop`, `seed`, `stream_options.include_usage`), `POST /v1/completions` and `GET /health`, so the `openai` SDK, Open WebUI or editor plugins can use a compressed model ([spec](spec/SPEC_28_openai_api.md)). A request naming another compressed model loads it (one at a time). `chat_template_kwargs` passes template variables (e.g. `{"enable_thinking": false}`), `top_k` is accepted as an extension. Not supported (answered with 400): tools / function calling, `n > 1`, `logprobs`, images. It listens on `127.0.0.1` only by default; set `--api-key` (or `LZLLM_API_KEY`) before using `--host 0.0.0.0`.
+
+The TUI starts the same API too (`lzllm` listens on `127.0.0.1:8000`; `--api-port`, `--api-host`, `--api-key`, `--no-api` or `LZLLM_TUI_API=0`). It answers with the model loaded by `/load` (another model name: 409, none loaded: 503). The status bar shows an `api` row (URL, ready / no model, requests, last request, errors) and `/api` shows details including a live `GET /health` check ([spec](spec/SPEC_29_tui_api.md)).
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "Qwen--Qwen3-8B-speed", "messages": [{"role": "user", "content": "Hello"}], "stream": true}'
+```
 
 ### Hardware Auto-Tuning
 

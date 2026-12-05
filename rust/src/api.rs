@@ -1,0 +1,530 @@
+//! OpenAI-compatible HTTP API (spec/SPEC_28_openai_api.md): `lzllm api --model <m> [--port 8000]`.
+//!
+//! GET /v1/models, POST /v1/chat/completions (stream or not), POST /v1/completions, GET /health.
+//! The chat template and tokenizer run here (chat.rs, as in the TUI); the engine daemon generates token ids.
+
+use std::io::Read;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Result};
+use serde_json::{json, Map, Value};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use crate::chat::{Chat, Detok};
+use crate::engine::Engine;
+use crate::store;
+
+pub struct Opts {
+    pub host: String,
+    pub port: u16,
+    pub model: Option<String>,
+    pub gpus: Option<Vec<u32>>,
+    pub ctx: u32,
+    pub api_key: Option<String>,
+}
+
+struct Loaded {
+    name: String,
+    chat: Arc<Chat>,
+    ctx: u64,
+}
+
+pub struct Api {
+    eng: Arc<Engine>,
+    opts: Opts,
+    // generation holds a read lock, switching the model a write lock: a request never generates with the
+    // template of one model while another is being loaded
+    loaded: RwLock<Option<Loaded>>,
+    /// inside the TUI: serve the model the TUI loaded, never load another (spec/SPEC_29_tui_api.md)
+    follow: bool,
+    stats: Mutex<Stats>,
+}
+
+#[derive(Default)]
+struct Stats {
+    requests: u64,
+    active: u64,
+    errors: u64,
+    tokens: u64,
+    last: Option<(Instant, String, u16)>, // when, "POST /v1/chat/completions", status
+    last_error: Option<String>,
+}
+
+/// An HTTP error in OpenAI's shape.
+struct ApiErr {
+    status: u16,
+    kind: &'static str,
+    code: &'static str,
+    message: String,
+}
+
+fn err(status: u16, kind: &'static str, code: &'static str, message: impl Into<String>) -> ApiErr {
+    ApiErr { status, kind, code, message: message.into() }
+}
+
+fn bad(message: impl Into<String>) -> ApiErr {
+    err(400, "invalid_request_error", "invalid_request", message)
+}
+
+impl From<anyhow::Error> for ApiErr {
+    fn from(e: anyhow::Error) -> ApiErr {
+        err(500, "server_error", "engine_error", format!("{e:#}"))
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn new_id(prefix: &str) -> String {
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{prefix}-{n:x}")
+}
+
+fn header(k: &str, v: &str) -> Header {
+    Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
+}
+
+fn json_response(status: u16, v: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_data(serde_json::to_vec(v).unwrap())
+        .with_status_code(StatusCode(status))
+        .with_header(header("Content-Type", "application/json"))
+}
+
+fn error_response(e: &ApiErr) -> Response<std::io::Cursor<Vec<u8>>> {
+    json_response(e.status, &json!({"error": {"message": e.message, "type": e.kind, "code": e.code, "param": null}}))
+}
+
+/// SSE body fed by the generating thread; when the client goes away, `respond` fails, this reader is dropped,
+/// and the next send fails, which cancels the generation.
+struct ChannelReader {
+    rx: Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(b) => {
+                    self.buf = b;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// `lzllm api`: load --model (if given), serve until killed.
+pub fn run(eng: Engine, opts: Opts) -> Result<()> {
+    let model = opts.model.clone();
+    let api = start(Arc::new(eng), opts, false)?;
+    if let Some(m) = model {
+        api.ensure(&m).map_err(|e| anyhow!("{}", e.message))?;
+    }
+    eprintln!("lzllm api: listening on {}{}", api.url(), if api.opts.api_key.is_some() { " (API key required)" } else { "" });
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Bind and serve on background threads. `follow`: the TUI owns the model (set_model), requests never load one.
+pub fn start(eng: Arc<Engine>, opts: Opts, follow: bool) -> Result<Arc<Api>> {
+    let addr = format!("{}:{}", opts.host, opts.port);
+    let server = Server::http(&addr).map_err(|e| anyhow!("{addr}: {e}"))?;
+    let api = Arc::new(Api { eng, opts, loaded: RwLock::new(None), follow, stats: Mutex::new(Stats::default()) });
+    let a = api.clone();
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let api = a.clone();
+            std::thread::spawn(move || api.handle(req));
+        }
+    });
+    Ok(api)
+}
+
+impl Api {
+    pub fn url(&self) -> String {
+        format!("http://{}:{}/v1", self.opts.host, self.opts.port)
+    }
+
+    /// The TUI loaded / unloaded a model. Waits for API generations that are running (call it off the UI thread).
+    pub fn set_model(&self, m: Option<(String, Arc<Chat>, u64)>) {
+        *self.loaded.write().unwrap() = m.map(|(name, chat, ctx)| Loaded { name, chat, ctx });
+    }
+
+    /// Counters for the TUI's api row and /api.
+    pub fn health(&self) -> Value {
+        let s = self.stats.lock().unwrap();
+        json!({"url": self.url(), "key": self.opts.api_key.is_some(), "requests": s.requests, "active": s.active,
+               "errors": s.errors, "tokens": s.tokens,
+               "last": s.last.as_ref().map(|(t, what, st)| json!({"ago": t.elapsed().as_secs_f64(), "what": what, "status": st})),
+               "last_error": s.last_error,
+               "model": self.loaded.try_read().ok().and_then(|l| l.as_ref().map(|l| l.name.clone()))})
+    }
+
+    fn record(&self, what: String, status: u16, tokens: usize, error: Option<&str>) {
+        let mut s = self.stats.lock().unwrap();
+        s.tokens += tokens as u64;
+        if status >= 400 {
+            s.errors += 1;
+            s.last_error = error.map(|e| format!("{status} {e}"));
+        }
+        s.last = Some((Instant::now(), what, status));
+    }
+}
+
+impl Api {
+    /// The model `name` loaded (switching if another one is); returns nothing, callers take the read lock.
+    fn ensure(&self, name: &str) -> Result<(), ApiErr> {
+        if self.loaded.read().unwrap().as_ref().is_some_and(|l| l.name == name) {
+            return Ok(());
+        }
+        if self.follow {
+            return Err(match self.loaded.read().unwrap().as_ref() {
+                None => err(503, "server_error", "no_model_loaded", "no model is loaded in the lzllm TUI (/load <model>)"),
+                Some(l) => err(409, "invalid_request_error", "model_not_loaded",
+                               format!("'{name}' is not loaded; the lzllm TUI has '{}' loaded (/load to switch)", l.name)),
+            });
+        }
+        let m = store::model(name).map_err(|_| err(404, "invalid_request_error", "model_not_found",
+                                                     format!("model '{name}' not found (lzllm list)")))?;
+        let mut w = self.loaded.write().unwrap();
+        if w.as_ref().is_some_and(|l| l.name == m.name) {
+            return Ok(());
+        }
+        let chat = Arc::new(Chat::open(&m.path)?);
+        eprintln!("lzllm api: loading {}", m.name);
+        let args = json!({"model": m.name, "gpus": self.opts.gpus, "ctx": self.opts.ctx, "offload": true});
+        let done = self.eng.call("load", args)?;
+        eprintln!("lzllm api: loaded {} ({:.1}s)", m.name, done["seconds"].as_f64().unwrap_or(0.0));
+        *w = Some(Loaded { name: m.name, chat, ctx: done["ctx"].as_u64().unwrap_or(self.opts.ctx as u64) });
+        Ok(())
+    }
+
+    fn handle(&self, req: Request) {
+        if req.url().starts_with("/health") {
+            return self.handle_inner(req);      // polled by monitors: not counted
+        }
+        {
+            let mut s = self.stats.lock().unwrap();
+            s.requests += 1;
+            s.active += 1;
+        }
+        self.handle_inner(req);
+        self.stats.lock().unwrap().active -= 1;
+    }
+
+    fn handle_inner(&self, mut req: Request) {
+        let path = req.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
+        let method = req.method().clone();
+        let what = format!("{method} {path}");
+        if let Some(key) = &self.opts.api_key {
+            let ok = req.headers().iter().any(|h| h.field.equiv("Authorization")
+                && h.value.as_str().strip_prefix("Bearer ").is_some_and(|k| k.trim() == key));
+            if !ok && path != "/health" {
+                let _ = req.respond(error_response(&err(401, "invalid_request_error", "invalid_api_key",
+                                                        "missing or wrong API key (Authorization: Bearer ...)")));
+                self.record(what, 401, 0, Some("missing or wrong API key"));
+                return;
+            }
+        }
+        let mut body = String::new();
+        if method == Method::Post && req.as_reader().read_to_string(&mut body).is_err() {
+            let _ = req.respond(error_response(&bad("could not read the request body")));
+            self.record(what, 400, 0, Some("could not read the request body"));
+            return;
+        }
+        let r = match (&method, path.as_str()) {
+            (Method::Get, "/health") => {
+                let cur = self.loaded.read().unwrap().as_ref().map(|l| l.name.clone());
+                let _ = req.respond(json_response(200, &json!({"status": "ok", "model": cur})));
+                return;                  // polled: not counted as the last request
+            }
+            (Method::Get, "/v1/models") => req.respond(json_response(200, &self.models())).map(|_| (200, 0, None)),
+            (Method::Post, "/v1/chat/completions" | "/v1/completions") => {
+                // answers the request itself (a stream is written while generating)
+                Ok(match self.completion(req_json(&body), path.ends_with("chat/completions"), req) {
+                    Ok(n) => (200, n, None),
+                    Err(e) => (e.status, 0, Some(e.message)),
+                })
+            }
+            _ => {
+                let m = format!("{method} {path} is not served");
+                req.respond(error_response(&err(404, "invalid_request_error", "not_found", m.clone()))).map(|_| (404, 0, Some(m)))
+            }
+        };
+        match r {
+            Ok((st, n, e)) => {
+                if st >= 400 && !self.follow {
+                    eprintln!("lzllm api: {st} {}", e.as_deref().unwrap_or(""));
+                }
+                self.record(what, st, n, e.as_deref());
+            }
+            Err(e) => self.record(what, 599, 0, Some(&format!("writing the response: {e}"))),
+        }
+    }
+
+    fn models(&self) -> Value {
+        let cur = self.loaded.read().unwrap().as_ref().map(|l| l.name.clone());
+        let mut names: Vec<String> = store::models().into_iter().map(|m| m.name).collect();
+        names.sort_by_key(|n| Some(n) != cur.as_ref());
+        json!({"object": "list", "data": names.iter().map(|n| json!({"id": n, "object": "model", "created": 0,
+                                                                        "owned_by": "lzllm"})).collect::<Vec<_>>()})
+    }
+}
+
+fn req_json(body: &str) -> Result<Value, ApiErr> {
+    let v: Value = serde_json::from_str(body).map_err(|e| bad(format!("invalid JSON body: {e}")))?;
+    if !v.is_object() {
+        return Err(bad("the body must be a JSON object"));
+    }
+    Ok(v)
+}
+
+/// Text of an OpenAI message content: a string, or an array of {"type": "text", "text": ...} parts.
+fn content_text(c: &Value) -> Result<String, ApiErr> {
+    match c {
+        Value::String(s) => Ok(s.clone()),
+        Value::Null => Ok(String::new()),
+        Value::Array(parts) => parts.iter().map(|p| match p["type"].as_str() {
+            Some("text") => Ok(p["text"].as_str().unwrap_or("").to_string()),
+            t => Err(bad(format!("content part type {t:?} is not supported (text only)"))),
+        }).collect::<Result<Vec<_>, _>>().map(|v| v.concat()),
+        _ => Err(bad("message content must be a string or an array of text parts")),
+    }
+}
+
+/// Where generation ends: the text cut at the first stop string (if any), searched in `text` from `from`.
+fn find_stop(text: &str, stops: &[String]) -> Option<usize> {
+    stops.iter().filter(|s| !s.is_empty()).filter_map(|s| text.find(s.as_str())).min()
+}
+
+/// Bytes at the end of `text` that could still become a stop string: held back while streaming.
+fn held_back(text: &str, stops: &[String]) -> usize {
+    let mut keep = 0;
+    for s in stops {
+        for k in (1..s.len()).rev() {
+            if k <= text.len() && text.is_char_boundary(text.len() - k) && s.is_char_boundary(k)
+                && text.ends_with(&s[..k]) {
+                keep = keep.max(k);
+                break;
+            }
+        }
+    }
+    keep
+}
+
+impl Api {
+    /// Answers `req` itself; returns the number of generated tokens.
+    fn completion(&self, body: Result<Value, ApiErr>, chat_mode: bool, req: Request) -> Result<usize, ApiErr> {
+        let r = (|| -> Result<(Value, Arc<Chat>, String, Vec<u32>, std::sync::RwLockReadGuard<'_, Option<Loaded>>), ApiErr> {
+            let b = body?;
+            for (k, why) in [("tools", "tool calling"), ("functions", "function calling")] {
+                if b.get(k).is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())) {
+                    return Err(bad(format!("{why} is not supported")));
+                }
+            }
+            if b["n"].as_u64().unwrap_or(1) != 1 {
+                return Err(bad("n > 1 is not supported"));
+            }
+            if b["logprobs"] == true || b["logprobs"].is_number() {
+                return Err(bad("logprobs are not supported"));
+            }
+            let name = match b["model"].as_str() {
+                Some(m) if !m.is_empty() => m.to_string(),
+                _ => match self.loaded.read().unwrap().as_ref() {
+                    Some(l) => l.name.clone(),
+                    None if self.follow => return Err(err(503, "server_error", "no_model_loaded",
+                                                          "no model is loaded in the lzllm TUI (/load <model>)")),
+                    None => return Err(bad("model is required (no model is loaded)")),
+                },
+            };
+            self.ensure(&name)?;
+            let g = self.loaded.read().unwrap();
+            let l = g.as_ref().ok_or_else(|| err(500, "server_error", "engine_error", "model unloaded"))?;
+            if l.name != name {
+                return Err(err(503, "server_error", "busy", "the model was switched by another request; retry"));
+            }
+            let chat = l.chat.clone();
+            let text = if chat_mode {
+                let msgs = b["messages"].as_array().ok_or_else(|| bad("messages (an array) is required"))?;
+                if msgs.is_empty() {
+                    return Err(bad("messages must not be empty"));
+                }
+                let mut out = vec![];
+                for m in msgs {
+                    let role = m["role"].as_str().ok_or_else(|| bad("every message needs a role"))?;
+                    let role = if role == "developer" { "system" } else { role };
+                    out.push(json!({"role": role, "content": content_text(&m["content"])?}));
+                }
+                let mut vars = Map::new();
+                if let Some(kw) = b["chat_template_kwargs"].as_object() {
+                    vars.extend(kw.clone());
+                }
+                chat.render(&Value::Array(out), true, &vars).map_err(|e| bad(format!("chat template: {e:#}")))?
+            } else {
+                match &b["prompt"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(a) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap().to_string(),
+                    _ => return Err(bad("prompt must be a string")),
+                }
+            };
+            let ids = chat.encode(&text)?;
+            Ok((b, chat, name, ids, g))
+        })();
+        let (b, chat, name, ids, guard) = match r {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = req.respond(error_response(&e));
+                return Err(e);
+            }
+        };
+        let ctx = guard.as_ref().map(|l| l.ctx).unwrap_or(self.opts.ctx as u64);
+        let room = ctx.saturating_sub(ids.len() as u64);
+        if room == 0 {
+            let e = bad(format!("the prompt has {} tokens, the context is {ctx}", ids.len()));
+            let _ = req.respond(error_response(&e));
+            return Err(e);
+        }
+        let max_new = b["max_completion_tokens"].as_u64().or(b["max_tokens"].as_u64()).unwrap_or(room).min(room);
+        let stops: Vec<String> = match &b["stop"] {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a.iter().filter_map(|s| s.as_str().map(String::from)).collect(),
+            _ => vec![],
+        };
+        let mut params = json!({"token_ids": ids, "max_new_tokens": max_new,
+                             "temperature": b["temperature"].as_f64().unwrap_or(1.0),
+                             "top_p": b["top_p"].as_f64().unwrap_or(1.0)});
+        if let Some(k) = b["top_k"].as_u64() { params["top_k"] = k.into(); } else { params["top_k"] = 0.into(); }
+        if let Some(s) = b["seed"].as_u64() { params["seed"] = s.into(); }
+        let stream = b["stream"] == true;
+        let usage_in_stream = b["stream_options"]["include_usage"] == true;
+        let (id, created) = (new_id(if chat_mode { "chatcmpl" } else { "cmpl" }), now());
+        let object = if chat_mode { "chat.completion" } else { "text_completion" };
+        let n_prompt = ids.len();
+
+        let (rid, rx) = self.eng.send("generate", params)?;
+        if !stream {
+            let (text, n_out, reason) = self.collect(&chat, rid, &rx, &stops, |_| true)?;
+            drop(guard);
+            let choice = if chat_mode {
+                json!({"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason, "logprobs": null})
+            } else {
+                json!({"index": 0, "text": text, "finish_reason": reason, "logprobs": null})
+            };
+            let v = json!({"id": id, "object": object, "created": created, "model": name, "choices": [choice],
+                           "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}});
+            let _ = req.respond(json_response(200, &v));
+            return Ok(n_out);
+        }
+
+        // stream: server-sent events from a channel the generating loop below feeds
+        let (tx, brx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
+        let chunk_obj = if chat_mode { "chat.completion.chunk" } else { "text_completion" };
+        let event = |delta: Value, reason: Value| -> Vec<u8> {
+            let choice = if chat_mode {
+                json!({"index": 0, "delta": delta, "finish_reason": reason, "logprobs": null})
+            } else {
+                json!({"index": 0, "text": delta["content"].as_str().unwrap_or(""), "finish_reason": reason, "logprobs": null})
+            };
+            let mut v = json!({"id": id, "object": chunk_obj, "created": created, "model": name, "choices": [choice]});
+            if usage_in_stream {
+                v["usage"] = Value::Null;
+            }
+            format!("data: {}\n\n", serde_json::to_string(&v).unwrap()).into_bytes()
+        };
+        let resp = Response::new(StatusCode(200), vec![header("Content-Type", "text/event-stream"),
+                                                       header("Cache-Control", "no-cache")],
+                                 ChannelReader { rx: brx, buf: vec![], pos: 0 }, None, None);
+        let writer = std::thread::spawn(move || { let _ = req.respond(resp); });
+        let mut alive = true;
+        if chat_mode {
+            alive &= tx.send(event(json!({"role": "assistant", "content": ""}), Value::Null)).is_ok();
+        }
+        let res = self.collect(&chat, rid, &rx, &stops, |piece| {
+            alive &= tx.send(event(json!({"content": piece}), Value::Null)).is_ok();
+            alive
+        });
+        drop(guard);
+        let n_gen = res.as_ref().map(|r| r.1).unwrap_or(0);
+        match res {
+            Ok((_, n_out, reason)) => {
+                let _ = tx.send(event(json!({}), json!(reason)));
+                if usage_in_stream {
+                    let u = json!({"id": id, "object": chunk_obj, "created": created, "model": name, "choices": [],
+                                   "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}});
+                    let _ = tx.send(format!("data: {}\n\n", u).into_bytes());
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(format!("data: {}\n\n", json!({"error": {"message": e.message, "type": e.kind, "code": e.code}})).into_bytes());
+            }
+        }
+        let _ = tx.send(b"data: [DONE]\n\n".to_vec());
+        drop(tx);
+        let _ = writer.join();
+        Ok(n_gen)
+    }
+
+    /// Runs a generation to its end: text (cut at a stop string), generated token count, finish_reason.
+    /// `emit` gets the text as it becomes final (held back while it could still be the start of a stop string);
+    /// it returns false when the client is gone, which cancels the generation.
+    fn collect(&self, chat: &Chat, rid: u64, rx: &Receiver<Value>, stops: &[String],
+               mut emit: impl FnMut(&str) -> bool) -> Result<(String, usize, &'static str), ApiErr> {
+        let mut det = Detok::new();
+        let (mut text, mut sent, mut n_out) = (String::new(), 0usize, 0usize);
+        let mut stopped = false;
+        let mut cancelled = false;
+        let done = loop {
+            let ev = Engine::next_event(rx)?;
+            if ev["ev"] == "done" {
+                break ev;
+            }
+            let Some(t) = ev["t"].as_u64() else { continue };
+            if stopped || cancelled {
+                continue;              // tokens already on their way after the cancel
+            }
+            n_out += 1;
+            text.push_str(&det.push(chat, t as u32)?);
+            if let Some(cut) = find_stop(&text, stops) {
+                text.truncate(cut);
+                stopped = true;
+                self.eng.cancel(rid)?;
+            }
+            let upto = if stopped { text.len() } else { text.len() - held_back(&text, stops) };
+            if upto > sent {
+                if !emit(&text[sent..upto]) {
+                    cancelled = true;
+                    self.eng.cancel(rid)?;
+                }
+                sent = upto;
+            }
+        };
+        if !stopped {
+            text.push_str(&det.flush(chat)?);
+            if let Some(cut) = find_stop(&text, stops) {
+                text.truncate(cut);
+                stopped = true;
+            }
+            if text.len() > sent && !cancelled {
+                emit(&text[sent..]);
+            }
+        }
+        let reason = if stopped { "stop" } else {
+            match done["reason"].as_str() {
+                Some("length" | "ctx") => "length",
+                _ => "stop",
+            }
+        };
+        Ok((text, n_out, reason))
+    }
+}

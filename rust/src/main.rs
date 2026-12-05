@@ -1,6 +1,7 @@
 //! lzllm (Rust front end, spec/SPEC_rust_frontend.md stage 2). The GPU work runs in the Python engine daemon
 //! (lzllm/serve.py), started as a child process unless a shared `lzllm serve` is listening.
 
+mod api;
 mod chat;
 mod engine;
 mod gpustat;
@@ -27,6 +28,9 @@ struct Cli {
     /// engine socket (default: $LZLLM_HOME/engine.sock if `lzllm serve` is running, else a private child)
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
+    /// API options of the TUI (`lzllm --api-port 8001`)
+    #[command(flatten)]
+    tui: TuiOpts,
     /// default: the TUI
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -44,9 +48,24 @@ struct LoadOpts {
     no_offload: bool,
 }
 
+#[derive(Args, Clone)]
+struct TuiOpts {
+    /// port of the OpenAI-compatible API started with the TUI
+    #[arg(long, global = true, default_value_t = 8000)]
+    api_port: u16,
+    #[arg(long, global = true, default_value = "127.0.0.1")]
+    api_host: String,
+    /// require `Authorization: Bearer <key>` (default: $LZLLM_API_KEY)
+    #[arg(long, global = true)]
+    api_key: Option<String>,
+    /// do not start the API (also LZLLM_TUI_API=0)
+    #[arg(long, global = true)]
+    no_api: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// terminal UI (the default)
+    /// terminal UI (the default); also serves the OpenAI-compatible API on 127.0.0.1:8000 (spec/SPEC_29_tui_api.md)
     Tui,
     /// sources and compressed models (reads $LZLLM_HOME, no engine needed)
     List,
@@ -146,6 +165,24 @@ enum Cmd {
         /// kernel keys to search, e.g. zn4.m1 eh.m1
         #[arg(long, num_args = 1..)]
         keys: Option<Vec<String>>,
+    },
+    /// OpenAI-compatible HTTP API: /v1/chat/completions, /v1/completions, /v1/models (spec/SPEC_28_openai_api.md)
+    Api {
+        /// model to load at start (default: the first request's `model`)
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+        /// GPUs in fill order, e.g. 1,0 (default: all, fastest first after `lzllm tune`)
+        #[arg(long, value_delimiter = ',')]
+        gpus: Option<Vec<u32>>,
+        #[arg(long, default_value_t = 8192)]
+        ctx: u32,
+        /// require `Authorization: Bearer <key>` (default: $LZLLM_API_KEY, else no key)
+        #[arg(long)]
+        api_key: Option<String>,
     },
     /// check the Rust chat template + tokenizer against transformers (token ids and text) for every model
     CheckTemplate {
@@ -516,7 +553,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let eng = || Engine::open(cli.socket.as_deref());
     match cli.cmd.unwrap_or(Cmd::Tui) {
-        Cmd::Tui => tui::run(cli.socket.clone())?,
+        Cmd::Tui => {
+            let o = cli.tui.clone();
+            let off = o.no_api || std::env::var("LZLLM_TUI_API").is_ok_and(|v| v == "0");
+            let api_key = o.api_key.or_else(|| std::env::var("LZLLM_API_KEY").ok()).filter(|k| !k.is_empty());
+            let api = (!off).then(|| api::Opts { host: o.api_host, port: o.api_port, model: None, gpus: None, ctx: 8192, api_key });
+            tui::run(cli.socket.clone(), api)?
+        }
         Cmd::List => cmd_list(),
         Cmd::Gpus => {
             let r = eng()?.call("gpus", json!({}))?;
@@ -540,6 +583,10 @@ fn main() -> Result<()> {
             cmd_run(&eng()?, &load, prompt, params, system, template_vars.into_iter().collect())?;
         }
         Cmd::Bench(o) => cmd_bench(&eng()?, &o)?,
+        Cmd::Api { model, host, port, gpus, ctx, api_key } => {
+            let api_key = api_key.or_else(|| std::env::var("LZLLM_API_KEY").ok()).filter(|k| !k.is_empty());
+            api::run(eng()?, api::Opts { host, port, model, gpus, ctx, api_key })?;
+        }
         Cmd::Pull { repo } => {
             let r = eng()?.run("pull", json!({"repo": repo}), progress)?;
             end_progress();
