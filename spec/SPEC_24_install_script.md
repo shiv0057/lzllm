@@ -57,3 +57,7 @@ Rust のバイナリは `find_python` でそのまま Python のエンジンを�
 | 手元で一時ディレクトリへインストール（`LZLLM_PREFIX`、`LZLLM_BIN_DIR`、`LZLLM_REPO` をローカルに、`LZLLM_RUST_URL` を手元でビルドした tar に） | `lzllm --help`、`lzllm-py selftest` が動く。2 回目の実行が更新として通る。`--uninstall` で消える |
 | バイナリが取れないとき | 警告して Python の TUI にリンクする |
 | CI | push 後に `main-latest` にアセットが置かれる（push 後に確認） |
+
+## 6. 変更（2026-12-05、SPEC_27）
+
+Python の CLI / TUI を廃止したので、`~/.local/bin/lzllm-py` は作らない（前のインストールで作ったものは更新時に消す）。Rust 版がダウンロードできないときは、`cargo` があれば `$LZLLM_PREFIX/rust` でビルドし、なければ止める（Python の TUI につなぐ代わりの手段はなくなった）。

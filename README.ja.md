@@ -73,7 +73,7 @@ ZN4-RS      (14.2 GiB): [████████████ 圧縮読込 (-23%
 
 ## インストール手順
 
-Python 環境の管理には [`uv`](https://docs.astral.sh/uv/) を使用します。
+`lzllm` は Rust 製の 1 つのコマンド（CLI とインライン TUI）です。GPU の処理を行うエンジン（Python。[`uv`](https://docs.astral.sh/uv/) で管理）は、`lzllm` が自分で起動します。
 
 ### 要件
 
@@ -86,38 +86,21 @@ Python 環境の管理には [`uv`](https://docs.astral.sh/uv/) を使用しま�
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"
 ```
 
-GPU を判別し（AMD → ROCm、NVIDIA → CUDA。`LZLLM_GPU=rocm|cuda` で指定も可）、`uv` がなければ入れ、最新の `main` を `~/.local/share/lzllm` に clone して `uv sync` します。Rust のフロントエンドは CI がビルドした [`main-latest`](https://github.com/shiv0057/lzllm/releases/tag/main-latest) リリースからダウンロードします。コマンドは `~/.local/bin` の `lzllm`（Rust の TUI / CLI）と `lzllm-py`（Python の CLI：`selftest`、`compress`、`export` など）です。同じ 1 行をもう一度実行すると更新、`bash ~/.local/share/lzllm/install.sh --uninstall` で削除します（`~/.lzllm` のモデルは残ります）。先に中身を見たいときは `curl -fsSLO https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh` でダウンロードしてから `bash install.sh` を実行してください。
+GPU を判別し（AMD → ROCm、NVIDIA → CUDA。`LZLLM_GPU=rocm|cuda` で指定も可）、`uv` がなければ入れ、最新の `main` を `~/.local/share/lzllm` に clone して `uv sync` します。Rust のフロントエンドは CI がビルドした [`main-latest`](https://github.com/shiv0057/lzllm/releases/tag/main-latest) リリースからダウンロードします。コマンドは `~/.local/bin` の `lzllm` です（ダウンロードできないときは、`cargo` があればビルドします）。同じ 1 行をもう一度実行すると更新、`bash ~/.local/share/lzllm/install.sh --uninstall` で削除します（`~/.lzllm` のモデルは残ります）。先に中身を見たいときは `curl -fsSLO https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh` でダウンロードしてから `bash install.sh` を実行してください。
 
-### 1. Python ランタイムの導入（ソースから）
-
-**AMD (ROCm 7.2):**
+### ソースから入れる
 
 ```bash
-uv sync --extra rocm
-.venv/bin/lzllm selftest   # 合成重みでカーネルのビット一致を確認（モデル不要）
-.venv/bin/lzllm            # TUI を起動
+uv sync --extra rocm                 # AMD（ROCm 7.2）。NVIDIA は uv sync --extra cuda
+cd rust && cargo build --release && cd ..
+./rust/target/release/lzllm selftest # 合成重みでカーネルのビット一致を確認（モデル不要）
+./rust/target/release/lzllm tune     # この PC を測る（~/.lzllm/hardware.json、カーネル設定は tuning.json）
+./rust/target/release/lzllm          # インライン TUI を起動
 ```
 
-**NVIDIA (CUDA):**
+バイナリは自分の場所からエンジンの環境（`.venv` と `lzllm/`）を見つけるので、`PATH` のどこにリンクしても動きます。インライン TUI は会話ログを端末本来のスクロールバックへ流し（終了後もスクロール・検索・コピーができる）、下の数行（進捗・入力枠・GPU 負荷とステータス）だけを描き直します。エンジンは専用の子プロセスとして動きます。`.venv/bin/python -m lzllm.serve &` で共有のエンジンを常駐させると、`gpus` / `plan` が約 0.1 秒で返ります。
 
-```bash
-uv sync --extra cuda
-.venv/bin/lzllm selftest   # カーネルのビット一致を確認
-.venv/bin/lzllm tune       # GPU ごとの最適カーネル設定を ~/.lzllm/tuning.json に保存
-.venv/bin/lzllm            # TUI を起動
-```
-
-> CUDA 13 未対応のドライバ（R580 未満）では、`pyproject.toml` の `pytorch-cuda` URL を `cu126` に変更してから `uv lock && uv sync --extra cuda` を実行してください。
-
-### 2. Rust 製 CLI / インライン TUI（任意）
-
-会話ログが端末本来のスクロールバックへ流れ、下部 7 行（進捗・角丸入力枠・GPU 負荷＆ステータス）だけを再描画する軽快なフロントエンドです。
-
-```bash
-cd rust && cargo build --release   # -> rust/target/release/lzllm
-.venv/bin/lzllm serve &            # エンジンデーモンを常駐（任意：gpus/plan が約 0.1 秒に短縮）
-./rust/target/release/lzllm        # インライン TUI を起動
-```
+> R580 未満の NVIDIA ドライバ（CUDA 13 非対応）では、`pyproject.toml` の `pytorch-cuda` の URL を `cu126` に変えて `uv lock && uv sync --extra cuda` を実行してください。
 
 ### 主な環境変数
 
@@ -126,7 +109,8 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 | `LZLLM_HOME` | `~/.lzllm` | ダウンロード済みモデル（`hf/`）と圧縮済みモデル（`models/`）の保存先 |
 | `LZLLM_GPU_MEM_FRACTION` | `0.85` | VRAM 使用上限の割合（画面出力なしのサーバーでは `0.95` 等に引き上げ可能） |
 | `LZLLM_FUSED_MAX_M` | `8` | `0` にすると融合 GEMV を無効化（HF ビット一致検証用、`LZLLM_FUSED_OPS=0` と併用） |
-| `LZLLM_OFFLOAD_DUAL` | `1` | dense モデルを 2 枚以上の GPU でオフロードするとき、ホストに置いた層を最後の 2 枚で交互に計算し、PCIe 2 本で同時に転送する。`0` にすると最後の GPU だけで計算する |
+| `LZLLM_OFFLOAD_DUAL` | `1` | dense モデルを 2 枚以上の GPU でオフロードするとき、ホストに置いた層を最後の 2 枚で交互に計算し、PCIe 2 本で同時に転送する。`0` にすると最後の GPU だけで計算する。設定しないときは、`lzllm tune` で測った PCIe の速さで決める |
+| `LZLLM_HWPROFILE` | `1` | `0` にすると `lzllm tune` の `~/.lzllm/hardware.json` を使わない（GPU は番号順、予測なし） |
 | `LZLLM_EH_COMPACT` | `1` | 圧縮時：`0` にすると `EH v2` のレーン長を `int16` で書く（以前のレイアウト、A/B 用）。どちらのレイアウトも読める |
 | `LZLLM_KQ_MM` | `1` | `0` にすると GGUF の k-quant の融合 GEMM（prefill）を使わない（decode は GEMV、`LZLLM_FUSED_MAX_M` を超える M は伸長 + GEMM） |
 
@@ -136,7 +120,7 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 
 ### 基本ワークフロー（TUI）
 
-引数なしで `lzllm`（Python 版 TUI）または `./rust/target/release/lzllm`（Rust 製インライン TUI）を起動すると、3×3 ドットの起動画面とライブ GPU 負荷表示付きの対話 TUI が開きます。通常の文章はロード中のモデルへ送信され、`/` で始まる行がコマンドとして実行されます（`Tab / →` で補完、`↑↓` で履歴、`Esc / Ctrl+C` で生成停止、`Ctrl+D` で終了）。
+引数なしで `lzllm` を起動すると、3×3 ドットの起動画面とライブ GPU 負荷表示付きのインライン TUI が開きます。通常の文章はロード中のモデルへ送信され、`/` で始まる行がコマンドとして実行されます（`Tab / →` で補完、`↑↓` で履歴、`Esc / Ctrl+C` で生成停止、`Ctrl+D` で終了）。
 
 ```text
 > /pull Qwen/Qwen3-8B
@@ -161,51 +145,50 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 | :--- | :--- |
 | `/list` / `/gpus` / `/help` | ソース・圧縮済みモデル一覧（方式・サイズ・圧縮率・復元検証状態・ZN4/EH/RAW 数・空き容量）、GPU・利用可能 VRAM、コマンド一覧の表示 |
 | `/pull <org/name>` / `/import <dir> [org/name]` | Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完） |
-| `/estimate <src>` | 各方式（`raw` / `speed` / `capacity`）のサイズと `balanced` の予算の範囲を見積もり（任意） |
+| `/import-gguf <file> --hf <org/name\|dir> [--name N]` | GGUF ファイルを登録（config とトークナイザーは `--hf` から） |
+| `/estimate <src>` | 各方式（`raw` / `speed` / `capacity`）のサイズと `balanced` の予算の範囲を見積もり（任意）。`/tune` の後は、この PC での decode の予測で方式に順位を付ける |
+| `/tune [--kernels]` | この PC を測る（[ハードウェアの自動チューニング](#ハードウェアの自動チューニング)） |
 | `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | 無損失圧縮を実行（`balanced` で `--budget` を省くと、この PC の GPU に載るように自動で決める） |
-| `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証。Python TUI / CLI） |
-| `/rm <name>... [-y] [--force]` | 圧縮／ソースモデルを削除（復元不能なソースは `--force` なしでは保護。Python TUI / CLI） |
+| `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証） |
+| `/rm <name>... [-y] [--force]` | 圧縮／ソースモデルを削除（消すものを表示して 1 回だけ確認。復元不能なソースは `--force` なしでは保護） |
 | `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | 配置計画の確認・指定順での GPU ロード（2 枚以上のオフロード時はデュアル PCIe 並列転送を自動適用）・アンロード |
-| `/set [key] [value]` / `/reset` / `/clear` / `/quit` | `temperature` / `max_tokens` / `top_p` / `top_k` / `system`（Rust TUI は `seed` / `template.<var>` も対応）の設定、履歴消去、終了 |
-
-> Python TUI（`lzllm`）はドラッグ選択コピー（OS クリップボード＋OSC 52）や `PgUp`/`PgDn` スクロールにも対応します。Rust TUI（`./rust/target/release/lzllm`）は端末本来のスクロールバックへ出力します。
+| `/set [key] [value]` / `/reset` / `/clear` / `/quit` | `temperature` / `max_tokens` / `top_p` / `top_k` / `seed` / `system` / `template.<var>` の設定、履歴消去、終了 |
 
 ### CLI サブコマンド一覧
 
-**Python CLI（`lzllm`）：**
-
 ```bash
-lzllm                                                      # Python TUI を起動（既定、`lzllm tui` でも可）
+lzllm                                                      # インライン TUI を起動（既定、`lzllm tui` でも可）
 lzllm pull Qwen/Qwen3-8B                                   # HF からモデルを取得
 lzllm import /path/to/model --repo Qwen/Qwen3-8B           # ローカルディレクトリを登録
-lzllm list                                                 # ソース・圧縮済みモデル一覧・ディスク空き容量
-lzllm compress Qwen--Qwen3-8B --policy speed               # speed (ZN4-RS) | capacity (EH v2) | none
-lzllm compress Qwen--Qwen3-30B-A3B --policy balanced      # この PC の GPU に載るように圧縮（予算は自動）
-lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g   # 予算を指定
 lzllm import-gguf model-Q4_K_M.gguf --hf unsloth/Llama-3.3-70B-Instruct   # GGUF を登録（config とトークナイザーは --hf から）
+lzllm list                                                 # ソース・圧縮済みモデル・ディスク空き容量（エンジン不要で約 10 ms）
+lzllm gpus                                                 # GPU と利用可能 VRAM
+lzllm estimate Qwen--Qwen3-8B                              # 方式ごとのサイズ（tune の後は順位も）
+lzllm compress Qwen--Qwen3-8B --policy speed               # speed (ZN4-RS) | capacity (EH v2) | none
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced       # この PC の GPU に載るように圧縮（予算は自動）
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g   # 予算を指定
 lzllm export Qwen--Qwen3-8B-speed --check                  # 元チェックポイントとのバイト一致検証（--out で復元）
 lzllm rm <name>... [-y] [--force]                          # モデル削除
 lzllm plan Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192      # GPU 配置・オフロード見積もり
-lzllm run Qwen--Qwen3-8B-speed --prompt "..." [--max-tokens 512] [--temperature 0.7]
+lzllm run Qwen--Qwen3-8B-speed --prompt "..." --seed 42 --template-var enable_thinking=false
 lzllm bench Qwen--Qwen3-8B-speed --gpus 0 --ctx 4096       # Prefill / Decode (256 tok) 実測
 lzllm selftest [--gpus 0,1]                                # カーネルのビット一致検証
-lzllm tune [--gpus 0] [--keys zn4.m1 eh.m1]                # GPU ごとのカーネル最適化
-lzllm serve [--socket PATH] [--exit-with-stdin]            # Rust フロントエンド用エンジンデーモン
-```
-
-**Rust CLI（`./rust/target/release/lzllm`）：**
-
-```bash
-./rust/target/release/lzllm                                # インライン TUI を起動（既定、`tui` でも可）
-./rust/target/release/lzllm list                           # モデル一覧（デーモン不要で約 10 ms）
-./rust/target/release/lzllm gpus                           # GPU と利用可能 VRAM を表示
-./rust/target/release/lzllm plan <model> --gpus 1,0 --ctx 8192
-./rust/target/release/lzllm run <model> --prompt "..." --seed 42 --template-var enable_thinking=false
-./rust/target/release/lzllm bench <model> --gpus 0 --ctx 4096
-./rust/target/release/lzllm check-template [model...] [--dir DIR]   # transformers とのテンプレート一致検証
+lzllm tune [--kernels] [--gpus 0] [--keys zn4.m1 eh.m1]    # この PC を測る。必要な GPU はカーネル設定も
+lzllm check-template [model...] [--dir DIR]                # Rust のチャットテンプレートと transformers の一致検証
 ```
 
 ---
+
+### ハードウェアの自動チューニング
+
+`lzllm tune`（TUI では `/tune`）でこの PC を一度測り、`~/.lzllm/hardware.json` に保存します（[spec](spec/SPEC_26_hardware_autotune.md)）。測るのは、GPU ごとの `ZN4-RS` / `EH v2` / BF16 の GEMV の速さと PCIe の速さ（ピン留めしたホストメモリ → VRAM）、全 GPU へ同時に送るときの PCIe の速さ、ホストのメモリです。今の GPU が測ったときと同じあいだ、次のように使います。
+
+* **GPU の順番:** `--gpus` を省いた `/load`・`/plan`・`run`・`bench` で、速い GPU（`ZN4-RS` の GEMV）を先にします。層は順に詰めるので、速い GPU に多く載ります。
+* **オフロードの転送:** ホストに置いた層を PCIe 2 本で同時に送るのは、測って速いときだけにします（`LZLLM_OFFLOAD_DUAL` を書いたときはそれに従う）。
+* **圧縮方式の順位:** `/estimate` で `speed` / `balanced`（自動の予算）/ `capacity` を decode の予測で並べます。予測は重みを読む時間だけ（アテンションやカーネル起動は入れない）なので、一番速い方式に対する比で表示します。
+* **カーネル設定:** 測った既定値がない GPU（`gfx1201` / `gfx1100` 以外）で `tuning.json` にまだないものは、カーネルの起動設定の探索も行います（`--kernels` で必ず行う）。
+
+R9700 + RX 7900 XTX での測定: GEMV の `ZN4-RS` は 599 / 712 GB/s、PCIe は 14.4 / 14.1 GB/s（2 枚へ同時に 28.1 GB/s）で、7900 XTX（`cuda:1`）が先になります。Qwen2.5-14B `speed`・`ctx 4096` では、decode が自動の順番 `1,0` で **34.2 Tok/s**、`0,1` で 26.9 Tok/s。prefill は 1558 と 1924 Tok/s です（prefill は R9700 のほうが速い。順番は decode を優先して決めています）。自分で選ぶときは `--gpus` を書きます。`LZLLM_HWPROFILE=0` でこのファイルを使いません。
 
 ## ベンチマーク結果
 

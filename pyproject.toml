@@ -1,7 +1,7 @@
 [project]
 name = "lzllm"
 version = "0.1.0"
-description = "Lossless-compressed LLM runtime (ZN4-RS / EH formats) with a lightweight TUI"
+description = "Lossless-compressed LLM runtime (ZN4-RS / EH formats): the engine behind the Rust lzllm front end"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.12,<3.13"
 # GPU backend: pick exactly one extra
@@ -14,16 +14,12 @@ dependencies = [
     "transformers>=5",
     "huggingface_hub",
     "jinja2",
-    "textual",
     "msgpack",
 ]
 
 [project.optional-dependencies]
 rocm = ["torch==2.14.1", "triton-rocm"]
 cuda = ["torch==2.14.1"]          # the CUDA wheel pulls triton~=3.8 (NVIDIA backend) from PyPI
-
-[project.scripts]
-lzllm = "lzllm.cli:main"
 
 [tool.uv]
 package = true

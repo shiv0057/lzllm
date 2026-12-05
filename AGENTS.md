@@ -14,8 +14,8 @@ Project guide and rules for AI coding agents working in the `lzllm` repository.
 ## 2. Repository Map
 
 - `lzllm/kernels/` — Triton encoders & kernels (`zn4.py`, `eh.py`, `ops.py`, `tuning.py`)
-- `lzllm/` — Runtime engine (`model.py`, `moe.py`, `qwen35.py`, `qlinear.py`, `compress.py`, `export.py`, `placement.py`, `engine.py`, `gpu.py`, `serve.py`, `cli.py`, `tui.py`, `selftest.py`)
-- `rust/` — Rust CLI & inline `ratatui` TUI talking to `lzllm serve` over Unix socket + MessagePack
+- `lzllm/` — Runtime engine (`model.py`, `moe.py`, `qwen35.py`, `qlinear.py`, `compress.py`, `export.py`, `placement.py`, `engine.py`, `gpu.py`, `serve.py`, `hwprofile.py`, `selftest.py`); no user-facing commands (the Rust `lzllm` starts it as `python -m lzllm.serve`)
+- `rust/` — the only user-facing command: Rust CLI & inline `ratatui` TUI talking to the engine (`lzllm/serve.py`) over Unix socket + MessagePack. New commands go here, backed by a serve op (spec/SPEC_27_rust_only_frontend.md)
 - `tests/` — Kernel parity, HF bit-exact checks, long-context PPL/KL, and ROCm/CUDA repro scripts
 - `web/` — Static bilingual (JP/EN) landing & docs site (monochrome black/white + green console theme, 2D Unicode quantum-dot TUI animation)
 - `spec/` — Design specifications for new features (see Section 3)
@@ -35,12 +35,12 @@ spec/SPEC_<IssueId>_<functionName>.md
 
 ## 4. Environment, Build & Verification Commands
 
-Use `.venv/bin/python` and `.venv/bin/lzllm` (managed with `uv`: `uv sync --extra rocm` on AMD ROCm 7.2, `uv sync --extra cuda` on NVIDIA Ampere `sm_80+`).
+Use `.venv/bin/python` and `rust/target/release/lzllm` (build with `cd rust && cargo build --release`; Python managed with `uv`: `uv sync --extra rocm` on AMD ROCm 7.2, `uv sync --extra cuda` on NVIDIA Ampere `sm_80+`).
 
 Run the relevant checks after edits:
 - **Kernel changes (`lzllm/kernels/`):**
   ```bash
-  .venv/bin/lzllm selftest
+  ./rust/target/release/lzllm selftest
   .venv/bin/python tests/test_kernels.py
   .venv/bin/python tests/test_zn4_tiled.py
   .venv/bin/python tests/test_ops.py

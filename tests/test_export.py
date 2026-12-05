@@ -114,10 +114,13 @@ for name, make in cases.items():
             check(not r3["ok"] and "source_verified" not in CompressedModel.open(cm.path).manifest,
                   "a changed stored tensor fails the check and clears the verified mark")
 
-# rm (through the CLI, LZLLM_HOME = the temp dir)
+# rm (through the Rust CLI and its engine daemon, LZLLM_HOME = the temp dir; spec/SPEC_27_rust_only_frontend.md)
 print("== rm", flush=True)
 env = {**os.environ, "LZLLM_HOME": str(home)}
-lz = [sys.executable, "-m", "lzllm.cli"]
+exe = Path(__file__).resolve().parents[1] / "rust" / "target" / "release" / "lzllm"
+if not exe.exists():
+    raise SystemExit(f"build the Rust front end first: cd rust && cargo build --release ({exe})")
+lz = [str(exe)]
 shutil.copytree(home / "hf" / "mixtral", home / "hf" / "orphan")       # no compressed model of it
 r = subprocess.run(lz + ["rm", "orphan", "-y"], env=env, capture_output=True, text=True)
 check(r.returncode != 0 and (home / "hf" / "orphan").exists(), "rm refuses a source nothing can restore")

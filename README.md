@@ -73,7 +73,7 @@ ZN4-RS            (14.2 GiB): [███████████ Compressed Read
 
 ## Installation
 
-Python dependencies are managed with [`uv`](https://docs.astral.sh/uv/).
+`lzllm` is one Rust command (CLI and inline TUI). It starts the GPU engine, a Python process managed with [`uv`](https://docs.astral.sh/uv/), by itself.
 
 ### Requirements
 
@@ -86,38 +86,21 @@ Python dependencies are managed with [`uv`](https://docs.astral.sh/uv/).
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"
 ```
 
-Detects the GPU (AMD → ROCm, NVIDIA → CUDA; override with `LZLLM_GPU=rocm|cuda`), installs `uv` if missing, clones the latest `main` into `~/.local/share/lzllm`, runs `uv sync`, and downloads the prebuilt Rust frontend from the [`main-latest`](https://github.com/shiv0057/lzllm/releases/tag/main-latest) release (built by CI). Commands: `lzllm` (Rust TUI / CLI) and `lzllm-py` (Python CLI: `selftest`, `compress`, `export`, ...) in `~/.local/bin`. Run the same line again to update; `bash ~/.local/share/lzllm/install.sh --uninstall` removes it (models in `~/.lzllm` are kept). To read the script first: `curl -fsSLO https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh`, then `bash install.sh`.
+Detects the GPU (AMD → ROCm, NVIDIA → CUDA; override with `LZLLM_GPU=rocm|cuda`), installs `uv` if missing, clones the latest `main` into `~/.local/share/lzllm`, runs `uv sync`, and downloads the prebuilt Rust frontend from the [`main-latest`](https://github.com/shiv0057/lzllm/releases/tag/main-latest) release (built by CI). Command: `lzllm` in `~/.local/bin` (if the download fails it is built with `cargo`, when installed). Run the same line again to update; `bash ~/.local/share/lzllm/install.sh --uninstall` removes it (models in `~/.lzllm` are kept). To read the script first: `curl -fsSLO https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh`, then `bash install.sh`.
 
-### 1. Install the Python Runtime (from source)
-
-**AMD (ROCm 7.2):**
+### From Source
 
 ```bash
-uv sync --extra rocm
-.venv/bin/lzllm selftest   # Verify bit-exact kernel correctness (no model files needed)
-.venv/bin/lzllm            # Launch interactive TUI
+uv sync --extra rocm                 # AMD (ROCm 7.2); NVIDIA: uv sync --extra cuda
+cd rust && cargo build --release && cd ..
+./rust/target/release/lzllm selftest # Verify bit-exact kernel correctness (no model files needed)
+./rust/target/release/lzllm tune     # Measure this machine (-> ~/.lzllm/hardware.json; kernel configs -> tuning.json)
+./rust/target/release/lzllm          # Launch the inline TUI
 ```
 
-**NVIDIA (CUDA):**
-
-```bash
-uv sync --extra cuda
-.venv/bin/lzllm selftest   # Verify bit-exact kernel correctness
-.venv/bin/lzllm tune       # Auto-tune kernel configs per GPU (-> ~/.lzllm/tuning.json)
-.venv/bin/lzllm            # Launch interactive TUI
-```
+The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so it can be linked anywhere on `PATH`. Its inline TUI prints transcripts into your terminal's native scrollback (scroll, search and copy keep working after exit) and redraws only the bottom rows (live progress/output, input box, live GPU load & status). The engine runs as a private child process; `.venv/bin/python -m lzllm.serve &` keeps a shared one running instead (`gpus` / `plan` answer in ~0.1 s).
 
 > On NVIDIA drivers older than R580 (no CUDA 13 support), switch the `pytorch-cuda` URL in `pyproject.toml` to `cu126`, then run `uv lock && uv sync --extra cuda`.
-
-### 2. Rust CLI & Inline TUI (Optional)
-
-A fast Rust frontend whose inline TUI prints transcripts into your terminal's native scrollback (preserving scroll, search, and copy after exit) while redrawing only the bottom 7 rows (live progress/output, rounded input box, live GPU load & status).
-
-```bash
-cd rust && cargo build --release   # -> rust/target/release/lzllm
-.venv/bin/lzllm serve &            # Optional background engine daemon (~0.1s gpus/plan)
-./rust/target/release/lzllm        # Launch inline TUI
-```
 
 ### Key Environment Variables
 
@@ -126,7 +109,8 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 | `LZLLM_HOME` | `~/.lzllm` | Storage root for downloaded (`hf/`) and compressed (`models/`) models |
 | `LZLLM_GPU_MEM_FRACTION` | `0.85` | Usable VRAM fraction per GPU (can raise to `0.95` on headless servers) |
 | `LZLLM_FUSED_MAX_M` | `8` | Set to `0` (with `LZLLM_FUSED_OPS=0`) to disable fused paths for bit-exact HF parity checks |
-| `LZLLM_OFFLOAD_DUAL` | `1` | Dense models offloaded on two or more GPUs: offloaded layers take turns on the last two GPUs so both PCIe links stream at once; `0` runs them all on the last GPU |
+| `LZLLM_OFFLOAD_DUAL` | `1` | Dense models offloaded on two or more GPUs: offloaded layers take turns on the last two GPUs so both PCIe links stream at once; `0` runs them all on the last GPU. When unset, `lzllm tune` decides from the measured PCIe speed |
+| `LZLLM_HWPROFILE` | `1` | Set to `0` to ignore `~/.lzllm/hardware.json` from `lzllm tune` (GPUs in index order, no predictions) |
 | `LZLLM_EH_COMPACT` | `1` | Compression time: set to `0` to write `EH v2` lane lengths as `int16` (older layout, for A/B); both layouts load |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
 
@@ -136,7 +120,7 @@ cd rust && cargo build --release   # -> rust/target/release/lzllm
 
 ### Basic Workflow (TUI)
 
-Run `lzllm` (Python TUI) or `./rust/target/release/lzllm` (Rust inline TUI) with no arguments to open the interactive TUI (both show a 3×3 dot startup banner and live per-GPU utilization/VRAM status). Plain text goes to the loaded model; lines starting with `/` run commands (`Tab / →` completes, `↑↓` walks history, `Esc / Ctrl+C` stops generation, `Ctrl+D` exits).
+Run `lzllm` with no arguments to open the inline TUI (3×3 dot startup banner, live per-GPU utilization/VRAM status). Plain text goes to the loaded model; lines starting with `/` run commands (`Tab / →` completes, `↑↓` walks history, `Esc / Ctrl+C` stops generation, `Ctrl+D` exits).
 
 ```text
 > /pull Qwen/Qwen3-8B
@@ -161,51 +145,50 @@ Mount Fuji is approximately 3,776 meters tall...
 | :--- | :--- |
 | `/list` / `/gpus` / `/help` | List sources, compressed models (policy, size, ratio, export status, ZN4/EH/RAW counts) & free disk; inspect GPUs; show help |
 | `/pull <org/name>` / `/import <dir> [org/name]` | Download from Hugging Face or register a local directory (fetches missing tokenizer files) |
-| `/estimate <src>` | Estimate per-policy compressed sizes (`raw`, `speed`, `capacity`) and the `balanced` budget range (optional) |
+| `/import-gguf <file> --hf <org/name\|dir> [--name N]` | Register a GGUF file (config + tokenizer from `--hf`) |
+| `/estimate <src>` | Estimate per-policy compressed sizes (`raw`, `speed`, `capacity`) and the `balanced` budget range (optional); after `/tune`, also ranks the policies by predicted decode speed on this machine |
+| `/tune [--kernels]` | Measure this machine (see [Hardware Auto-Tuning](#hardware-auto-tuning)) |
 | `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | Losslessly compress a source model (`balanced` without `--budget` fits the GPUs here) |
-| `/export <model> [--check] [--out DIR]` | Rebuild source safetensors byte-for-byte (`--check` verifies SHA-256 without writing; Python TUI & CLI) |
-| `/rm <name>... [-y] [--force]` | Delete compressed or source models (protects non-restorable sources unless `--force`; Python TUI & CLI) |
+| `/export <model> [--check] [--out DIR]` | Rebuild source safetensors byte-for-byte (`--check` verifies SHA-256 without writing) |
+| `/rm <name>... [-y] [--force]` | Delete compressed or source models (shows the plan and asks once; protects non-restorable sources unless `--force`) |
 | `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | Inspect placement plan, load GPUs in fill order (automatic dual-PCIe offload on 2+ GPUs), or unload |
-| `/set [key] [value]` / `/reset` / `/clear` / `/quit` | Configure `temperature`, `max_tokens`, `top_p`, `top_k`, `system` (Rust TUI also supports `seed`, `template.<var>`); reset/clear/quit |
-
-> Python TUI (`lzllm`) also supports drag-to-copy (native clipboard + OSC 52) and `PgUp`/`PgDn` scrolling; Rust TUI (`./rust/target/release/lzllm`) prints into native terminal scrollback.
+| `/set [key] [value]` / `/reset` / `/clear` / `/quit` | Configure `temperature`, `max_tokens`, `top_p`, `top_k`, `seed`, `system`, `template.<var>`; reset/clear/quit |
 
 ### CLI Subcommands
 
-**Python CLI (`lzllm`):**
-
 ```bash
-lzllm                                                      # Launch Python TUI (default; also `lzllm tui`)
+lzllm                                                      # Launch the inline TUI (default; also `lzllm tui`)
 lzllm pull Qwen/Qwen3-8B                                   # Download model from Hugging Face
 lzllm import /path/to/model --repo Qwen/Qwen3-8B           # Register local model directory
-lzllm list                                                 # List sources, compressed models, and free disk space
-lzllm compress Qwen--Qwen3-8B --policy speed               # speed (ZN4-RS) | capacity (EH v2) | none
-lzllm compress Qwen--Qwen3-30B-A3B --policy balanced      # Fit the GPUs here (auto budget)
-lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g   # Fixed budget
 lzllm import-gguf model-Q4_K_M.gguf --hf unsloth/Llama-3.3-70B-Instruct   # Register a GGUF (config + tokenizer from --hf)
+lzllm list                                                 # Sources, compressed models, free disk (~10 ms, no engine)
+lzllm gpus                                                 # GPUs and usable VRAM
+lzllm estimate Qwen--Qwen3-8B                              # Compressed size per policy (+ ranking after `tune`)
+lzllm compress Qwen--Qwen3-8B --policy speed               # speed (ZN4-RS) | capacity (EH v2) | none
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced       # Fit the GPUs here (auto budget)
+lzllm compress Qwen--Qwen3-30B-A3B --policy balanced --budget-gb 41 --name qwen3-30b-41g   # Fixed budget
 lzllm export Qwen--Qwen3-8B-speed --check                  # Verify byte-for-byte SHA-256 (--out to rebuild)
 lzllm rm <name>... [-y] [--force]                          # Safely remove models
 lzllm plan Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192      # Compute GPU placement & offload plan
-lzllm run Qwen--Qwen3-8B-speed --prompt "..." [--max-tokens 512] [--temperature 0.7]
+lzllm run Qwen--Qwen3-8B-speed --prompt "..." --seed 42 --template-var enable_thinking=false
 lzllm bench Qwen--Qwen3-8B-speed --gpus 0 --ctx 4096       # Prefill & 256-token decode benchmark
 lzllm selftest [--gpus 0,1]                                # Bit-exact kernel self-test
-lzllm tune [--gpus 0] [--keys zn4.m1 eh.m1]                # Per-GPU kernel auto-tuning
-lzllm serve [--socket PATH] [--exit-with-stdin]            # Engine daemon for the Rust frontend
-```
-
-**Rust CLI (`./rust/target/release/lzllm`):**
-
-```bash
-./rust/target/release/lzllm                                # Launch inline TUI (default; also `tui`)
-./rust/target/release/lzllm list                           # Instant model list (~10 ms, no daemon needed)
-./rust/target/release/lzllm gpus                           # Show GPUs and usable VRAM
-./rust/target/release/lzllm plan <model> --gpus 1,0 --ctx 8192
-./rust/target/release/lzllm run <model> --prompt "..." --seed 42 --template-var enable_thinking=false
-./rust/target/release/lzllm bench <model> --gpus 0 --ctx 4096
-./rust/target/release/lzllm check-template [model...] [--dir DIR]   # Verify Rust templates vs transformers
+lzllm tune [--kernels] [--gpus 0] [--keys zn4.m1 eh.m1]    # Measure this machine; kernel configs where needed
+lzllm check-template [model...] [--dir DIR]                # Verify the Rust chat templates vs transformers
 ```
 
 ---
+
+### Hardware Auto-Tuning
+
+`lzllm tune` (TUI: `/tune`) measures this machine once and saves `~/.lzllm/hardware.json` ([spec](spec/SPEC_26_hardware_autotune.md)): per GPU, the `ZN4-RS` / `EH v2` / BF16 GEMV throughput and the PCIe speed (pinned host to VRAM), PCIe to all GPUs at once, and host memory. While the GPUs present match the measured ones:
+
+* **GPU order:** `/load`, `/plan`, `run`, `bench` without `--gpus` put the fastest GPU (`ZN4-RS` GEMV) first, so it holds the most layers.
+* **Offload streaming:** host-offloaded layers stream over two PCIe links at once only if that is measurably faster (unless `LZLLM_OFFLOAD_DUAL` is set).
+* **Policy ranking:** `/estimate` ranks `speed` / `balanced` (auto budget) / `capacity` by predicted decode speed. The prediction counts only weight reads (no attention or launch overhead), so it is shown relative to the fastest.
+* **Kernel configs:** GPUs without measured defaults (anything but `gfx1201` / `gfx1100`) and not yet in `tuning.json` also get the kernel launch-config search (`--kernels` forces it).
+
+Measured on R9700 + RX 7900 XTX: GEMV `ZN4-RS` 599 / 712 GB/s, PCIe 14.4 / 14.1 GB/s (28.1 GB/s to both at once), so the 7900 XTX (`cuda:1`) goes first. Qwen2.5-14B `speed`, `ctx 4096`: decode **34.2 Tok/s** (auto order `1,0`) vs 26.9 Tok/s (`0,1`), prefill 1558 vs 1924 Tok/s (the R9700 is faster at prefill; decode is what the order optimizes). Pass `--gpus` to choose yourself; `LZLLM_HWPROFILE=0` ignores the file.
 
 ## Benchmarks
 

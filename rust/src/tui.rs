@@ -44,8 +44,12 @@ const HELP: &[(&str, &str)] = &[
     ("/gpus", "GPUs and usable VRAM"),
     ("/pull <org/name>", "download from the Hugging Face Hub"),
     ("/import <dir> [org/name]", "register a local HF model directory"),
-    ("/estimate <source>", "compressed size of each policy"),
+    ("/estimate <source>", "compressed size of each policy (and predicted Tok/s after /tune)"),
+    ("/tune [--kernels]", "measure this machine: GPU order, offload streaming, predictions, kernel configs"),
     ("/compress <source> [speed|balanced|capacity|none] [--budget GiB] [--name N]", ""),
+    ("/import-gguf <file> --hf <org/name|dir> [--name N]", "register a GGUF file (config + tokenizer from --hf)"),
+    ("/export <model> [--check] [--out DIR]", "rebuild the source checkpoint byte for byte (--check: verify only)"),
+    ("/rm <name>... [--force] [-y]", "delete compressed / source models (a source only if restorable)"),
     ("/plan <model> [--gpus 1,0] [--ctx 8192] [--no-offload]", "placement only"),
     ("/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]", ""),
     ("/unload", ""),
@@ -54,7 +58,8 @@ const HELP: &[(&str, &str)] = &[
     ("/clear", "clear the screen"),
     ("/quit", "exit (also Ctrl+D)"),
 ];
-const COMMANDS: [&str; 15] = ["list", "gpus", "pull", "import", "estimate", "compress", "plan", "load", "unload", "set",
+const COMMANDS: [&str; 19] = ["list", "gpus", "pull", "import", "import-gguf", "estimate", "tune", "compress", "export", "rm",
+                              "plan", "load", "unload", "set",
                               "reset", "clear", "help", "quit", "exit"];
 
 enum Ev {
@@ -109,10 +114,19 @@ struct App {
     model_names: Vec<String>,
     source_names: Vec<String>,
     out: Vec<Vec<Span<'static>>>, // lines to print above the viewport
+    pending_rm: Option<(Vec<String>, bool)>, // /rm waiting for y/N: names, --force
     quit: bool,
 }
 
 // ------------------------------------------------------------------ text helpers
+/// `~/x` -> $HOME/x (paths typed into the TUI; the shell does this on the command line)
+fn shellexpand(p: &str) -> String {
+    match (p.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(h)) => format!("{h}/{rest}"),
+        _ => p.to_string(),
+    }
+}
+
 fn dim(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::new().fg(Color::DarkGray))
 }
@@ -242,7 +256,7 @@ impl App {
         let mut a = App {
             engine: None, engine_err: None, tx, jobs: HashMap::new(), next_job: 1, loaded: None, messages: vec![],
             params, tvars: Map::new(), last_tps: String::new(), gpu_devs: None, gpu_load: vec![], live: vec![], input: String::new(), cursor: 0,
-            history: vec![], hpos: 0, model_names: vec![], source_names: vec![], out: vec![], quit: false,
+            history: vec![], hpos: 0, model_names: vec![], source_names: vec![], out: vec![], pending_rm: None, quit: false,
         };
         a.refresh_names();
         a
@@ -367,7 +381,9 @@ impl App {
                     let (i, n) = (f(&ev["i"]), f(&ev["n"]));
                     let mut s = bar(i, n);
                     let secs = started.elapsed().as_secs_f64();
-                    if *unit_bytes {
+                    if n == 0.0 {           // a status line without a count (tune)
+                        s = vec![dim(format!("{}  {secs:.0}s", ev["msg"].as_str().unwrap_or("")))];
+                    } else if *unit_bytes {
                         s.push(Span::raw(format!("  {} / {}  {:.0} MiB/s", gib(i as u64), gib(n as u64),
                                                  i / 1048576.0 / secs.max(1e-3))));
                     } else {
@@ -446,6 +462,46 @@ impl App {
             self.say(format!("  speed     {:>10}  {:.3}x", gib(spd as u64), raw / spd.max(1.0)));
             self.say(format!("  capacity  {:>10}  {:.3}x", gib(cap as u64), raw / cap.max(1.0)));
             self.print(vec![dim(format!("  balanced: --budget between {:.1} and {:.1} (omit it to fit the GPUs here)", spd / 1073741824.0, cap / 1073741824.0))]);
+            match ev["recommend"].as_array() {
+                None => self.print(vec![dim("  predicted decode: run /tune to measure this machine")]),
+                Some(rows) => {
+                    self.print(vec![dim("  predicted decode speed on this machine, relative to the fastest (ctx 8192; weights read per token over the measured GEMV / PCIe speed, no attention or launch overhead, so only the ranking is meaningful):")]);
+                    let top = rows.iter().filter_map(|r| r["tps"].as_f64()).fold(0.0, f64::max);
+                    for r in rows {
+                        let fits = r["fits"].as_bool() == Some(true);
+                        let place = if !fits { "does not fit" } else if r["offload"].as_bool() == Some(true) { "host offload" } else { "VRAM" };
+                        let tps = r["tps"].as_f64().filter(|_| top > 0.0).map(|t| format!("{:.2}x", t / top)).unwrap_or("-".into());
+                        let line = format!("    {:9} {:6.1} GiB  {:>11}  {}", r["policy"].as_str().unwrap_or(""),
+                                           f(&r["size"]) / 1073741824.0, tps, place);
+                        if r["best"].as_bool() == Some(true) {
+                            self.print(vec![Span::raw(line), Span::styled("  <- recommended", Style::new().fg(Color::Green))]);
+                        } else {
+                            self.print(vec![dim(line)]);
+                        }
+                    }
+                }
+            }
+        } else if what.starts_with("export") {
+            for x in ev["files"].as_array().into_iter().flatten() {
+                let sha: String = x["sha256"].as_str().unwrap_or("").chars().take(16).collect();
+                let good = x["ok"] == true;
+                self.print(vec![Span::raw("  "), if good { ok_mark() } else { Span::styled("✗", Style::new().fg(Color::Red)) },
+                                Span::raw(format!(" {}  ", x["name"].as_str().unwrap_or(""))), dim(format!("sha256 {sha}.."))]);
+            }
+            if ev["ok"] == true {
+                let to = ev["out"].as_str().map(|o| format!(": {o}")).unwrap_or_default();
+                self.print(vec![Span::raw("  "), ok_mark(), Span::raw(format!("identical to the source (sha256 verified){to}"))]);
+            } else {
+                self.print(err_line("MISMATCH with the source checkpoint"));
+            }
+            self.refresh_names();
+        } else if what == "import-gguf" {
+            self.print(vec![Span::raw("  "), ok_mark(), Span::raw(ev["path"].as_str().unwrap_or("").to_string())]);
+            self.refresh_names();
+        } else if what == "tune" {
+            for l in ev["lines"].as_array().into_iter().flatten() {
+                self.print(vec![dim(format!("  {}", l.as_str().unwrap_or("")))]);
+            }
         } else if what.starts_with("compress") {
             self.print(vec![Span::raw("  "), ok_mark(), Span::raw(format!("{}  {:.3}x  {}  ({:.0}s)", ev["name"].as_str().unwrap_or(""),
                                                                               f(&ev["ratio"]), gib(ev["size"].as_u64().unwrap_or(0)), f(&ev["seconds"]))),
@@ -471,6 +527,17 @@ impl App {
             self.history.push(line.clone());
         }
         self.hpos = self.history.len();
+        if let Some((names, force)) = self.pending_rm.take() {      // answer to "delete …? [y/N]"
+            self.print(vec![dim(format!("  {line}"))]);
+            if matches!(line.to_lowercase().as_str(), "y" | "yes") {
+                if let Err(e) = self.rm(names, force) {
+                    self.print(err_line(format!("{e:#}")));
+                }
+            } else {
+                self.print(vec![dim("  cancelled, nothing deleted")]);
+            }
+            return;
+        }
         if !line.starts_with('/') {
             self.print(vec![Span::styled("> ", Style::new().fg(Color::Cyan).bold()), Span::raw(line.clone()).bold()]);
             if let Err(e) = self.chat(&line) {
@@ -486,6 +553,16 @@ impl App {
         if let Err(e) = self.command(&words) {
             self.print(err_line(format!("{e:#}")));
         }
+    }
+
+    fn rm(&mut self, names: Vec<String>, force: bool) -> Result<()> {
+        let r = self.engine()?.call("rm", json!({"names": names, "force": force}))?;
+        for it in r["items"].as_array().into_iter().flatten() {
+            let t = it["text"].as_str().unwrap_or("").to_string();
+            self.print(if it["ok"] == true { vec![Span::raw("  "), ok_mark(), Span::raw(t)] } else { vec![dim(format!("  {t}"))] });
+        }
+        self.refresh_names();
+        Ok(())
     }
 
     fn chat(&mut self, text: &str) -> Result<()> {
@@ -588,10 +665,88 @@ impl App {
                                                                                   r["arch"].as_str().unwrap_or(""), gib(r["size"].as_u64().unwrap_or(0))))]);
                 self.refresh_names();
             }
+            "import-gguf" => {
+                let (mut pos, mut hf, mut name) = (vec![], None, None);
+                let mut it = args.iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        "--hf" => hf = Some(it.next().ok_or_else(|| anyhow!("--hf <org/name|dir>"))?.clone()),
+                        "--name" => name = Some(it.next().ok_or_else(|| anyhow!("--name <name>"))?.clone()),
+                        s if s.starts_with("--") => bail!("unknown option {s}"),
+                        s => pos.push(s.to_string()),
+                    }
+                }
+                let usage = || anyhow!("usage: /import-gguf <file> --hf <org/name|dir> [--name N]");
+                let file = std::path::absolute(shellexpand(pos.first().ok_or_else(usage)?))?;
+                let hf = hf.ok_or_else(usage)?;
+                let hf = if std::path::Path::new(&shellexpand(&hf)).exists() {
+                    std::path::absolute(shellexpand(&hf))?.to_string_lossy().into_owned()
+                } else { hf };
+                self.start(Group::Io, "import_gguf", json!({"file": file, "hf": hf, "name": name}),
+                           Job::Progress { what: "import-gguf".into(), unit_bytes: false, started: Instant::now() })?;
+            }
+            "export" => {
+                let (mut pos, mut out, mut check) = (vec![], None, false);
+                let mut it = args.iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        "--check" => check = true,
+                        "--out" => out = Some(std::path::absolute(shellexpand(it.next().ok_or_else(|| anyhow!("--out <dir>"))?))?),
+                        s if s.starts_with("--") => bail!("unknown option {s}"),
+                        s => pos.push(s.to_string()),
+                    }
+                }
+                let model = pos.first().ok_or_else(|| anyhow!("usage: /export <model> [--check] [--out DIR]"))?;
+                self.start(Group::Gpu, "export", json!({"model": model, "out": out, "check": check}),
+                           Job::Progress { what: format!("export {model}"), unit_bytes: false, started: Instant::now() })?;
+            }
+            "rm" => {
+                let (mut names, mut force, mut yes) = (vec![], false, false);
+                for a in args {
+                    match a.as_str() {
+                        "--force" => force = true,
+                        "-y" | "--yes" => yes = true,
+                        s if s.starts_with('-') => bail!("unknown option {s}"),
+                        s => names.push(s.to_string()),
+                    }
+                }
+                if names.is_empty() {
+                    bail!("usage: /rm <name>... [--force] [-y]");
+                }
+                let plan = self.engine()?.call("rm_plan", json!({"names": names, "force": force}))?;
+                let mut ok = vec![];
+                for it in plan["items"].as_array().into_iter().flatten() {
+                    let t = it["text"].as_str().unwrap_or("").to_string();
+                    if it["ok"] == true {
+                        self.print(vec![Span::raw(format!("  {t}"))]);
+                        ok.push(it["name"].as_str().unwrap_or("").to_string());
+                    } else {
+                        self.print(vec![Span::styled(format!("  {t}"), Style::new().fg(Color::Yellow))]);
+                    }
+                }
+                if ok.is_empty() {
+                    return Ok(());
+                }
+                if yes {
+                    self.rm(ok, force)?;
+                } else {
+                    self.print(vec![Span::raw(format!("  delete {} item(s)? [y/N]", ok.len())).bold()]);
+                    self.pending_rm = Some((ok, force));
+                }
+            }
             "estimate" => {
                 let src = args.first().ok_or_else(|| anyhow!("usage: /estimate <source>"))?;
                 self.start(Group::Gpu, "estimate", json!({"source": src}),
                            Job::Progress { what: format!("estimate {src}"), unit_bytes: false, started: Instant::now() })?;
+            }
+            "tune" => {
+                let kernels = args.iter().any(|a| a == "--kernels");
+                if let Some(a) = args.iter().find(|a| *a != "--kernels") {
+                    bail!("unknown option {a} (usage: /tune [--kernels])");
+                }
+                self.live = vec![dim("measuring the hardware…")];
+                self.start(Group::Gpu, "tune", json!({"kernels": kernels}),
+                           Job::Progress { what: "tune".into(), unit_bytes: false, started: Instant::now() })?;
             }
             "compress" => {
                 let mut pos = vec![];
@@ -688,6 +843,9 @@ impl App {
     fn print_gpus(&mut self, g: &Value) {
         let t = table::gpu_table(g);
         self.print_table(&t);
+        for l in g["profile"].as_array().into_iter().flatten() {
+            self.print(vec![dim(format!("  {}", l.as_str().unwrap_or("")))]);
+        }
     }
 
     fn print_table(&mut self, t: &table::Table) {
@@ -724,16 +882,21 @@ impl App {
             if word.starts_with('-') {
                 match cmd {
                     "compress" => vec!["--budget".into(), "--name".into()],
+                    "tune" => vec!["--kernels".into()],
+                    "export" => vec!["--check".into(), "--out".into()],
+                    "rm" => vec!["--force".into(), "--yes".into()],
+                    "import-gguf" => vec!["--hf".into(), "--name".into()],
                     "plan" | "load" => vec!["--gpus".into(), "--ctx".into(), "--no-offload".into()],
                     _ => vec![],
                 }
-            } else if last.starts_with("--") && last != "--no-offload" {
+            } else if last.starts_with("--") && !matches!(last, "--no-offload" | "--check" | "--force" | "--yes") {
                 return None;
             } else {
                 match (cmd, pos) {
                     ("estimate" | "compress", 0) => self.source_names.clone(),
                     ("compress", 1) => POLICIES.iter().map(|s| s.to_string()).collect(),
-                    ("plan" | "load", 0) => self.model_names.clone(),
+                    ("plan" | "load" | "export", 0) => self.model_names.clone(),
+                    ("rm", _) => self.model_names.iter().chain(&self.source_names).cloned().collect(),
                     ("set", 0) => SETTINGS.iter().map(|s| s.to_string()).collect(),
                     _ => return None,
                 }
@@ -1104,4 +1267,32 @@ pub fn run(socket: Option<PathBuf>) -> Result<()> {
         let _ = std::fs::remove_file(&log); // keep the engine log only when something went wrong
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(l: &[Span]) -> String {
+        l.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    // spec/SPEC_23_tui_logo.md: five lines, 3 x 3 dots in a rounded box, colours of assets/logo.svg
+    #[test]
+    fn logo() {
+        let home = format!("{}/.lzllm", std::env::var("HOME").unwrap_or_default());
+        let rows = logo_lines(&home, 8, 12);
+        let p: Vec<String> = rows.iter().map(|l| plain(l)).collect();
+        assert_eq!(p.len(), 5);
+        assert!(p[0].starts_with("╭───────╮") && p[4].starts_with("╰───────╯"));
+        assert!(p[1..4].iter().all(|l| l.starts_with("│ ● ● ● │")));
+        assert!(p[1].contains("lzllm"));
+        assert!(p[3].contains("~/.lzllm · 8 sources, 12 compressed models"));
+        assert!(p[4].contains("/help for commands"));
+        let dots: Vec<Vec<(Color, bool)>> = rows[1..4].iter().map(|l| l.iter().filter(|s| s.content == "●")
+            .map(|s| (s.style.fg.unwrap(), s.style.add_modifier.contains(Modifier::BOLD))).collect()).collect();
+        assert_eq!(dots, vec![vec![(LOGO_LIGHT, false), (LOGO_DARK, false), (LOGO_LIGHT, false)],
+                              vec![(LOGO_DARK, false), (LOGO_LIGHT, true), (LOGO_DARK, false)],
+                              vec![(LOGO_LIGHT, false), (LOGO_DARK, false), (LOGO_ACCENT, false)]]);
+    }
 }

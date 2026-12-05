@@ -960,9 +960,9 @@
 
     // Install tab switcher (ROCm / CUDA / Rust CLI)
     const installCopyCommands = {
-      rocm: 'uv sync --extra rocm && .venv/bin/lzllm selftest && .venv/bin/lzllm',
-      cuda: 'uv sync --extra cuda && .venv/bin/lzllm selftest && .venv/bin/lzllm tune',
-      rust: 'cd rust && cargo build --release',
+      rocm: 'uv sync --extra rocm && (cd rust && cargo build --release) && ./rust/target/release/lzllm selftest && ./rust/target/release/lzllm',
+      cuda: 'uv sync --extra cuda && (cd rust && cargo build --release) && ./rust/target/release/lzllm selftest && ./rust/target/release/lzllm tune',
+      rust: '.venv/bin/python -m lzllm.serve &',
     };
     let activeInstallTab = 'rocm';
     document.querySelectorAll('[data-install-tab]').forEach((btn) => {

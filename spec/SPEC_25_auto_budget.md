@@ -10,7 +10,7 @@
 
 1. `estimate` の結果から、テンソルごとの形式と大きさの仮のマニフェスト（`fmt`、`nbytes`、`shape`）を作り、`placement.make_plan`（MoE は `qwen35.make_plan`）で配置を計算する。配置の計算は `manifest` と `config` しか使わないので、圧縮しなくても計算できる。
 2. 条件: 対応している GPU 全部、ctx 8192（`/load` の既定）、オフロードなし（`allow_offload=False`）で `fits`。
-3. 使える VRAM は `GPUInfo.usable` に、この プロセスが今確保している分（`torch.cuda.memory_reserved`）を足したもの。TUI で別のモデルを読み込んでいても、それを外したときの空きで決める。
+3. GPU は `/load` と同じ順番（SPEC_26 の速い順）で、使える VRAM は `GPUInfo.usable` に、この プロセスが今確保している分（`torch.cuda.memory_reserved`）を足したもの。TUI で別のモデルを読み込んでいても、それを外したときの空きで決める。
 4. `choose` が EH に切り替える単位（層ごとのエキスパート、または 1 つのテンソル）の順に、全部 ZN4-RS から 1 単位ずつ EH にした組み合わせを大きい方から試し、最初に載ったものを選ぶ。二分探索にしないのは、必要な VRAM が budget に対して単調でないため（q|k|v のように一緒に読む組の形式が混ざると結合されず、プレフィル用の scratch が小さくなる。二分探索では実際に 1 件外れた）。
    * speed のままで載るなら、全部 ZN4-RS（budget = speed の合計）。
    * 全部 EH にしても載らなければ、全部 EH にして「オフロードが要る」と知らせる（止めない）。

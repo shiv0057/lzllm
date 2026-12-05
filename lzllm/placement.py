@@ -12,7 +12,6 @@ Rules
 """
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 
 from .gpu import GPUInfo
@@ -20,7 +19,7 @@ from .model import Config
 from .store import CompressedModel
 
 WORKSPACE = 768 << 20
-OFFLOAD_DUAL = os.environ.get("LZLLM_OFFLOAD_DUAL", "1") != "0"
+OFFLOAD_DUAL = None      # None: LZLLM_OFFLOAD_DUAL, else hardware.json (SPEC_26), else on; tests may force a bool
 
 
 @dataclass
@@ -114,6 +113,11 @@ def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload:
     if cfg.experts:             # Qwen3-MoE / Mixtral: experts can stay in host memory, as for Qwen3.5
         return qwen35.make_plan(cm, gpus, ctx, allow_offload, cfg=cfg)
     layer, embed, head, scratch = _sizes(cm, cfg)
+    if OFFLOAD_DUAL is None:
+        from . import hwprofile
+        dual = hwprofile.offload_dual(hwprofile.load())
+    else:
+        dual = OFFLOAD_DUAL
     kv = cfg.layer_kv_bytes(ctx)
     head_dec = head_decode_bytes(cm, scratch // 2)
     if not gpus:
@@ -132,7 +136,7 @@ def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload:
         embed_dev = last if cfg.tie else ("host" if offload else devs[0])
         if embed_dev == devs[0] and not cfg.tie:
             used[devs[0]] += embed
-        second = next((d for d in reversed(devs) if d != last), None) if OFFLOAD_DUAL else None
+        second = next((d for d in reversed(devs) if d != last), None) if dual else None
         comp = [last] + ([second] if second else [])        # GPUs that run offloaded layers
         def cdev(i): return comp[i % len(comp)]
         if offload:     # staging slots: two on one compute GPU, one each on two (more slots cost resident layers)

@@ -78,6 +78,75 @@ enum Cmd {
     },
     /// prefill / decode speed
     Bench(LoadOpts),
+    /// download a model from the Hugging Face Hub (into $LZLLM_HOME/hf)
+    Pull { repo: String },
+    /// register a local HF model directory (fetches missing tokenizer files from --repo)
+    Import {
+        dir: PathBuf,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// register a GGUF file (llama architecture) as a model; config + tokenizer from --hf
+    ImportGguf {
+        file: PathBuf,
+        /// HF repo id or directory with config.json + tokenizer of the same model
+        #[arg(long)]
+        hf: String,
+        /// default: the file name without .gguf
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// compressed size of each policy (and, after `lzllm tune`, their ranking on this machine)
+    Estimate { source: String },
+    /// lossless compression of a source model
+    Compress {
+        source: String,
+        #[arg(long, default_value = "speed", value_parser = ["speed", "balanced", "capacity", "none"])]
+        policy: String,
+        /// balanced only (default: fit the GPUs here)
+        #[arg(long)]
+        budget_gb: Option<f64>,
+        /// default: <source>-<policy>
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// rebuild the original checkpoint byte for byte (--check: verify SHA-256 only)
+    Export {
+        model: String,
+        /// default: $LZLLM_HOME/hf/<source>
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        check: bool,
+    },
+    /// delete compressed / source models (a source only if a compressed model can rebuild it)
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// do not ask
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// also delete what cannot be restored
+        #[arg(long)]
+        force: bool,
+    },
+    /// kernel correctness on this hardware (no model files needed)
+    Selftest {
+        #[arg(long, value_delimiter = ',')]
+        gpus: Option<Vec<u32>>,
+    },
+    /// measure this machine (GPU order, offload streaming, policy ranking) and kernel configs where needed
+    Tune {
+        /// search kernel launch configs even where measured defaults exist
+        #[arg(long)]
+        kernels: bool,
+        /// kernel search on these GPUs only
+        #[arg(long, value_delimiter = ',')]
+        gpus: Option<Vec<u32>>,
+        /// kernel keys to search, e.g. zn4.m1 eh.m1
+        #[arg(long, num_args = 1..)]
+        keys: Option<Vec<String>>,
+    },
     /// check the Rust chat template + tokenizer against transformers (token ids and text) for every model
     CheckTemplate {
         /// only these models (default: all compressed models)
@@ -109,6 +178,87 @@ fn load(eng: &Engine, o: &LoadOpts) -> Result<Value> {
     })?;
     eprintln!("\r\x1b[2Kloaded {} in {:.1}s", o.model, done["seconds"].as_f64().unwrap_or(0.0));
     Ok(done)
+}
+
+/// progress of a long op on stderr: a bar line for counted steps, plain lines for log lines (n = 0)
+fn progress(ev: &Value) {
+    if ev["ev"] != "progress" {
+        return;
+    }
+    let (i, n) = (ev["i"].as_f64().unwrap_or(0.0), ev["n"].as_f64().unwrap_or(0.0));
+    let msg = ev["msg"].as_str().unwrap_or("");
+    if n == 0.0 {
+        eprintln!("\r\x1b[2K{msg}");
+    } else if msg == "bytes" {
+        eprint!("\r\x1b[2K{} / {}", gib(i as u64), gib(n as u64));
+    } else {
+        let m: String = msg.chars().take(70).collect();
+        eprint!("\r\x1b[2K[{i:.0}/{n:.0}] {m}");
+    }
+}
+
+fn end_progress() {
+    eprint!("\r\x1b[2K");
+}
+
+fn print_estimate(r: &Value) {
+    let f = |k: &str| r[k].as_f64().unwrap_or(0.0);
+    let (raw, spd, cap) = (f("raw"), f("speed"), f("capacity"));
+    println!("  none      {:>10}", gib(raw as u64));
+    println!("  speed     {:>10}  {:.3}x", gib(spd as u64), raw / spd.max(1.0));
+    println!("  capacity  {:>10}  {:.3}x", gib(cap as u64), raw / cap.max(1.0));
+    println!("  balanced: --budget-gb between {:.1} and {:.1} (omit it to fit the GPUs here)", spd / 1073741824.0, cap / 1073741824.0);
+    match r["recommend"].as_array() {
+        None => println!("  predicted decode: run `lzllm tune` to measure this machine"),
+        Some(rows) => {
+            println!("  predicted decode speed on this machine, relative to the fastest (ctx 8192; weights read per token \
+                      over the measured GEMV / PCIe speed, so only the ranking is meaningful):");
+            let top = rows.iter().filter_map(|r| r["tps"].as_f64()).fold(0.0, f64::max);
+            for r in rows {
+                let place = if r["fits"] != true { "does not fit" } else if r["offload"] == true { "host offload" } else { "VRAM" };
+                let tps = r["tps"].as_f64().filter(|_| top > 0.0).map(|t| format!("{:.2}x", t / top)).unwrap_or("-".into());
+                println!("    {:9} {:6.1} GiB  {:>7}  {}{}", r["policy"].as_str().unwrap_or(""), r["size"].as_f64().unwrap_or(0.0) / 1073741824.0,
+                         tps, place, if r["best"] == true { "  <- recommended" } else { "" });
+            }
+        }
+    }
+}
+
+fn cmd_rm(eng: &Engine, names: Vec<String>, yes: bool, force: bool) -> Result<bool> {
+    let plan = eng.call("rm_plan", json!({"names": names, "force": force}))?;
+    let mut ok = true;
+    let mut todo = vec![];
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    for it in plan["items"].as_array().into_iter().flatten() {
+        let text = it["text"].as_str().unwrap_or("");
+        let name = it["name"].as_str().unwrap_or("").to_string();
+        if it["ok"] != true {
+            println!("{text}");
+            ok = false;
+        } else if yes {
+            todo.push(name);
+        } else if !tty {
+            println!("{name}: not a terminal, pass -y to delete");
+            ok = false;
+        } else {
+            print!("delete {text}? [y/N] ");
+            std::io::stdout().flush()?;
+            let mut a = String::new();
+            std::io::stdin().lock().read_line(&mut a)?;
+            if matches!(a.trim().to_lowercase().as_str(), "y" | "yes") {
+                todo.push(name);
+            } else {
+                ok = false;
+            }
+        }
+    }
+    if !todo.is_empty() {
+        for it in eng.call("rm", json!({"names": todo, "force": force}))?["items"].as_array().into_iter().flatten() {
+            println!("{}", it["text"].as_str().unwrap_or(""));
+            ok &= it["ok"] == true;
+        }
+    }
+    Ok(ok)
 }
 
 fn cmd_list() {
@@ -369,10 +519,14 @@ fn main() -> Result<()> {
         Cmd::Tui => tui::run(cli.socket.clone())?,
         Cmd::List => cmd_list(),
         Cmd::Gpus => {
-            for g in eng()?.call("gpus", json!({}))?["gpus"].as_array().into_iter().flatten() {
+            let r = eng()?.call("gpus", json!({}))?;
+            for g in r["gpus"].as_array().into_iter().flatten() {
                 let note = if g["supported"] == true { String::new() } else { format!("  unsupported: {}", g["note"].as_str().unwrap_or("")) };
                 println!("  cuda:{}  {:28} {:8} {:>10} usable / {}{note}", g["index"], g["name"].as_str().unwrap_or(""),
                          g["arch"].as_str().unwrap_or(""), gib(g["usable"].as_u64().unwrap_or(0)), gib(g["total"].as_u64().unwrap_or(0)));
+            }
+            for l in r["profile"].as_array().into_iter().flatten() {
+                println!("  {}", l.as_str().unwrap_or(""));
             }
         }
         Cmd::Plan(o) => {
@@ -386,6 +540,75 @@ fn main() -> Result<()> {
             cmd_run(&eng()?, &load, prompt, params, system, template_vars.into_iter().collect())?;
         }
         Cmd::Bench(o) => cmd_bench(&eng()?, &o)?,
+        Cmd::Pull { repo } => {
+            let r = eng()?.run("pull", json!({"repo": repo}), progress)?;
+            end_progress();
+            println!("-> {}", r["path"].as_str().unwrap_or(""));
+        }
+        Cmd::Import { dir, repo } => {
+            let dir = std::fs::canonicalize(&dir).with_context(|| format!("{}", dir.display()))?;
+            let r = eng()?.call("import", json!({"dir": dir, "repo": repo}))?;
+            println!("{}  {}  {}", r["name"].as_str().unwrap_or(""), r["arch"].as_str().unwrap_or(""), gib(r["size"].as_u64().unwrap_or(0)));
+        }
+        Cmd::ImportGguf { file, hf, name } => {
+            let file = std::fs::canonicalize(&file).with_context(|| format!("{}", file.display()))?;
+            let hf = match std::fs::canonicalize(&hf) { Ok(p) => p.to_string_lossy().into_owned(), Err(_) => hf };
+            let r = eng()?.run("import_gguf", json!({"file": file, "hf": hf, "name": name}), progress)?;
+            println!("-> {}", r["path"].as_str().unwrap_or(""));
+        }
+        Cmd::Estimate { source } => {
+            let r = eng()?.run("estimate", json!({"source": source}), progress)?;
+            end_progress();
+            print_estimate(&r);
+        }
+        Cmd::Compress { source, policy, budget_gb, name } => {
+            let r = eng()?.run("compress", json!({"source": source, "policy": policy, "name": name,
+                                                  "budget_bytes": budget_gb.map(|b| (b * 1073741824.0) as u64)}), progress)?;
+            end_progress();
+            let auto = if r["budget_auto"] == true {
+                format!("  budget {:.1} GiB (auto)", r["budget_bytes"].as_f64().unwrap_or(0.0) / 1073741824.0)
+            } else { String::new() };
+            println!("-> {}  {:.3}x  {}  ({:.0}s){auto}", r["path"].as_str().unwrap_or(""), r["ratio"].as_f64().unwrap_or(0.0),
+                     gib(r["size"].as_u64().unwrap_or(0)), r["seconds"].as_f64().unwrap_or(0.0));
+        }
+        Cmd::Export { model, out, check } => {
+            let out = out.map(|o| std::path::absolute(&o)).transpose()?;
+            let r = eng()?.run("export", json!({"model": model, "out": out, "check": check}), progress)?;
+            end_progress();
+            for f in r["files"].as_array().into_iter().flatten() {
+                let sha: String = f["sha256"].as_str().unwrap_or("").chars().take(16).collect();
+                let exp: String = f["expected"].as_str().unwrap_or("").chars().take(16).collect();
+                println!("  {} {}  sha256 {sha}..{}", if f["ok"] == true { "ok  " } else { "FAIL" }, f["name"].as_str().unwrap_or(""),
+                         if f["ok"] == true { String::new() } else { format!(" expected {exp}..") });
+            }
+            if r["ok"] == true {
+                println!("-> identical to the source{}", r["out"].as_str().map(|o| format!(": {o}")).unwrap_or_default());
+            } else {
+                println!("-> MISMATCH");
+                std::process::exit(1);
+            }
+        }
+        Cmd::Rm { names, yes, force } => {
+            if !cmd_rm(&eng()?, names, yes, force)? {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Selftest { gpus } => {
+            let r = eng()?.run("selftest", json!({"gpus": gpus}), |ev| if ev["ev"] == "progress" {
+                println!("{}", ev["msg"].as_str().unwrap_or(""));
+            })?;
+            if r["fails"].as_u64().unwrap_or(1) > 0 {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Tune { kernels, gpus, keys } => {
+            let r = eng()?.run("tune", json!({"kernels": kernels, "gpus": gpus, "keys": keys}), |ev| if ev["ev"] == "progress" {
+                println!("{}", ev["msg"].as_str().unwrap_or(""));
+            })?;
+            if let Some(last) = r["lines"].as_array().and_then(|l| l.last()) {
+                println!("{}", last.as_str().unwrap_or(""));
+            }
+        }
         Cmd::CheckTemplate { models, dirs } => {
             if cmd_check_template(&eng()?, models, dirs)? > 0 {
                 std::process::exit(1);

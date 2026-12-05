@@ -186,7 +186,7 @@
         <span class="section-kicker">02 · Installation</span>
         <h2 data-i18n="install_h2">インストール</h2>
         <p class="section-desc" data-i18n-html="install_desc">
-          Linux x86_64 なら 1 行で入ります：<code>bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"</code>（GPU を判別して ROCm / CUDA の環境を作り、ビルド済みの Rust 製 TUI も入れます）。ソースから入れる場合は、Python 環境の管理に <code>uv</code> を使用します。AMD（ROCm）と NVIDIA（CUDA）の両方に対応し、より軽快な Rust 製 CLI / インライン TUI もビルドできます。
+          Linux x86_64 なら 1 行で入ります：<code>bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"</code>（GPU を判別して ROCm / CUDA のエンジン環境を作り、ビルド済みの Rust 製 <code>lzllm</code> コマンドを入れます）。コマンドは Rust 製の <code>lzllm</code> 1 つで、GPU の処理を行う Python のエンジン（<code>uv</code> で管理）は <code>lzllm</code> が自分で起動します。ソースから入れる場合は <code>uv sync</code> と <code>cargo build</code> を実行します。
         </p>
 
         <div class="code-panel">
@@ -204,11 +204,15 @@
             <pre class="code-body" data-i18n-html="install_code_rocm"><span class="c-dim"># 1. 依存パッケージを導入（初回のみ・AMD ROCm 7.2）</span>
 <span class="c-prompt">$</span> uv sync <span class="c-flag">--extra rocm</span>
 
-<span class="c-dim"># 2. 合成重みでカーネルのビット一致を確認（モデル不要）</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+<span class="c-dim"># 2. Rust 製の lzllm コマンドをビルド</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span> &amp;&amp; cd ..
 
-<span class="c-dim"># 3. 対話 TUI を起動</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm</pre>
+<span class="c-dim"># 3. 合成重みでカーネルのビット一致を確認（モデル不要）し、この PC を計測</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm selftest
+<span class="c-prompt">$</span> ./rust/target/release/lzllm tune
+
+<span class="c-dim"># 4. 対話 TUI を起動</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm</pre>
           </div>
 
           <!-- CUDA -->
@@ -217,22 +221,21 @@
 <span class="c-prompt">$</span> uv sync <span class="c-flag">--extra cuda</span>
 <span class="c-dim"># ※ R580 未満のドライバでは pyproject.toml の pytorch-cuda URL を cu126 に変更して uv lock</span>
 
-<span class="c-dim"># 2. カーネル検証と GPU ごとの自動チューニング（~/.lzllm/tuning.json に保存）</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm selftest
-<span class="c-prompt">$</span> .venv/bin/lzllm tune
+<span class="c-dim"># 2. Rust 製の lzllm コマンドをビルド</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span> &amp;&amp; cd ..
 
-<span class="c-dim"># 3. 対話 TUI を起動</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm</pre>
+<span class="c-dim"># 3. カーネル検証とこの PC の計測（~/.lzllm/hardware.json に保存）</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm selftest
+<span class="c-prompt">$</span> ./rust/target/release/lzllm tune
+
+<span class="c-dim"># 4. 対話 TUI を起動</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm</pre>
           </div>
 
           <!-- Rust Frontend -->
           <div class="code-pane" data-install-pane="rust">
-            <pre class="code-body" data-i18n-html="install_code_rust"><span class="c-dim"># Rust 製フロントエンドをビルド（画面を占有しないインライン TUI・高速な list 等）</span>
-<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span>
-<span class="c-dim"># -> rust/target/release/lzllm</span>
-
-<span class="c-dim"># エンジンデーモンを常駐させて使う場合（gpus / plan が約 0.1 秒）</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm serve &amp;
+            <pre class="code-body" data-i18n-html="install_code_rust"><span class="c-dim"># lzllm はエンジン（Python）を自分で起動する。共有のエンジンを常駐させる場合（gpus / plan が約 0.1 秒）</span>
+<span class="c-prompt">$</span> .venv/bin/python -m lzllm.serve &amp;
 <span class="c-prompt">$</span> ./rust/target/release/lzllm</pre>
           </div>
         </div>
@@ -254,13 +257,13 @@
           <code>lzllm</code> を引数なしで起動すると対話 TUI が開きます。通常の文章はロード中のモデルへ送信され、<code>/</code> で始まる行がコマンド（<code>/help</code>）として実行されます。
         </p>
 
-        <!-- TUI Highlights (Rust Inline TUI & Python TUI) -->
+        <!-- TUI Highlights (Rust inline TUI) -->
         <div class="grid-2" style="margin-bottom: 18px;">
           <div class="card">
-            <span class="card-badge mauve">PYTHON &amp; RUST INLINE TUI</span>
-            <h3 data-i18n="usage_tui_rust_h3">起動ロゴ＆ライブ GPU 負荷表示付き TUI</h3>
+            <span class="card-badge mauve">RUST INLINE TUI</span>
+            <h3 data-i18n="usage_tui_rust_h3">起動ロゴ＆ライブ GPU 負荷表示付きインライン TUI</h3>
             <p data-i18n-html="usage_tui_rust_p">
-              Python 版（ドラッグ選択コピー・<code>/export</code>・<code>/rm</code> 対応）と、端末本来のスクロールバックへ出力し下部 7 行だけ再描画する Rust 製インライン TUI の両方を用意。起動時の 3×3 ドットロゴとリアルタイム GPU 使用率／VRAM 表示を共通搭載します。
+              会話ログを端末本来のスクロールバックへ出力し、下部の数行だけを再描画する Rust 製インライン TUI。起動時の 3×3 ドットロゴとリアルタイム GPU 使用率／VRAM 表示を搭載し、<code>/export</code>・<code>/rm</code>・<code>/tune</code> まで同じ画面で行えます。
             </p>
           </div>
           <div class="card">
@@ -314,15 +317,19 @@
                 </tr>
                 <tr>
                   <td><code>/estimate &lt;src&gt;</code> / <code>/compress &lt;src&gt; [policy] [--budget GiB] [--name N]</code></td>
-                  <td data-i18n-html="usage_tui_2">各方式のサイズ見積もり・無損失圧縮（<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>）</td>
+                  <td data-i18n-html="usage_tui_2">各方式のサイズ見積もり（<code>/tune</code> 後はこの PC での速さの順位も）・無損失圧縮（<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>）</td>
+                </tr>
+                <tr>
+                  <td><code>/tune [--kernels]</code></td>
+                  <td data-i18n-html="usage_tui_tune">この PC を測って <code>~/.lzllm/hardware.json</code> に保存（GPU の順番・PCIe の転送方式・<code>/estimate</code> の方式の順位・未測定 GPU のカーネル設定に使用）</td>
                 </tr>
                 <tr>
                   <td><code>/export &lt;model&gt; [--check] [--out DIR]</code></td>
-                  <td data-i18n-html="usage_tui_export">元 safetensors をバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証。Python TUI / CLI）</td>
+                  <td data-i18n-html="usage_tui_export">元 safetensors をバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証）</td>
                 </tr>
                 <tr>
                   <td><code>/rm &lt;name&gt;... [-y] [--force]</code></td>
-                  <td data-i18n-html="usage_tui_rm">圧縮／ソースモデルを削除（復元不能なソースは <code>--force</code> なしでは保護。Python TUI / CLI）</td>
+                  <td data-i18n-html="usage_tui_rm">圧縮／ソースモデルを削除（消すものを表示して 1 回だけ確認。復元不能なソースは <code>--force</code> なしでは保護）</td>
                 </tr>
                 <tr>
                   <td><code>/plan &lt;model&gt;</code> / <code>/load &lt;model&gt; [--gpus 1,0] [--ctx 8192] [--no-offload]</code> / <code>/unload</code></td>
@@ -347,8 +354,8 @@
               </thead>
               <tbody>
                 <tr>
-                  <td><code>lzllm</code> / <code>lzllm tui</code> / <code>lzllm list</code> / <code>lzllm gpus</code> (Rust)</td>
-                  <td data-i18n="usage_cli_0">TUI 起動（既定）、モデル一覧（Rust 版はデーモン不要で約 10 ms）、GPU・利用可能 VRAM 確認</td>
+                  <td><code>lzllm</code> / <code>lzllm tui</code> / <code>lzllm list</code> / <code>lzllm gpus</code></td>
+                  <td data-i18n="usage_cli_0">TUI 起動（既定）、モデル一覧（エンジン不要で約 10 ms）、GPU・利用可能 VRAM 確認</td>
                 </tr>
                 <tr>
                   <td><code>lzllm pull</code> / <code>import</code> / <code>compress [--policy ...] [--budget-gb GiB]</code></td>
@@ -364,15 +371,15 @@
                 </tr>
                 <tr>
                   <td><code>lzllm plan &lt;model&gt;</code> / <code>lzllm run &lt;model&gt; [--prompt "..."] [--seed N] [--template-var k=v]</code></td>
-                  <td data-i18n-html="usage_cli_1">GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行（<code>--seed</code> / <code>--template-var</code> は Rust CLI）</td>
+                  <td data-i18n-html="usage_cli_1">GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行</td>
                 </tr>
                 <tr>
                   <td><code>lzllm bench &lt;model&gt; [--gpus 0] [--ctx 4096]</code></td>
                   <td data-i18n="usage_cli_2">Prefill / Decode（256 トークン連続）の実測ベンチマーク</td>
                 </tr>
                 <tr>
-                  <td><code>lzllm selftest [--gpus 0,1]</code> / <code>lzllm tune [--gpus 0] [--keys ...]</code></td>
-                  <td data-i18n="usage_cli_4">カーネルのビット一致検証（モデル不要）と GPU ごとの最適パラメータ探索</td>
+                  <td><code>lzllm selftest [--gpus 0,1]</code> / <code>lzllm tune [--kernels] [--gpus 0] [--keys ...]</code></td>
+                  <td data-i18n="usage_cli_4">カーネルのビット一致検証（モデル不要）と、この PC の計測（GPU の順番・転送方式・方式の推奨、必要ならカーネル設定）</td>
                 </tr>
                 <tr>
                   <td><code>lzllm serve [--socket PATH]</code> / <code>lzllm check-template [model...]</code> (Rust)</td>

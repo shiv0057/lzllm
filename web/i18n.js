@@ -57,40 +57,43 @@
       why_lz_saved: '待ち時間短縮 → 最大 2.05× 高速化',
 
       install_h2: 'インストール',
-      install_desc: 'Linux x86_64 なら 1 行で入ります：<code>bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"</code>（GPU を判別して ROCm / CUDA の環境を作り、ビルド済みの Rust 製 TUI も入れます）。ソースから入れる場合は、Python 環境の管理に <code>uv</code> を使用します。AMD（ROCm）と NVIDIA（CUDA）の両方に対応し、より軽快な Rust 製 CLI / インライン TUI もビルドできます。',
+      install_desc: 'Linux x86_64 なら 1 行で入ります：<code>bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"</code>（GPU を判別して ROCm / CUDA のエンジン環境を作り、ビルド済みの Rust 製 <code>lzllm</code> コマンドを入れます）。コマンドは Rust 製の <code>lzllm</code> 1 つで、GPU の処理を行う Python のエンジン（<code>uv</code> で管理）は <code>lzllm</code> が自分で起動します。ソースから入れる場合は <code>uv sync</code> と <code>cargo build</code> を実行します。',
       install_copy: 'コピー',
       install_copied: 'コピー済み ✓',
       install_code_rocm: `<span class="c-dim"># 1. 依存パッケージを導入（初回のみ・AMD ROCm 7.2）</span>
 <span class="c-prompt">$</span> uv sync <span class="c-flag">--extra rocm</span>
 
-<span class="c-dim"># 2. 合成重みでカーネルのビット一致を確認（モデル不要）</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+<span class="c-dim"># 2. Rust 製の lzllm コマンドをビルド</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span> &amp;&amp; cd ..
 
-<span class="c-dim"># 3. 対話 TUI を起動</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm`,
+<span class="c-dim"># 3. 合成重みでカーネルのビット一致を確認（モデル不要）し、この PC を計測</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm selftest
+<span class="c-prompt">$</span> ./rust/target/release/lzllm tune
+
+<span class="c-dim"># 4. 対話 TUI を起動</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm`,
       install_code_cuda: `<span class="c-dim"># 1. 依存パッケージを導入（Ampere sm_80 以降の NVIDIA GPU が必須）</span>
 <span class="c-prompt">$</span> uv sync <span class="c-flag">--extra cuda</span>
 <span class="c-dim"># ※ R580 未満のドライバでは pyproject.toml の pytorch-cuda URL を cu126 に変更して uv lock</span>
 
-<span class="c-dim"># 2. カーネル検証と GPU ごとの自動チューニング（~/.lzllm/tuning.json に保存）</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm selftest
-<span class="c-prompt">$</span> .venv/bin/lzllm tune
+<span class="c-dim"># 2. Rust 製の lzllm コマンドをビルド</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span> &amp;&amp; cd ..
 
-<span class="c-dim"># 3. 対話 TUI を起動</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm`,
-      install_code_rust: `<span class="c-dim"># Rust 製フロントエンドをビルド（画面を占有しないインライン TUI・高速な list 等）</span>
-<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span>
-<span class="c-dim"># -> rust/target/release/lzllm</span>
+<span class="c-dim"># 3. カーネル検証とこの PC の計測（~/.lzllm/hardware.json に保存）</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm selftest
+<span class="c-prompt">$</span> ./rust/target/release/lzllm tune
 
-<span class="c-dim"># エンジンデーモンを常駐させて使う場合（gpus / plan が約 0.1 秒）</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm serve &amp;
+<span class="c-dim"># 4. 対話 TUI を起動</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm`,
+      install_code_rust: `<span class="c-dim"># lzllm はエンジン（Python）を自分で起動する。共有のエンジンを常駐させる場合（gpus / plan が約 0.1 秒）</span>
+<span class="c-prompt">$</span> .venv/bin/python -m lzllm.serve &amp;
 <span class="c-prompt">$</span> ./rust/target/release/lzllm`,
       install_note: 'データ保存先は <code>$LZLLM_HOME</code>（既定 <code>~/.lzllm</code>）。VRAM 利用上限は既定 85%（<code>LZLLM_GPU_MEM_FRACTION</code> で変更可能、画面出力なしのサーバーでは <code>0.95</code> 程度まで引き上げ可能）。複数 GPU オフロード並列化（<code>LZLLM_OFFLOAD_DUAL=1</code>）および <code>EH v2</code> レーン長圧縮（<code>LZLLM_EH_COMPACT=1</code>）は既定で有効です。',
 
       usage_h2: '使い方ガイド',
       usage_desc: '<code>lzllm</code> を引数なしで起動すると対話 TUI が開きます。通常の文章はロード中のモデルへ送信され、<code>/</code> で始まる行がコマンド（<code>/help</code>）として実行されます。',
-      usage_tui_rust_h3: '起動ロゴ＆ライブ GPU 負荷表示付き TUI',
-      usage_tui_rust_p: 'Python 版（ドラッグ選択コピー・<code>/export</code>・<code>/rm</code> 対応）と、端末本来のスクロールバックへ出力し下部 7 行だけ再描画する Rust 製インライン TUI の両方を用意。起動時の 3×3 ドットロゴとリアルタイム GPU 使用率／VRAM 表示を共通搭載します。',
+      usage_tui_rust_h3: '起動ロゴ＆ライブ GPU 負荷表示付きインライン TUI',
+      usage_tui_rust_p: '会話ログを端末本来のスクロールバックへ出力し、下部の数行だけを再描画する Rust 製インライン TUI。起動時の 3×3 ドットロゴとリアルタイム GPU 使用率／VRAM 表示を搭載し、<code>/export</code>・<code>/rm</code>・<code>/tune</code> まで同じ画面で行えます。',
       usage_tui_exp_h3: '予算圧縮（balanced）・完全復元・安全な削除',
       usage_tui_exp_p: '<code>/compress &lt;src&gt; balanced</code> で、この PC の GPU に載る最も速い組み合わせを自動で選んで無損失圧縮（<code>--budget GiB</code> で指定も可）。<code>/export --check</code> で元 safetensors の SHA-256 一致を検証でき、<code>/rm</code> は復元可能なソースのみ安全に削除します。',
       usage_wf_title: '基本ワークフロー（TUI）',
@@ -113,20 +116,21 @@
       usage_th_desc: '内容',
       usage_tui_4: 'ソース・圧縮済みモデル一覧（方式・圧縮率・ZN4/EH/RAW 数・空き容量）、GPU・利用可能 VRAM、ヘルプを表示',
       usage_tui_1: 'Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完）',
-      usage_tui_2: '各方式のサイズ見積もり・無損失圧縮（<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>）',
-      usage_tui_export: '元 safetensors をバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証。Python TUI / CLI）',
-      usage_tui_rm: '圧縮／ソースモデルを削除（復元不能なソースは <code>--force</code> なしでは保護。Python TUI / CLI）',
+      usage_tui_2: '各方式のサイズ見積もり（<code>/tune</code> 後はこの PC での速さの順位も）・無損失圧縮（<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>）',
+      usage_tui_export: '元 safetensors をバイト単位で完全復元（<code>--check</code> で書込なし SHA-256 検証）',
+      usage_tui_rm: '圧縮／ソースモデルを削除（消すものを表示して 1 回だけ確認。復元不能なソースは <code>--force</code> なしでは保護）',
       usage_tui_3: '配置計画の確認・指定順での GPU ロード（2 枚以上オフロード時はデュアル PCIe 並列転送）・アンロード',
       usage_tui_5: '<code>temperature</code>・<code>max_tokens</code>・<code>top_p</code>・<code>top_k</code>・<code>system</code>（Rust TUI は <code>seed</code>・<code>template.&lt;var&gt;</code> も対応）の設定、履歴消去、終了',
       usage_th_cli: 'CLI サブコマンド',
       usage_th_use: '用途',
-      usage_cli_0: 'TUI 起動（既定）、モデル一覧（Rust 版はデーモン不要で約 10 ms）、GPU・利用可能 VRAM 確認',
+      usage_cli_0: 'TUI 起動（既定）、モデル一覧（エンジン不要で約 10 ms）、GPU・利用可能 VRAM 確認',
       usage_cli_prep: 'モデル取得・ローカル登録・無損失圧縮（<code>speed</code> / <code>balanced [--budget-gb]</code> / <code>capacity</code> / <code>none</code>・<code>--name</code>）',
       usage_cli_export: '元 safetensors のバイト完全再構築・SHA-256 検証、安全なモデル削除',
       usage_cli_gguf: 'llama.cpp の GGUF（llama 系・Q4_K / Q5_K / Q6_K / Q8_0）を登録し、そのまま実行（無損失圧縮の対象外）',
-      usage_cli_1: 'GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行（<code>--seed</code> / <code>--template-var</code> は Rust CLI）',
+      usage_cli_1: 'GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行',
       usage_cli_2: 'Prefill / Decode（256 トークン連続）の実測ベンチマーク',
-      usage_cli_4: 'カーネルのビット一致検証（モデル不要）と GPU ごとの最適パラメータ探索',
+      usage_cli_4: 'カーネルのビット一致検証（モデル不要）と、この PC の計測（GPU の順番・転送方式・方式の推奨、必要ならカーネル設定）',
+      usage_tui_tune: 'この PC を測って <code>~/.lzllm/hardware.json</code> に保存（GPU の順番・PCIe の転送方式・<code>/estimate</code> の方式の順位・未測定 GPU のカーネル設定に使用）',
       usage_cli_5: 'Rust フロントエンド用常駐デーモン起動、<code>transformers</code> とのテンプレート一致検証',
 
       bench_h2: '性能比較（実測値）',
@@ -237,34 +241,37 @@
       install_code_rocm: `<span class="c-dim"># 1. Install dependencies (first time only, AMD ROCm 7.2)</span>
 <span class="c-prompt">$</span> uv sync <span class="c-flag">--extra rocm</span>
 
-<span class="c-dim"># 2. Verify bit-exact kernel correctness on synthetic weights (no model needed)</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm selftest
+<span class="c-dim"># 2. Build the Rust lzllm command</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span> &amp;&amp; cd ..
 
-<span class="c-dim"># 3. Launch interactive TUI</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm`,
+<span class="c-dim"># 3. Verify bit-exact kernel correctness on synthetic weights (no model needed), then measure this machine</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm selftest
+<span class="c-prompt">$</span> ./rust/target/release/lzllm tune
+
+<span class="c-dim"># 4. Launch interactive TUI</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm`,
       install_code_cuda: `<span class="c-dim"># 1. Install dependencies (NVIDIA Ampere sm_80 or newer required)</span>
 <span class="c-prompt">$</span> uv sync <span class="c-flag">--extra cuda</span>
 <span class="c-dim"># Note: On drivers older than R580, change pytorch-cuda URL in pyproject.toml to cu126 and run uv lock</span>
 
-<span class="c-dim"># 2. Verify kernels and auto-tune per GPU (saved to ~/.lzllm/tuning.json)</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm selftest
-<span class="c-prompt">$</span> .venv/bin/lzllm tune
+<span class="c-dim"># 2. Build the Rust lzllm command</span>
+<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span> &amp;&amp; cd ..
 
-<span class="c-dim"># 3. Launch interactive TUI</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm`,
-      install_code_rust: `<span class="c-dim"># Build the Rust frontend (non-fullscreen inline TUI, ~10ms list)</span>
-<span class="c-prompt">$</span> cd rust &amp;&amp; cargo build <span class="c-flag">--release</span>
-<span class="c-dim"># -> rust/target/release/lzllm</span>
+<span class="c-dim"># 3. Verify kernels and measure this machine (saved to ~/.lzllm/hardware.json)</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm selftest
+<span class="c-prompt">$</span> ./rust/target/release/lzllm tune
 
-<span class="c-dim"># Optional: keep the Python engine daemon running (~0.1s gpus / plan)</span>
-<span class="c-prompt">$</span> .venv/bin/lzllm serve &amp;
+<span class="c-dim"># 4. Launch interactive TUI</span>
+<span class="c-prompt">$</span> ./rust/target/release/lzllm`,
+      install_code_rust: `<span class="c-dim"># lzllm starts the (Python) engine itself. Optional: keep a shared engine running (~0.1s gpus / plan)</span>
+<span class="c-prompt">$</span> .venv/bin/python -m lzllm.serve &amp;
 <span class="c-prompt">$</span> ./rust/target/release/lzllm`,
       install_note: 'Models are stored under <code>$LZLLM_HOME</code> (default <code>~/.lzllm</code>). Default VRAM cap is 85% (<code>LZLLM_GPU_MEM_FRACTION</code>, e.g. <code>0.95</code> on headless servers). Dual-PCIe parallel offload (<code>LZLLM_OFFLOAD_DUAL=1</code>) and compact <code>EH v2</code> lane lengths (<code>LZLLM_EH_COMPACT=1</code>) are enabled by default.',
 
       usage_h2: 'Usage Guide',
       usage_desc: 'Running <code>lzllm</code> with no arguments opens the interactive TUI. Plain text goes to the loaded model; lines starting with <code>/</code> execute commands (<code>/help</code>).',
-      usage_tui_rust_h3: 'Python & Rust Inline TUI with Live GPU Stats',
-      usage_tui_rust_p: 'Both the Python TUI (drag-to-copy, <code>/export</code>, <code>/rm</code>) and the Rust inline TUI (native terminal scrollback, redrawing only the bottom 7 rows) display the 3×3 dot startup banner and live per-GPU utilization/VRAM status.',
+      usage_tui_rust_h3: 'Inline TUI with Live GPU Stats',
+      usage_tui_rust_p: 'The Rust inline TUI prints into native terminal scrollback and redraws only the bottom rows. It shows the 3×3 dot startup banner and live per-GPU utilization/VRAM, and runs <code>/export</code>, <code>/rm</code> and <code>/tune</code> in the same screen.',
       usage_tui_exp_h3: 'Budget Compression (balanced), Export & Safe RM',
       usage_tui_exp_p: '<code>/compress &lt;src&gt; balanced</code> picks the fastest mix that fits the GPUs on this machine (or give <code>--budget GiB</code>). <code>/export --check</code> verifies byte-for-byte SHA-256 against source safetensors, and <code>/rm</code> protects non-restorable sources unless <code>--force</code> is given.',
       usage_wf_title: 'Basic Workflow (TUI)',
@@ -287,20 +294,21 @@ Mount Fuji is approximately 3,776 meters tall...
       usage_th_desc: 'Description',
       usage_tui_4: 'List sources &amp; compressed models (policy, ratio, ZN4/EH/RAW counts, free disk), inspect GPUs, or show help',
       usage_tui_1: 'Download from Hugging Face or register a local directory (fetches missing tokenizer)',
-      usage_tui_2: 'Estimate compressed sizes or compress (<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>)',
-      usage_tui_export: 'Rebuild source checkpoint byte-for-byte (<code>--check</code> verifies SHA-256 without writing; Python TUI &amp; CLI)',
-      usage_tui_rm: 'Delete compressed or source models (protects non-restorable sources without <code>--force</code>; Python TUI &amp; CLI)',
+      usage_tui_2: 'Estimate compressed sizes (ranked by predicted speed on this machine after <code>/tune</code>) or compress (<code>speed</code> / <code>balanced [--budget GiB]</code> / <code>capacity</code> / <code>none</code>)',
+      usage_tui_export: 'Rebuild source checkpoint byte-for-byte (<code>--check</code> verifies SHA-256 without writing)',
+      usage_tui_rm: 'Delete compressed or source models (protects non-restorable sources without <code>--force</code>)',
       usage_tui_3: 'Inspect placement plan, load across GPUs in fill order (automatic dual-PCIe offload on 2+ GPUs), or unload',
       usage_tui_5: 'Configure <code>temperature</code>, <code>max_tokens</code>, <code>top_p</code>, <code>top_k</code>, <code>system</code> (Rust TUI also supports <code>seed</code>, <code>template.&lt;var&gt;</code>); reset/clear/quit',
       usage_th_cli: 'CLI Subcommand',
       usage_th_use: 'Purpose',
-      usage_cli_0: 'Launch TUI (default), list models (~10 ms in Rust without daemon), inspect GPUs &amp; usable VRAM',
+      usage_cli_0: 'Launch TUI (default), list models (~10 ms, no engine needed), inspect GPUs &amp; usable VRAM',
       usage_cli_prep: 'Download, register local models, or compress (<code>speed</code> / <code>balanced [--budget-gb]</code> / <code>capacity</code> / <code>none</code>, <code>--name</code>)',
       usage_cli_export: 'Rebuild original safetensors byte-for-byte with SHA-256 check, or safely remove models',
       usage_cli_gguf: 'Register a llama.cpp GGUF file (llama family; Q4_K / Q5_K / Q6_K / Q8_0) and run it as is (not losslessly compressed)',
-      usage_cli_1: 'Inspect GPU/offload placement, or run chat / one-shot prompt (<code>--seed</code> &amp; <code>--template-var</code> in Rust CLI)',
+      usage_cli_1: 'Inspect GPU/offload placement, or run chat / one-shot prompt',
       usage_cli_2: 'Benchmark prefill &amp; continuous 256-token decode throughput',
-      usage_cli_4: 'Verify bit-exact kernel correctness (no model files needed) and auto-tune per GPU',
+      usage_cli_4: 'Verify bit-exact kernel correctness (no model files needed) and measure this machine (GPU order, offload streaming, policy ranking; kernel configs where needed)',
+      usage_tui_tune: 'Measure this machine into <code>~/.lzllm/hardware.json</code> (GPU order, PCIe offload streaming, <code>/estimate</code> policy ranking, kernel configs for unmeasured GPUs)',
       usage_cli_5: 'Run background engine daemon for Rust frontend, or verify <code>transformers</code> template parity',
 
       bench_h2: 'Benchmarks (Measured)',

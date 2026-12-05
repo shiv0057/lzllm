@@ -295,15 +295,22 @@ class _Sketch:
             for k, e in est.items() if not k.startswith(DROPPED)}}
 
 
+def planning_gpus() -> list:
+    """GPUs as /load would use them, with the VRAM this process holds right now (a loaded model, the estimate's
+    cache) counted as free: default order (SPEC_26), usable + torch.cuda.memory_reserved."""
+    import dataclasses
+    from .hwprofile import default_gpus
+    return default_gpus([dataclasses.replace(g, usable=g.usable + torch.cuda.memory_reserved(g.index))
+                         for g in gpu.list_gpus()])
+
+
 def auto_budget(est: dict, config: dict, gpus=None, ctx: int = AUTO_CTX) -> tuple[int, bool]:
     """Largest balanced budget whose loaded weights fit the GPUs without offload (spec/SPEC_25_auto_budget.md).
 
     Returns (budget_bytes, fits); fits is False when even all-EH needs host offload (budget 0 = all EH)."""
     from .placement import make_plan
     if gpus is None:
-        import dataclasses
-        gpus = [dataclasses.replace(g, usable=g.usable + torch.cuda.memory_reserved(g.index))
-                for g in gpu.list_gpus()]
+        gpus = planning_gpus()
     gpus = [g for g in gpus if g.supported]
     if not gpus:
         raise ValueError("no supported GPU to size the budget for; pass --budget <GiB>")

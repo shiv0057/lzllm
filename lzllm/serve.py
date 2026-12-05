@@ -22,7 +22,7 @@ Ops (arguments -> result of "done"):
     status                                  -> model, path, ctx, layers, cached_tokens, running, queued
     list                                    -> sources [{name, arch, size, path}], models [{name, policy, size,
                                                ratio, source, path}]
-    gpus                                    -> gpus [{index, name, arch, total, usable, supported, note}]
+    gpus                                    -> gpus [{index, name, arch, total, usable, supported, note}], profile [lines]
     plan {model, gpus?, ctx?, offload?}     -> plan {fits, message, ctx, weights_bytes, kv_bytes, host_bytes,
                                                rows [[device, content, usage]], layers}
     load {model, gpus?, ctx?, offload?, warmup?}   progress per tensor group
@@ -38,7 +38,15 @@ Ops (arguments -> result of "done"):
     chat_template {model | path, messages, add_generation_prompt?, kwargs?}   (path: any dir with tokenizer files)
                                             -> token_ids, text   (reference rendering by transformers, for
                                                checking the front end's own template / tokenizer)
-    estimate {source}                       -> raw, speed, capacity (bytes), progress per tensor
+    estimate {source}                       -> raw, speed, capacity (bytes), recommend [{policy, size, tps, fits,
+                                               offload, best}] or None, progress per tensor
+    tune {gpus?, keys?, kernels?}           progress lines -> lines (spec/SPEC_26_hardware_autotune.md)
+    selftest {gpus?}                        progress lines -> lines, fails
+    export {model, out?, check?}            progress i / n per file -> ok, out, files [{name, ok, sha256, expected}]
+    rm_plan {names, force?}                 -> items [{name, kind, ok, text}]   (nothing is deleted)
+    rm {names, force?}                      -> items [{name, ok, text}]   (deletes what the plan allows; never the
+                                               loaded model)
+    import_gguf {file, hf, name?}           -> name, path
     compress {source, policy?, budget_bytes?, name?}   progress per tensor (balanced without budget: auto)
                                             -> name, path, size, ratio, seconds
     bench {token_ids, steps?}               -> prompt_tokens, steps, prefill_tps, decode_tps, decode_ms
@@ -52,6 +60,7 @@ replies done with reason "cancel" and no tokens, other ops reply error "cancelle
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import queue
 import signal
@@ -68,7 +77,7 @@ import msgpack
 from . import store
 
 PROTOCOL = 1
-GPU_OPS = {"load", "unload", "reset", "generate", "estimate", "compress", "bench"}
+GPU_OPS = {"load", "unload", "reset", "generate", "estimate", "compress", "bench", "tune", "export", "selftest"}
 MAX_FRAME = 64 << 20
 TRACE = os.environ.get("LZLLM_SERVE_TRACE") == "1"
 
@@ -243,6 +252,9 @@ class Server:
             if len(sel) != len(idx):
                 raise ValueError(f"no such GPU in {idx}")
             gs = sel
+        else:
+            from .hwprofile import default_gpus
+            gs = default_gpus(gs)
         return m, make_plan(m, gs, int(req.get("ctx", 8192)), bool(req.get("offload", True)))
 
     @staticmethod
@@ -283,8 +295,10 @@ class Server:
 
     def op_gpus(self, req, emit, cancel, conn):
         from .gpu import list_gpus
+        from .hwprofile import describe, load
         return {"gpus": [{"index": g.index, "name": g.name, "arch": g.arch, "total": g.total, "usable": g.usable,
-                          "supported": g.supported, "note": g.note, "pci": g.pci} for g in list_gpus()]}
+                          "supported": g.supported, "note": g.note, "pci": g.pci} for g in list_gpus()],
+                "profile": describe(load())}
 
     def op_plan(self, req, emit, cancel, conn):
         return {"plan": self._plan_dict(self._make_plan(req)[1])}
@@ -318,6 +332,27 @@ class Server:
     def op_import(self, req, emit, cancel, conn):
         s = store.register_source(Path(req["dir"]).expanduser(), req.get("repo"))
         return {"name": s.name, "arch": s.arch, "size": s.size, "path": str(s.path)}
+
+    def op_import_gguf(self, req, emit, cancel, conn):
+        from .gguf import import_gguf
+        out = import_gguf(Path(req["file"]).expanduser(), req["hf"], req.get("name"))
+        return {"name": out.name, "path": str(out)}
+
+    def _rm_plan(self, req):
+        from .remove import plan_removal
+        keep = {self.model.name} if self.model else set()
+        return plan_removal(list(req["names"]), bool(req.get("force")), keep)
+
+    def op_rm_plan(self, req, emit, cancel, conn):
+        return {"items": [{"name": r.name, "kind": r.kind, "ok": r.ok, "text": r.describe()} for r in self._rm_plan(req)]}
+
+    def op_rm(self, req, emit, cancel, conn):
+        """Deletes what the plan allows (re-planned here, so a stale client cannot delete more)."""
+        from .remove import execute
+        out = []
+        for r in self._rm_plan(req):
+            out.append({"name": r.name, "ok": r.ok, "text": execute(r) if r.ok else r.describe()})
+        return {"items": out}
 
     def op_shutdown(self, req, emit, cancel, conn):
         def bye():
@@ -406,8 +441,71 @@ class Server:
         s = self._source(req["source"])
         est = estimate(s.path, cb=self._progress(emit, cancel))
         tot = lambda pick: sum(pick(e) for e in est.values())
+        from .hwprofile import recommend
+        cfg = json.loads((s.path / "config.json").read_text()) if (s.path / "config.json").exists() else None
+        rec = None
+        if cfg:
+            try:
+                rec = recommend(est, cfg)
+            except Exception as e:         # a prediction must never fail the estimate itself
+                print(f"recommend: {type(e).__name__}: {e}", file=sys.stderr)
         return {"raw": tot(lambda e: e["raw"] or 0), "speed": tot(lambda e: e["zn4"] or e["eh"] or e["raw"] or 0),
-                "capacity": tot(lambda e: e["eh"] or e["zn4"] or e["raw"] or 0)}
+                "capacity": tot(lambda e: e["eh"] or e["zn4"] or e["raw"] or 0), "recommend": rec}
+
+    def _gpu_list(self, req):
+        if req.get("gpus") is None:
+            return None
+        from .gpu import list_gpus
+        gs = list_gpus()
+        sel = [g for i in req["gpus"] for g in gs if g.index == i]
+        if len(sel) != len(req["gpus"]):
+            raise ValueError(f"no such GPU in {list(req['gpus'])}")
+        return sel
+
+    @staticmethod
+    def _logger(emit):
+        lines = []
+        def log(line):
+            lines.append(line)
+            emit({"ev": "progress", "i": 0, "n": 0, "msg": line.rstrip()})
+        return lines, log
+
+    def op_tune(self, req, emit, cancel, conn):
+        from .hwprofile import describe, tune
+        lines, log = self._logger(emit)
+        prof = tune(self._gpu_list(req), req.get("keys"), bool(req.get("kernels")), log)
+        return {"lines": lines + describe(prof)}
+
+    def op_selftest(self, req, emit, cancel, conn):
+        import contextlib
+        from .gpu import list_gpus
+        from .hwprofile import _Lines
+        from .selftest import selftest
+        lines, log = self._logger(emit)
+        out = _Lines(log)
+        with contextlib.redirect_stdout(out):
+            fails = selftest(self._gpu_list(req) or list_gpus())
+        if out.buf:
+            log(out.buf)
+        return {"lines": lines, "fails": fails}
+
+    def op_export(self, req, emit, cancel, conn):
+        from .export import export
+        m = self._model(req["model"])
+        check = bool(req.get("check"))
+        out = None
+        if not check:
+            out = Path(req["out"]).expanduser() if req.get("out") else store.hf_dir() / m.manifest.get("source", m.name)
+            if out.exists() and any(out.glob("*.safetensors")):
+                raise ValueError(f"{out} already has safetensors files (use --out, or --check to only verify)")
+        def cb(fn, d, t):
+            if cancel.is_set():
+                raise Cancelled()
+            emit({"ev": "progress", "i": d, "n": t, "msg": fn})
+        r = export(m, out, req.get("device", "cuda:0"), check, cb)
+        return {"ok": r["ok"], "out": str(out) if out else None,
+                "files": [{"name": fn, "ok": fr["ok"], "sha256": fr["sha256"], "expected": fr.get("expected")}
+                          for fn, fr in r["files"].items()]}
 
     def op_compress(self, req, emit, cancel, conn):
         from .compress import compress

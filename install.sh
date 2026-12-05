@@ -4,8 +4,9 @@
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/shiv0057/lzllm/main/install.sh)"
 #   bash install.sh --uninstall
 #
-# Installs the source + Python environment (uv, ROCm or CUDA torch) under $LZLLM_PREFIX and the prebuilt Rust
-# frontend from GitHub Releases; links `lzllm` (Rust TUI / CLI) and `lzllm-py` (Python CLI) into $LZLLM_BIN_DIR.
+# Installs the source + Python engine environment (uv, ROCm or CUDA torch) under $LZLLM_PREFIX and the prebuilt
+# Rust front end from GitHub Releases (built with cargo if it cannot be downloaded); links `lzllm` into
+# $LZLLM_BIN_DIR. The Rust `lzllm` is the only command; it starts the Python engine itself.
 # Running it again updates. Models in ~/.lzllm are never touched.
 #
 # Environment:
@@ -14,7 +15,7 @@
 #   LZLLM_GPU      rocm | cuda             (default: detected)
 #   LZLLM_REPO     git URL to clone        (default https://github.com/shiv0057/lzllm.git)
 #   LZLLM_BRANCH   branch                  (default main)
-#   LZLLM_RUST_URL Rust frontend tarball   (default: the main-latest release asset)
+#   LZLLM_RUST_URL Rust front end tarball  (default: the main-latest release asset)
 set -euo pipefail
 
 REPO="${LZLLM_REPO:-https://github.com/shiv0057/lzllm.git}"
@@ -30,7 +31,7 @@ die()  { printf '%serror:%s %s\n' "$R$B" "$N" "$*" >&2; exit 1; }
 
 if [ "${1:-}" = "--uninstall" ]; then
     step "removing $PREFIX and the links in $BIN_DIR (models in ~/.lzllm are kept)"
-    for l in lzllm lzllm-py; do
+    for l in lzllm lzllm-py; do      # lzllm-py: installs before the Python CLI was removed
         if [ -L "$BIN_DIR/$l" ] && [[ "$(readlink "$BIN_DIR/$l")" == "$PREFIX"/* ]]; then rm -f "$BIN_DIR/$l"; fi
     done
     rm -rf "$PREFIX"
@@ -91,10 +92,10 @@ fi
 step "installing the Python environment (uv sync --extra $gpu)"
 (cd "$PREFIX" && uv sync --frozen --extra "$gpu")
 
-# 6. Rust frontend
-step "downloading the Rust frontend"
+# 6. Rust front end
+step "downloading the Rust front end"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-rust=""
+mkdir -p "$PREFIX/bin"
 if curl -fsSL "$RUST_URL" -o "$tmp/lzllm.tar.gz"; then
     if curl -fsSL "$RUST_URL.sha256" -o "$tmp/lzllm.tar.gz.sha256" 2>/dev/null; then
         (cd "$tmp" && echo "$(cut -d' ' -f1 lzllm.tar.gz.sha256)  lzllm.tar.gz" | sha256sum -c --quiet -) \
@@ -102,19 +103,23 @@ if curl -fsSL "$RUST_URL" -o "$tmp/lzllm.tar.gz"; then
     else
         warn "no checksum file next to $RUST_URL; not verified"
     fi
-    mkdir -p "$PREFIX/bin"
     tar -xzf "$tmp/lzllm.tar.gz" -C "$tmp" lzllm
     install -m 755 "$tmp/lzllm" "$PREFIX/bin/lzllm"
-    rust="$PREFIX/bin/lzllm"
+elif command -v cargo >/dev/null; then
+    warn "could not download $RUST_URL; building it with cargo (a few minutes)"
+    (cd "$PREFIX/rust" && cargo build --release --locked)
+    install -m 755 "$PREFIX/rust/target/release/lzllm" "$PREFIX/bin/lzllm"
 else
-    warn "could not download $RUST_URL; \`lzllm\` will start the Python TUI instead"
+    die "could not download $RUST_URL and cargo is not installed (https://rustup.rs), so the lzllm command cannot be installed"
 fi
 
 # 7. commands
 mkdir -p "$BIN_DIR"
-ln -sfn "${rust:-$PREFIX/.venv/bin/lzllm}" "$BIN_DIR/lzllm"
-ln -sfn "$PREFIX/.venv/bin/lzllm" "$BIN_DIR/lzllm-py"
-step "installed: $BIN_DIR/lzllm ($([ -n "$rust" ] && echo "Rust TUI / CLI" || echo "Python TUI")), $BIN_DIR/lzllm-py (Python CLI)"
+ln -sfn "$PREFIX/bin/lzllm" "$BIN_DIR/lzllm"
+if [ -L "$BIN_DIR/lzllm-py" ] && [[ "$(readlink "$BIN_DIR/lzllm-py")" == "$PREFIX"/* ]]; then
+    rm -f "$BIN_DIR/lzllm-py"      # the Python CLI is gone (spec/SPEC_27_rust_only_frontend.md)
+fi
+step "installed: $BIN_DIR/lzllm"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) warn "$BIN_DIR is not on PATH; add it, e.g.:  echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.bashrc" ;;
@@ -122,7 +127,8 @@ esac
 cat <<EOF
 
 ${B}next:${N}
-  lzllm-py selftest                 ${D}# check the GPU kernels${N}
+  lzllm selftest                    ${D}# check the GPU kernels${N}
+  lzllm tune                        ${D}# measure this machine (GPU order, offload, policy ranking)${N}
   lzllm                             ${D}# open the TUI, then: /pull Qwen/Qwen3-8B, /compress ..., /load ...${N}
   bash install.sh --uninstall       ${D}# or re-run the curl line to update${N}
 EOF
