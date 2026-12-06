@@ -12,6 +12,8 @@ non-BF16 tensors are stored raw. Encoding runs on a GPU.
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import shutil
 import time
@@ -376,6 +378,11 @@ def compress(src: Path, out: Path, policy: str = "speed", budget_bytes: int | No
             shutil.copy2(src / fn, out / fn)
         elif (extra / fn).exists():
             shutil.copy2(extra / fn, out / fn)
+    compat = src / "tokenizer-compat"       # Qwen4: tiktoken tokenizer (remote code) at the root, the same BPE as
+    if not (out / "tokenizer.json").exists() and (compat / "tokenizer.json").exists():   # tokenizer.json + Jinja here
+        for fn in META_FILES:
+            if (compat / fn).exists():
+                shutil.copy2(compat / fn, out / fn)
     if not (out / "tokenizer.json").exists() and not (out / "tokenizer.model").exists():
         raise ValueError(f"{src}: no tokenizer files (import the directory with --repo <org/name> to fetch them)")
     entries = list(_iter_tensors(src))
@@ -406,7 +413,21 @@ def compress(src: Path, out: Path, policy: str = "speed", budget_bytes: int | No
             save_file(shard, str(out / f"weights-{shard_idx:05d}.safetensors"))
             shard, shard_bytes, shard_idx = {}, 0, shard_idx + 1
 
+    ngram_ref = os.environ.get("LZLLM_NGRAM_REF", "0") == "1"
     for i, (k, f, _) in enumerate(entries):
+        org = f.origin()
+        if ngram_ref and ".ngram_embedding.shard_" in k and len(org) == 1 and org[0][2] == "all":
+            # Qwen4 n-gram table (raw, ~41 GB): referenced in the source file instead of copied (the source
+            # checkpoint must stay; spec/SPEC_30_qwen4_moe.md §5)
+            sl = f.f.get_slice(f.key)
+            shape, dt = list(sl.get_shape()), sl.get_dtype()
+            nb = math.prod(shape) * 2
+            manifest["tensors"][k] = {"fmt": "raw", "shape": shape, "dtype": {"BF16": "bfloat16"}.get(dt, dt),
+                                      "ref": {"file": str((src / org[0][0]).resolve()), "key": org[0][1]},
+                                      "parts": ["w"], "nbytes": nb}
+            stats["raw_bytes"] += nb; stats["count"]["raw"] += 1
+            if cb: cb(Progress("encode", i + 1, len(entries), k, "raw (referenced)"))
+            continue
         t = f.get_tensor(k)
         if fmts is not None:
             fmt = fmts[k]

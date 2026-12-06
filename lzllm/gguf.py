@@ -204,7 +204,62 @@ def _check_config(g: GGUF, cfg: dict) -> list[str]:
     return [f"{k}: gguf {m(k)} vs config.json {v}" for k, v in want.items() if m(k) is not None and v is not None and m(k) != v]
 
 
-def import_gguf(file: str | Path, hf: str | Path, name: str | None = None) -> Path:
+def _hf_files(hf: str | Path, files: list[str]) -> Path:
+    """A directory with `files` of the HF model `hf` (a directory, or a repo id: downloaded to a temp dir)."""
+    src = Path(hf).expanduser()
+    if src.is_dir():
+        return src
+    from huggingface_hub import hf_hub_download
+    import tempfile
+    tmp = Path(tempfile.mkdtemp())
+    for f in files:
+        try:
+            hf_hub_download(str(hf), f, local_dir=tmp)
+        except Exception:
+            if f == "config.json":
+                raise
+    return tmp
+
+
+def _import_qwen4(file: Path, hf: str | Path, name: str | None, cb=None) -> Path:
+    """Qwen4-MoE (llama.cpp "qwen4exp"): weights re-laid out to HF order (gguf_qwen4.py, SPEC_31)."""
+    import shutil
+    from .gguf_qwen4 import import_qwen4
+    from .store import META_FILES, models_dir
+    compat = [f"tokenizer-compat/{f}" for f in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")]
+    src = _hf_files(hf, ["config.json", "generation_config.json", *compat])
+    cfg = json.loads((src / "config.json").read_text())
+    if (cfg.get("architectures") or [""])[0] not in ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"):
+        raise ValueError(f"config.json architecture {cfg.get('architectures')} does not match a Qwen4 GGUF")
+    name = name or file.name.split("-0000")[0].removesuffix(".gguf")
+    out = models_dir() / name
+    if out.exists() and any(out.iterdir()):
+        raise ValueError(f"{out} exists (lzllm rm {name} first)")
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        man = import_qwen4(file, cfg, out, cb)
+        for d in (src, src / "tokenizer-compat"):        # the root tokenizer of Qwen4 is tiktoken (remote code)
+            for f in META_FILES:
+                if (d / f).exists() and f != "config.json":
+                    shutil.copy2(d / f, out / f)
+        if not (out / "tokenizer.json").exists():
+            raise ValueError(f"{hf}: no tokenizer.json (tokenizer-compat/)")
+        (out / "config.json").write_text(json.dumps(cfg, indent=1))
+        count: dict = {}
+        for t in man["tensors"].values():
+            count[t["fmt"]] = count.get(t["fmt"], 0) + 1
+        size = sum(Path(f).stat().st_size for f in man["gguf_files"])
+        stored = sum(t["nbytes"] for t in man["tensors"].values())
+        man.update({"format_version": 1, "source": str(hf), "policy": "gguf", "gguf_arch": "qwen4exp",
+                    "stats": {"count": count, "ratio": 0, "gguf_bytes": size, "stored_bytes": stored}})
+        (out / "manifest.json").write_text(json.dumps(man, indent=1))
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+    return out
+
+
+def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=None) -> Path:
     """Write ~/.lzllm/models/<name>/ for a GGUF file. hf: a directory or an HF repo id with config.json and the
     tokenizer of the same model (GGUF's own tokenizer metadata is not used)."""
     import shutil
@@ -212,8 +267,11 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None) -> Pa
     file = Path(file).resolve()
     g = GGUF(file)
     arch = g.meta.get("general.architecture")
+    if arch == "qwen4exp":
+        g.close()
+        return _import_qwen4(file, hf, name, cb)
     if arch != "llama":
-        raise ValueError(f"GGUF architecture {arch!r} not supported (only 'llama')")
+        raise ValueError(f"GGUF architecture {arch!r} not supported ('llama', 'qwen4exp')")
     files = ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
              "special_tokens_map.json"]
     src = Path(hf).expanduser()

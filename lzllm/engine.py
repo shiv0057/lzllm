@@ -122,7 +122,10 @@ class Engine:
 
     def __new__(cls, cm: CompressedModel, plan: Plan, cb=None):
         if cls is Engine:       # Qwen3.5-MoE (hybrid linear attention + MoE) has its own engine
-            from .qwen35 import Engine35, is_qwen35
+            from .qwen35 import Engine35, is_qwen35, is_qwen4
+            if is_qwen4(cm.config):          # Qwen4-MoE: hyper-connections, PLE, indexed attention (SPEC_30)
+                from .qwen4 import Engine4
+                return super().__new__(Engine4)
             if is_qwen35(cm.config):
                 return super().__new__(Engine35)
             from .moe import EngineMoE, is_moe      # Qwen3-MoE / Mixtral

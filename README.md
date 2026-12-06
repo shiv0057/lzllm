@@ -33,10 +33,10 @@ Conventional INT4 / INT8 quantization reduces VRAM usage by discarding weight pr
 | Type | Supported Architectures | Real-Weight Verified |
 | :--- | :--- | :--- |
 | **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
-| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Mixtral | Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B) |
-| **GGUF** (llama.cpp, run as is) | Llama family · `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0` files) | Llama-3.2-1B-Instruct `Q4_K_M`, Llama-3.3-70B-Instruct `Q4_K_M` |
+| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral | Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
+| **GGUF** (llama.cpp, run as is) | Llama family, Qwen4-MoE (`qwen4exp`) · `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0` files) | Llama-3.2-1B-Instruct `Q4_K_M`, Llama-3.3-70B-Instruct `Q4_K_M`, Qwen4-35B-A3B `Q4_K_M` (ggml-org) |
 
-> GGUF weights are already (lossily) quantized: `lzllm import-gguf` registers the file without copying it, the blocks are loaded zero-copy and unpacked inside the kernels, and the lossless invariants (`export --check`, bit-exact vs the BF16 checkpoint) do not apply. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and logits match `transformers` loading the same `.gguf` bit-for-bit ([spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)).
+> GGUF weights are already (lossily) quantized: `lzllm import-gguf` registers the file without copying it, the blocks are loaded zero-copy and unpacked inside the kernels, and the lossless invariants (`export --check`, bit-exact vs the BF16 checkpoint) do not apply. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and logits match `transformers` loading the same `.gguf` bit-for-bit ([spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)). A Qwen4-MoE GGUF (split files: pass the first, `--hf Qwen/Qwen4-35B-A3B`) is re-laid out to HF order on import (~20 GiB written; the n-gram table is read from the `.gguf`), checked with `tests/test_gguf_qwen4.py` against llama.cpp's converter ([spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)).
 >
 > Granite 3.x, SmolLM3, Mixtral, and Gemma 3 (4B+ multimodal) are verified against Hugging Face `transformers` on synthetic models. RoPE scaling supports `llama3` and Gemma 3 `linear` (YaRN and an OpenAI-compatible API server are not yet implemented).
 
@@ -112,6 +112,8 @@ The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so 
 | `LZLLM_OFFLOAD_DUAL` | `1` | Dense models offloaded on two or more GPUs: offloaded layers take turns on the last two GPUs so both PCIe links stream at once; `0` runs them all on the last GPU. When unset, `lzllm tune` decides from the measured PCIe speed |
 | `LZLLM_HWPROFILE` | `1` | Set to `0` to ignore `~/.lzllm/hardware.json` from `lzllm tune` (GPUs in index order, no predictions) |
 | `LZLLM_EH_COMPACT` | `1` | Compression time: set to `0` to write `EH v2` lane lengths as `int16` (older layout, for A/B); both layouts load |
+| `LZLLM_NGRAM_REF` | `0` | Set to `1` when compressing Qwen4-MoE to reference the n-gram table (~41 GB) in the source checkpoint instead of copying it (the source must then be kept) |
+| `LZLLM_KQ_GROUPED` | `1` | Set to `0` to run GGUF k-quant MoE experts one by one in decode instead of one grouped GEMV |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
 
 ---
@@ -266,6 +268,7 @@ Even under default fused kernels, perplexity (PPL) and mean KL divergence stay o
 | Model (Config) | GPU | Format | Weights (GiB) | Load (s) | Decode (Tok/s) | Prefill (Tok/s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
 | **Llama-3.3-70B-Instruct** (80L, `ctx 4096`, all VRAM) | R9700 + RX 7900 XTX | `GGUF Q4_K_M` | 39.6 | 41 | **8.2** | 157 |
+| **Qwen4-35B-A3B** (40L MoE, `ctx 4096`, all VRAM) | R9700 | `GGUF Q4_K_M` | 19.9 | 42 | **13.8** | 59 |
 
 * Placement: 50 layers + embedding on R9700 (26.9 / 27.1 GiB), 30 layers + head on RX 7900 XTX (17.2 / 20.4 GiB); runs under `MemoryMax=18G`. Answers in Japanese and English and simple arithmetic (`17 × 23 = 391`) are correct; the TUI chats with it.
 * Prefill is the 734-token prompt (time to first token 4.7 s). Decode is a GEMV that unpacks the GGUF blocks in registers (~300–450 GB/s); prefill picks GEMV, a fused dequantize + `tl.dot` GEMM, or dequantize + BF16 GEMM per GPU, type, and M (`lzllm/kernels/kquant.py`, measured with `tests/bench_kquant.py`).
@@ -278,6 +281,7 @@ Even under default fused kernels, perplexity (PPL) and mean KL divergence stay o
 * [spec/SPEC_20_moe_compression.md](spec/SPEC_20_moe_compression.md) — Compact `EH v2` lane lengths & read-weighted `balanced` MoE compression
 * [spec/SPEC_22_dual_pcie_offload.md](spec/SPEC_22_dual_pcie_offload.md) — Dual-GPU parallel PCIe host offload for dense models
 * [spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md) — Direct GGUF k-quant execution
+* [spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md) — Qwen4-MoE GGUF import
 * [spec/SPEC_23_tui_logo.md](spec/SPEC_23_tui_logo.md) — TUI startup logo banner
 * [spec/SPEC_rust_frontend.md](spec/SPEC_rust_frontend.md) — Rust CLI / inline TUI & engine daemon design
 * [spec/SPEC_cuda_validation.md](spec/SPEC_cuda_validation.md) — NVIDIA CUDA validation notes

@@ -41,6 +41,9 @@ class _Reader:
 
     def tensor(self, name: str) -> torch.Tensor:
         meta = self.cm.manifest["tensors"][name]
+        if "ref" in meta:              # referenced in the source checkpoint (LZLLM_NGRAM_REF=1)
+            with safe_open(meta["ref"]["file"], framework="pt") as rf:
+                return rf.get_tensor(meta["ref"]["key"])
         f = self.h.get(meta["file"])
         if f is None:
             f = self.h[meta["file"]] = safe_open(str(self.cm.path / meta["file"]), framework="pt")

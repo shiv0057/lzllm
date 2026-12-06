@@ -112,6 +112,9 @@ class CompressedModel:
 
     def load_parts(self, name: str, device: str | torch.device = "cpu") -> dict[str, torch.Tensor]:
         meta = self.manifest["tensors"][name]
+        if "ref" in meta:              # referenced in the source checkpoint (LZLLM_NGRAM_REF=1)
+            with safe_open(meta["ref"]["file"], framework="pt", device=str(device)) as f:
+                return {"w": f.get_tensor(meta["ref"]["key"])}
         if self.manifest.get("gguf"):
             from .gguf import load_parts
             # .clone() first: the blocks are views of the .gguf mmap, and a direct .to(cuda) makes ROCm pin

@@ -33,10 +33,10 @@
 | 種別 | 対応アーキテクチャ | 実モデル検証済み |
 | :--- | :--- | :--- |
 | **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
-| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Mixtral | Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B) |
-| **GGUF**（llama.cpp、そのまま実行） | Llama 系 · `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`（`Q4_K_M`、`Q5_K_M`、`Q6_K`、`Q8_0` のファイル） | Llama-3.2-1B-Instruct `Q4_K_M`、Llama-3.3-70B-Instruct `Q4_K_M` |
+| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral | Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
+| **GGUF**（llama.cpp、そのまま実行） | Llama 系、Qwen4-MoE（`qwen4exp`） · `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`（`Q4_K_M`、`Q5_K_M`、`Q6_K`、`Q8_0` のファイル） | Llama-3.2-1B-Instruct `Q4_K_M`、Llama-3.3-70B-Instruct `Q4_K_M`、Qwen4-35B-A3B `Q4_K_M`（ggml-org） |
 
-> GGUF の重みはすでに（非可逆に）量子化されています。`lzllm import-gguf` はファイルをコピーせずに登録し、ブロックはそのまま（ゼロコピーで）ロードしてカーネルの中で展開します。無損失の保証（`export --check`、BF16 チェックポイントとのビット一致）は対象外です。`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では、同じ `.gguf` を読み込んだ `transformers` と隠れ状態・logits がビット単位で一致します（[spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)）。
+> GGUF の重みはすでに（非可逆に）量子化されています。`lzllm import-gguf` はファイルをコピーせずに登録し、ブロックはそのまま（ゼロコピーで）ロードしてカーネルの中で展開します。無損失の保証（`export --check`、BF16 チェックポイントとのビット一致）は対象外です。`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では、同じ `.gguf` を読み込んだ `transformers` と隠れ状態・logits がビット単位で一致します（[spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)）。Qwen4-MoE の GGUF（分割ファイルは 1 つ目を指定、`--hf Qwen/Qwen4-35B-A3B`）は取り込み時に HF の並びへ戻して書き出し（約 20 GiB、n-gram の表は `.gguf` から読む）、llama.cpp の変換を通した `tests/test_gguf_qwen4.py` で確認（[spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)）。
 >
 > Granite 3.x・SmolLM3・Mixtral・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3` および Gemma 3 の `linear` に対応しています（YaRN 等および API サーバーは未実装）。
 
@@ -112,6 +112,8 @@ cd rust && cargo build --release && cd ..
 | `LZLLM_OFFLOAD_DUAL` | `1` | dense モデルを 2 枚以上の GPU でオフロードするとき、ホストに置いた層を最後の 2 枚で交互に計算し、PCIe 2 本で同時に転送する。`0` にすると最後の GPU だけで計算する。設定しないときは、`lzllm tune` で測った PCIe の速さで決める |
 | `LZLLM_HWPROFILE` | `1` | `0` にすると `lzllm tune` の `~/.lzllm/hardware.json` を使わない（GPU は番号順、予測なし） |
 | `LZLLM_EH_COMPACT` | `1` | 圧縮時：`0` にすると `EH v2` のレーン長を `int16` で書く（以前のレイアウト、A/B 用）。どちらのレイアウトも読める |
+| `LZLLM_NGRAM_REF` | `0` | Qwen4-MoE の圧縮時に `1` にすると、n-gram の表（約 41 GB）をコピーせず元のチェックポイントを参照する（元のファイルを消せなくなる） |
+| `LZLLM_KQ_GROUPED` | `1` | `0` にすると GGUF の k-quant の MoE の experts を decode で 1 つずつ計算する（grouped GEMV を使わない） |
 | `LZLLM_KQ_MM` | `1` | `0` にすると GGUF の k-quant の融合 GEMM（prefill）を使わない（decode は GEMV、`LZLLM_FUSED_MAX_M` を超える M は伸長 + GEMM） |
 
 ---
@@ -266,6 +268,7 @@ R9700 + RX 7900 XTX での測定: GEMV の `ZN4-RS` は 599 / 712 GB/s、PCIe �
 | モデル（条件） | GPU | 形式 | 重み (GiB) | ロード (s) | Decode (Tok/s) | Prefill (Tok/s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
 | **Llama-3.3-70B-Instruct**（80層、`ctx 4096`、全層 VRAM） | R9700 + RX 7900 XTX | `GGUF Q4_K_M` | 39.6 | 41 | **8.2** | 157 |
+| **Qwen4-35B-A3B**（40層 MoE、`ctx 4096`、全層 VRAM） | R9700 | `GGUF Q4_K_M` | 19.9 | 42 | **13.8** | 59 |
 
 * 配置：R9700 に 50 層 + 埋め込み（26.9 / 27.1 GiB）、RX 7900 XTX に 30 層 + 出力層（17.2 / 20.4 GiB）。`MemoryMax=18G` の下で動作。日本語・英語の回答、簡単な計算（`17 × 23 = 391`）が正しく、TUI でもチャットできる。
 * Prefill は 734 トークンのプロンプト（最初のトークンまで 4.7 秒）。Decode は GGUF のブロックをレジスタ内で展開する GEMV（約 300〜450 GB/s）。Prefill は GPU・型・M ごとに、GEMV、展開 + `tl.dot` の融合 GEMM、展開 + BF16 GEMM を選ぶ（`lzllm/kernels/kquant.py`、`tests/bench_kquant.py` で測定）。
@@ -278,6 +281,7 @@ R9700 + RX 7900 XTX での測定: GEMV の `ZN4-RS` は 599 / 712 GB/s、PCIe �
 * [spec/SPEC_20_moe_compression.md](spec/SPEC_20_moe_compression.md) — `EH v2` レーン長圧縮および読む量で重み付けした `balanced` 圧縮仕様
 * [spec/SPEC_22_dual_pcie_offload.md](spec/SPEC_22_dual_pcie_offload.md) — dense モデルの 2 枚 GPU デュアル PCIe 並列オフロード仕様
 * [spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md) — GGUF k-quant モデルの直接実行仕様
+* [spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md) — Qwen4-MoE の GGUF の取り込み
 * [spec/SPEC_23_tui_logo.md](spec/SPEC_23_tui_logo.md) — TUI 起動時のロゴ表示仕様
 * [spec/SPEC_rust_frontend.md](spec/SPEC_rust_frontend.md) — Rust 製 CLI / インライン TUI とエンジンデーモンの設計仕様
 * [spec/SPEC_cuda_validation.md](spec/SPEC_cuda_validation.md) — NVIDIA CUDA 環境での検証記録

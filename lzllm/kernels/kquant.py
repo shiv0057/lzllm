@@ -136,12 +136,17 @@ def _deq(B, r, kb, RB, e, FMT: tl.constexpr, PERM: tl.constexpr):
 
 
 @triton.jit
-def _gemv_kernel(X, B, Y, N, NB, RB, sxm, BN: tl.constexpr, FMT: tl.constexpr, PERM: tl.constexpr):
+def _gemv_kernel(X, B, Y, N, NB, RB, sxm, GI, BN: tl.constexpr, FMT: tl.constexpr, PERM: tl.constexpr,
+                 GROUPED: tl.constexpr = False):
+    """GROUPED: B holds G matrices of N rows stacked along the rows; program column m computes
+    y[m] = x[m] @ W_{GI[m]}^T (sxm = 0: the same x for every m)."""
     pid = tl.program_id(0)
     m = tl.program_id(1)
     rows = pid * BN + tl.arange(0, BN)
     ok = rows < N
     r = tl.where(ok, rows, 0).to(tl.int64)[:, None]
+    if GROUPED:
+        r += tl.load(GI + m).to(tl.int64) * N
     e = tl.arange(0, 256)[None, :]
     acc = tl.zeros([BN], dtype=tl.float32)
     for kb in range(NB):
@@ -207,7 +212,7 @@ class KQuant:
         y = out if out is not None else torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
         bn, warps = GEMV.get(arch(x.device), (8, 4))
         with torch.cuda.device(x.device):
-            _gemv_kernel[(triton.cdiv(n, bn), m)](x, p["blk"], y, n, k // 256, self._rb(k), x.stride(0),
+            _gemv_kernel[(triton.cdiv(n, bn), m)](x, p["blk"], y, n, k // 256, self._rb(k), x.stride(0), y,
                                                   BN=bn, FMT=self.id, PERM=p.get("_perm", 0), num_warps=warps)
         return y
 
@@ -242,3 +247,30 @@ class KQuant:
 
 
 FORMATS = {f: KQuant(f) for f in FMT_ID}
+
+# ------------------------------------------------------------------ MoE: experts stacked (qwen35._stack_experts)
+GROUPED_ENABLED = os.environ.get("LZLLM_KQ_GROUPED", "1") != "0"
+
+
+def concat(parts: list[dict]) -> dict:
+    """Stack the blocks of G matrices of the same type / shape along the rows (exact, rows are independent)."""
+    if any(p.get("_perm") for p in parts):
+        raise ValueError("permuted Q / K rows cannot be stacked")
+    return {"blk": torch.cat([p["blk"] for p in parts]), "_fmt": parts[0]["_fmt"]}
+
+
+def grouped_gemv(x: torch.Tensor, p: dict, gi: torch.Tensor, n: int, k: int,
+                 out: torch.Tensor | None = None) -> torch.Tensor:
+    """y[j] = x[j or 0] @ W_{gi[j]}^T for the matrices stacked by concat(); one launch, no host sync.
+    Bit-identical to FORMATS[fmt].matmul(x[j], W_{gi[j]}) (same kernel, same accumulation order)."""
+    f = FORMATS[p["_fmt"]]
+    if x.dtype != torch.bfloat16:
+        x = x.to(torch.bfloat16)
+    x = x.contiguous()
+    g = gi.numel()
+    y = out if out is not None else torch.empty(g, n, dtype=torch.bfloat16, device=x.device)
+    bn, warps = GEMV.get(arch(x.device), (8, 4))
+    with torch.cuda.device(x.device):
+        _gemv_kernel[(triton.cdiv(n, bn), g)](x, p["blk"], y, n, k // 256, f._rb(k), 0 if x.shape[0] == 1 else k,
+                                              gi, BN=bn, FMT=f.id, PERM=0, GROUPED=True, num_warps=warps)
+    return y

@@ -31,30 +31,33 @@ w = {"qkv": lin(conv_dim, H), "z": lin(32 * 128, H), "b": lin(32, H), "a": lin(3
      "norm": (1 + 0.1 * torch.randn(128, device=dev)).to(bf)}
 layer = qwen35.Layer35.__new__(qwen35.Layer35)
 layer.cfg, layer.w = c, w
-st = [torch.zeros(conv_dim, 3, dtype=bf, device=dev), torch.zeros(32, 128, 128, device=dev)]
-layer.deltanet(torch.randn(64, H, device=dev).to(bf), st)
-ref_st = [st[0].clone(), st[1].clone()]
-worst_o = worst_s = 0.0
-conv_same = True
-eq = []
-for t in range(64):
-    x = torch.randn(1, H, device=dev).to(bf)
-    dn.ENABLED = False
-    yr = layer.deltanet(x, ref_st)
-    dn.ENABLED = True
-    yf = layer.deltanet(x, st)
-    worst_o = max(worst_o, ((yf.float() - yr.float()).abs().max() / yr.float().abs().max()).item())
-    worst_s = max(worst_s, ((st[1] - ref_st[1]).abs().max() / ref_st[1].abs().max()).item())
-    conv_same &= torch.equal(st[0], ref_st[0])
-    eq.append((yf == yr).float().mean().item())
 fails = []
 def check(ok, what):
     print(f"  {'ok  ' if ok else 'FAIL'} {what}")
     if not ok:
         fails.append(what)
-check(conv_same, "conv state identical to the reference at every step")
-check(worst_s < 1e-4, f"recurrent state: max rel difference {worst_s:.1e} over 64 steps (< 1e-4)")
-check(worst_o < 2e-2, f"output: max rel difference {worst_o:.1e} (< 2e-2: one bf16 ulp is 7.8e-3), "
-                      f"{sum(eq) / len(eq) * 100:.1f}% of the values bit-equal")
+for act in ("silu", "sigmoid"):          # output gate: Qwen3.5-MoE SiLU, Qwen4-MoE sigmoid (SPEC_30)
+    object.__setattr__(c, "gate_act", act)
+    print(f"gate {act}")
+    st = [torch.zeros(conv_dim, 3, dtype=bf, device=dev), torch.zeros(32, 128, 128, device=dev)]
+    layer.deltanet(torch.randn(64, H, device=dev).to(bf), st)
+    ref_st = [st[0].clone(), st[1].clone()]
+    worst_o = worst_s = 0.0
+    conv_same = True
+    eq = []
+    for t in range(64):
+        x = torch.randn(1, H, device=dev).to(bf)
+        dn.ENABLED = False
+        yr = layer.deltanet(x, ref_st)
+        dn.ENABLED = True
+        yf = layer.deltanet(x, st)
+        worst_o = max(worst_o, ((yf.float() - yr.float()).abs().max() / yr.float().abs().max()).item())
+        worst_s = max(worst_s, ((st[1] - ref_st[1]).abs().max() / ref_st[1].abs().max()).item())
+        conv_same &= torch.equal(st[0], ref_st[0])
+        eq.append((yf == yr).float().mean().item())
+    check(conv_same, "conv state identical to the reference at every step")
+    check(worst_s < 1e-4, f"recurrent state: max rel difference {worst_s:.1e} over 64 steps (< 1e-4)")
+    check(worst_o < 2e-2, f"output: max rel difference {worst_o:.1e} (< 2e-2: one bf16 ulp is 7.8e-3), "
+                          f"{sum(eq) / len(eq) * 100:.1f}% of the values bit-equal")
 print("-> all passed" if not fails else f"-> FAILED: {fails}")
 raise SystemExit(1 if fails else 0)

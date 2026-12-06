@@ -335,7 +335,8 @@ class Server:
 
     def op_import_gguf(self, req, emit, cancel, conn):
         from .gguf import import_gguf
-        out = import_gguf(Path(req["file"]).expanduser(), req["hf"], req.get("name"))
+        out = import_gguf(Path(req["file"]).expanduser(), req["hf"], req.get("name"),
+                          lambda i, n, msg: emit({"ev": "progress", "i": i, "n": n, "msg": msg}))
         return {"name": out.name, "path": str(out)}
 
     def _rm_plan(self, req):

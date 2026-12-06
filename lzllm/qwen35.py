@@ -31,7 +31,7 @@ from .engine import Engine, GenParams, GenStats, _bf16
 from .gpu import GPUInfo
 import os
 
-from .kernels import eh, ops, zn4
+from .kernels import eh, kquant, ops, zn4
 from .placement import WORKSPACE, Plan, head_decode_bytes
 from .qlinear import QLinear, Scratch, load_embedding
 from .kernels import deltanet as dn_kernel
@@ -40,8 +40,16 @@ from .store import CompressedModel
 ARCHS = {"Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"}
 
 
+QWEN4_ARCHS = {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"}    # lzllm/qwen4.py (SPEC_30)
+
+
 def is_qwen35(c: dict) -> bool:
-    return (c.get("architectures") or ["?"])[0] in ARCHS
+    """Qwen3.5-MoE, or Qwen4-MoE (same checkpoint layout, placement and engine with hooks: qwen4.py)."""
+    return (c.get("architectures") or ["?"])[0] in ARCHS | QWEN4_ARCHS
+
+
+def is_qwen4(c: dict) -> bool:
+    return (c.get("architectures") or ["?"])[0] in QWEN4_ARCHS
 
 
 def source_rename(name: str) -> str | None:
@@ -77,6 +85,7 @@ class Config35:
     vocab: int
     max_pos: int
     tie: bool
+    gate_act: str = "silu"      # DeltaNet output gate (Qwen4: config output_gate_type)
 
     @staticmethod
     def from_hf(c: dict) -> "Config35":
@@ -119,13 +128,14 @@ def zc_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     return (xf * (1.0 + w.float())).type_as(x)
 
 
-def gated_rms_norm(x: torch.Tensor, gate: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    """Qwen3_5MoeRMSNormGated (norm before gate)."""
+def gated_rms_norm(x: torch.Tensor, gate: torch.Tensor, w: torch.Tensor, eps: float, act: str = "silu") -> torch.Tensor:
+    """Qwen3_5MoeRMSNormGated (norm before gate); act "sigmoid" for Qwen4-MoE."""
     dt = x.dtype
     xf = x.float()
     xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
     h = w * xf.to(dt)
-    return (h * F.silu(gate.float())).to(dt)
+    g = torch.sigmoid(gate.float()) if act == "sigmoid" else F.silu(gate.float())
+    return (h * g).to(dt)
 
 
 def l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -292,7 +302,7 @@ class Layer35:
         else:
             out, st[1] = delta_rule_chunk(q, k, v, g, beta, st[1])
         out = out.transpose(0, 1).to(h.dtype)                  # [T, Hv, dv]
-        out = gated_rms_norm(out.reshape(-1, c.lv_dim), z.reshape(-1, c.lv_dim), w["norm"], c.eps)
+        out = gated_rms_norm(out.reshape(-1, c.lv_dim), z.reshape(-1, c.lv_dim), w["norm"], c.eps, c.gate_act)
         return w["out"](out.reshape(T, -1))
 
     # ---- MoE
@@ -390,9 +400,11 @@ def _sizes(cm: CompressedModel, cfg: Config35):
         pre = f"model.layers.{i}."
         ex = f"model.layers.{i}.mlp.experts."
         experts.append(sum(v["nbytes"] for k, v in t.items() if k.startswith(ex)))
-        dense.append(sum(v["nbytes"] for k, v in t.items() if k.startswith(pre)) - experts[-1])
+        dense.append(sum(v["nbytes"] for k, v in t.items() if k.startswith(pre) and ".ngram_embedding." not in k)
+                     - experts[-1])
     nb = lambda n: t[n]["nbytes"] if n in t else 0
-    return dense, experts, nb("model.embed_tokens.weight"), nb("model.norm.weight") + nb("lm_head.weight")
+    mixer = sum(v["nbytes"] for k, v in t.items() if k.startswith("model.hyper_connection_mixer."))
+    return dense, experts, nb("model.embed_tokens.weight"), nb("model.norm.weight") + nb("lm_head.weight") + mixer
 
 
 def scratch_numel(cm: CompressedModel) -> int:
@@ -407,7 +419,12 @@ STAGE_RESERVE = 256 << 20     # transient copies of host experts on the compute 
 def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload: bool = True, cfg=None) -> Plan:
     """Layer-wise placement for MoE models (Config35, or model.Config of Qwen3-MoE / Mixtral): a layer that
     does not fit keeps its dense part on the last GPU and its routed experts in pinned host memory."""
-    cfg = cfg or Config35.from_hf(cm.config)
+    if cfg is None:
+        if is_qwen4(cm.config):
+            from .qwen4 import Config4
+            cfg = Config4.from_hf(cm.config)
+        else:
+            cfg = Config35.from_hf(cm.config)
     dense, experts, embed, head = _sizes(cm, cfg)
     if not gpus:
         return Plan(ctx, [], [], "", "", None, fits=False, message="no GPU selected")
@@ -519,8 +536,17 @@ def _stack_experts(ex: list[tuple[QLinear, QLinear]], dev: str):
     `eh.concat`, exact) and move them to `dev`. Returns (module, gate_up parts, down parts) for the grouped
     decode GEMV and per-expert QLinears that are views into the stacked tensors (prefill, no extra memory)."""
     fmt = ex[0][0].fmt
-    mod = zn4 if fmt == "zn4" else eh
     stacked, views = [], []
+    if fmt in kquant.FMT_ID:                # GGUF k-quant blocks: plain row concatenation
+        for which in (0, 1):
+            qs = [pair[which] for pair in ex]
+            n, k = qs[0].n, qs[0].k
+            st = kquant.concat([{**q.parts, "_fmt": fmt} for q in qs])
+            st["blk"] = st["blk"].to(dev)
+            views.append([QLinear(fmt, (n, k), {"blk": st["blk"][e * n:(e + 1) * n]}) for e in range(len(qs))])
+            stacked.append(st)
+        return (kquant, *stacked), list(zip(*views))
+    mod = zn4 if fmt == "zn4" else eh
     for which in (0, 1):
         qs = [pair[which] for pair in ex]
         n, k = qs[0].n, qs[0].k
@@ -550,12 +576,29 @@ def _pin_into(qs: list[QLinear]) -> None:
 
 
 class Engine35(Engine):
-    """Engine for Qwen3.5-MoE (same public interface: prefill / step / generate_ids / reset)."""
+    """Engine for Qwen3.5-MoE (same public interface: prefill / step / generate_ids / reset).
+    Qwen4-MoE (qwen4.Engine4) overrides CFG / LAYER and the _extra / _new_state / _load_tail hooks."""
+
+    CFG = Config35
+    LAYER = Layer35
+
+    def _extra(self, i: int, pre: str, run: str, linear, raw) -> dict:
+        return {}
+
+    def _new_state(self, i: int, run: str):
+        if self.cfg.layer_types[i] == "full_attention":
+            shape = (self.cfg.kv_heads, self.plan.ctx, self.cfg.head_dim)
+            return (torch.zeros(shape, dtype=torch.bfloat16, device=run),
+                    torch.zeros(shape, dtype=torch.bfloat16, device=run))
+        return [None, None]
+
+    def _load_tail(self, linear, raw) -> None:
+        pass
 
     def __init__(self, cm: CompressedModel, plan: Plan, cb=None):
         gpu.init()
         self.cm, self.plan = cm, plan
-        self.cfg = cfg = Config35.from_hf(cm.config)
+        self.cfg = cfg = self.CFG.from_hf(cm.config)
         if not plan.fits:
             raise RuntimeError(plan.message)
         from transformers import AutoTokenizer
@@ -587,7 +630,7 @@ class Engine35(Engine):
                                     "cpu" if plan.embed == "host" else plan.embed)
         report("embeddings")
         self.head_dev = torch.device(plan.head)
-        self.final_norm = raw("model.norm.weight", plan.head)
+        self.final_norm = raw("model.norm.weight", plan.head) if "model.norm.weight" in T else None
         if "lm_head.weight" in T and not cfg.tie:
             self.lm_head = linear("lm_head.weight", plan.head)
         else:
@@ -601,9 +644,11 @@ class Engine35(Engine):
             run = plan.compute_host if host else dev
             w = {k: linear(pre + s + ".weight", run) for k, s in DENSE_LINEARS.items() if pre + s + ".weight" in T}
             w.update({k: raw(pre + s, run, k in KEEP_DTYPE) for k, s in DENSE_RAW.items() if pre + s in T})
+            w.update(self._extra(i, pre, run, linear, raw))
             names = [(expert_name(i, e, "gate_up_proj"), expert_name(i, e, "down_proj")) for e in range(cfg.experts)]
             fmts = {T[n]["fmt"] for pair in names for n in pair}
-            stack = GROUPED and not host and len(fmts) == 1 and fmts <= {"zn4", "eh"}
+            stack = GROUPED and not host and len(fmts) == 1 and (fmts <= {"zn4", "eh"} or (fmts <= set(kquant.FMT_ID)
+                                                                     and kquant.GROUPED_ENABLED))
             ex = [(linear(g, "cpu" if host or stack else run), linear(d, "cpu" if host or stack else run))
                   for g, d in names]
             stacked = None
@@ -611,17 +656,13 @@ class Engine35(Engine):
                 _pin_into([q for pair in ex for q in pair])
             elif stack:
                 stacked, ex = _stack_experts(ex, run)
-            self.layers.append(Layer35(cfg, i, w, ex, torch.device(run), host))
+            self.layers.append(self.LAYER(cfg, i, w, ex, torch.device(run), host))
             self.layers[-1].stacked = stacked
             self.layer_dev.append(torch.device(run))
-            if cfg.layer_types[i] == "full_attention":
-                shape = (cfg.kv_heads, plan.ctx, cfg.head_dim)
-                self.state.append((torch.zeros(shape, dtype=torch.bfloat16, device=run),
-                                   torch.zeros(shape, dtype=torch.bfloat16, device=run)))
-            else:
-                self.state.append([None, None])
+            self.state.append(self._new_state(i, run))
             files.close()
             report(f"layer {i} -> {dev}")
+        self._load_tail(linear, raw)
         self.ropes = {d: Rope35(cfg, plan.ctx, d) for d in set(self.layer_dev)}
         for d in set(self.layer_dev) | {self.head_dev}:
             Scratch.reserve(d, scratch_numel(cm))

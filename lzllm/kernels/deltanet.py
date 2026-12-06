@@ -76,14 +76,18 @@ def _step_kernel(QKV, CS, CW, CSN, A, B, ALOG, DTB, S, OUT,
 
 
 @triton.jit
-def _norm_kernel(O, Z, W, Y, eps, DV: tl.constexpr):
+def _norm_kernel(O, Z, W, Y, eps, DV: tl.constexpr, SIG: tl.constexpr):
     h = tl.program_id(0)
     r = tl.arange(0, DV)
     o = _bf16(tl.load(O + h * DV + r))
     xf = o * (1.0 / tl.sqrt(tl.sum(o * o, 0) / DV + eps))
     hw = _bf16(tl.load(W + r).to(tl.float32) * _bf16(xf))
     z = tl.load(Z + h * DV + r).to(tl.float32)
-    tl.store(Y + h * DV + r, (hw * (z / (1.0 + tl.exp(-z)))).to(tl.bfloat16))
+    if SIG:       # output_gate_type "sigmoid" (Qwen4-MoE)
+        act = 1.0 / (1.0 + tl.exp(-z))
+    else:         # SiLU (Qwen3.5-MoE)
+        act = z / (1.0 + tl.exp(-z))
+    tl.store(Y + h * DV + r, (hw * act).to(tl.bfloat16))
 
 
 def supported(c, h: torch.Tensor, conv_w: torch.Tensor) -> bool:
@@ -107,6 +111,7 @@ def step(c, w: dict, qkv: torch.Tensor, z: torch.Tensor, a: torch.Tensor, b: tor
                                      KD=c.lk_heads * DK, DK=DK, DV=DV, BV=bv, KC=c.conv_k,
                                      REP=Hv // c.lk_heads, num_warps=4)
         y = torch.empty(1, Hv * DV, dtype=torch.bfloat16, device=dev)
-        _norm_kernel[(Hv,)](o, z, w["norm"], y, c.eps, DV=DV, num_warps=2)
+        _norm_kernel[(Hv,)](o, z, w["norm"], y, c.eps, DV=DV, SIG=getattr(c, "gate_act", "silu") == "sigmoid",
+                            num_warps=2)
     st[0] = csn
     return y
