@@ -114,6 +114,7 @@ cd rust && cargo build --release && cd ..
 | `LZLLM_EH_COMPACT` | `1` | 圧縮時：`0` にすると `EH v2` のレーン長を `int16` で書く（以前のレイアウト、A/B 用）。どちらのレイアウトも読める |
 | `LZLLM_NGRAM_REF` | `0` | Qwen4-MoE の圧縮時に `1` にすると、n-gram の表（約 41 GB）をコピーせず元のチェックポイントを参照する（元のファイルを消せなくなる） |
 | `LZLLM_KQ_GROUPED` | `1` | `0` にすると GGUF の k-quant の MoE の experts を decode で 1 つずつ計算する（grouped GEMV を使わない） |
+| `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 の prefill の DeltaNet で、下三角の求解を逆行列（倍々法）で行う。`auto` は gfx12（R9700 など、rocBLAS の trsm が遅い）だけ、`0` で常に trsm、`1` で全 GPU（[spec](spec/SPEC_37_deltanet_inverse.md)） |
 | `LZLLM_KQ_MM` | `1` | `0` にすると GGUF の k-quant の融合 GEMM（prefill）を使わない（decode は GEMV、`LZLLM_FUSED_MAX_M` を超える M は伸長 + GEMM） |
 
 ---

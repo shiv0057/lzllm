@@ -114,6 +114,7 @@ The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so 
 | `LZLLM_EH_COMPACT` | `1` | Compression time: set to `0` to write `EH v2` lane lengths as `int16` (older layout, for A/B); both layouts load |
 | `LZLLM_NGRAM_REF` | `0` | Set to `1` when compressing Qwen4-MoE to reference the n-gram table (~41 GB) in the source checkpoint instead of copying it (the source must then be kept) |
 | `LZLLM_KQ_GROUPED` | `1` | Set to `0` to run GGUF k-quant MoE experts one by one in decode instead of one grouped GEMV |
+| `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 prefill: solve DeltaNet's triangular systems with a doubling inverse instead of trsm. `auto`: on gfx12 only (R9700, where rocBLAS trsm is slow), `0`: always trsm, `1`: on every GPU ([spec](spec/SPEC_37_deltanet_inverse.md)) |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
 
 ---

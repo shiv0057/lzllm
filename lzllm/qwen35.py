@@ -150,6 +150,41 @@ _HIP = None
 _TRSM = torch.linalg.solve_triangular     # the original, also when a caller (tests) wraps torch.linalg's
 
 
+# rocBLAS trsm on gfx12 (R9700, ROCm 7.2) takes ~80 ms for the [32, 7, 64, 64] chunk systems of a 400-token
+# prefill (0.3 ms on gfx1100): there, a = I + N is inverted by doubling, (I - N)(I + N^2)(I + N^4)..(I + N^32)
+# (N strictly lower, N^64 = 0), and multiplied (1.3 ms; rel. diff 3e-7). Off with LZLLM_FUSED_OPS=0 (the HF
+# parity path keeps HF's call) or LZLLM_DN_INV=0; LZLLM_DN_INV=1 uses it on every GPU. SPEC_37.
+_DN_INV = os.environ.get("LZLLM_DN_INV", "auto")
+_inv_arch: dict = {}
+
+
+def _use_inverse(x: torch.Tensor) -> bool:
+    from .engine import FUSED_OPS
+    if _DN_INV == "0" or not FUSED_OPS or not x.is_cuda or not torch.version.hip and _DN_INV != "1":
+        return False
+    if _DN_INV == "1":
+        return True
+    i = x.device.index if x.device.index is not None else torch.cuda.current_device()
+    if i not in _inv_arch:
+        _inv_arch[i] = torch.cuda.get_device_properties(i).gcnArchName.startswith("gfx12")
+    return _inv_arch[i]
+
+
+def _unit_lower_inverse(a: torch.Tensor) -> torch.Tensor:
+    """(I + tril(a, -1))^-1 for a [..., c, c] (c a power of two), by doubling: as solve_triangular with
+    unitriangular=True, the diagonal and upper part of a are not read."""
+    c = a.shape[-1]
+    eye = torch.eye(c, dtype=a.dtype, device=a.device)
+    q = -a.tril(-1)                   # -N
+    r = eye + q                       # I - N
+    p = 2
+    while p < c:
+        q = q @ q                     # (-N)^p
+        r = r + r @ q
+        p *= 2
+    return r
+
+
 def _solve_unit_lower(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """torch.linalg.solve_triangular(a, b, lower, unit diagonal), the call HF makes.
 
@@ -159,6 +194,8 @@ def _solve_unit_lower(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     available"). Clear exactly that code right here; any other error is left for PyTorch to report.
     Reproducer: tests/repro_rocm_trsm_mixed_arch.py."""
     global _HIP
+    if _use_inverse(a) and a.shape[-1] & (a.shape[-1] - 1) == 0:
+        return _unit_lower_inverse(a) @ b
     out = _TRSM(a, b, upper=False, unitriangular=True)
     if torch.version.hip and a.is_cuda:
         if _HIP is None:
