@@ -39,6 +39,7 @@ GEMMA3 = dict(sliding_window=16, query_pre_attn_scalar=64, final_logit_softcappi
                                "sliding_attention": {"rope_type": "default", "rope_theta": 1e4}})
 GEMMA3_VISION = dict(hidden_size=64, intermediate_size=128, num_hidden_layers=1, num_attention_heads=2,
                      image_size=56, patch_size=14)
+YARN = {"rope_type": "yarn", "rope_theta": 1e6, "factor": 4.0, "original_max_position_embeddings": 32}
 ARCHS = {
     "llama": ("LlamaConfig", "LlamaForCausalLM", {}),
     "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", {}),
@@ -48,6 +49,14 @@ ARCHS = {
     "olmo2": ("Olmo2Config", "Olmo2ForCausalLM", {}),
     "qwen3_moe": ("Qwen3MoeConfig", "Qwen3MoeForCausalLM",
                   dict(num_experts=16, num_experts_per_tok=4, moe_intermediate_size=256, norm_topk_prob=True)),
+    # YaRN (spec/SPEC_33_yarn_rope.md): factor 4 over an original 32-token window, so the ramp mixes interpolated
+    # and extrapolated frequencies; qwen3_yarn_ms adds attention_factor via mscale / mscale_all_dim
+    "llama_yarn": ("LlamaConfig", "LlamaForCausalLM", dict(rope_parameters=YARN)),
+    "qwen3_yarn": ("Qwen3Config", "Qwen3ForCausalLM", dict(rope_parameters=YARN)),
+    "qwen3_yarn_ms": ("Qwen3Config", "Qwen3ForCausalLM", dict(rope_parameters={**YARN, "mscale": 0.707, "mscale_all_dim": 1.0})),
+    "qwen3_moe_yarn": ("Qwen3MoeConfig", "Qwen3MoeForCausalLM",
+                       dict(num_experts=16, num_experts_per_tok=4, moe_intermediate_size=256, norm_topk_prob=True,
+                            rope_parameters=YARN)),
     "mixtral": ("MixtralConfig", "MixtralForCausalLM", dict(num_local_experts=8, num_experts_per_tok=2)),
     "gemma3": ("Gemma3TextConfig", "Gemma3ForCausalLM", GEMMA3),        # 40 tokens > window 16: masks exercised
     "gemma3_mm": (lambda **kw: tf.Gemma3Config(text_config=kw, vision_config=GEMMA3_VISION, mm_tokens_per_image=4),

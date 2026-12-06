@@ -191,12 +191,58 @@ def logits_out(cfg: "Config", logits: torch.Tensor) -> torch.Tensor:
     return logits / cfg.logits_div if cfg.logits_div is not None else logits
 
 
+def yarn(base: float, dim: int, rs: dict, max_pos: int) -> tuple[torch.Tensor, float]:
+    """transformers' _compute_yarn_parameters (fp32 on the CPU): (inv_freq [dim/2], attention factor applied to
+    cos / sin). spec/SPEC_33_yarn_rope.md."""
+    factor = rs.get("factor")
+    old = rs["original_max_position_embeddings"]
+    if factor is None:
+        factor = max_pos / old
+
+    def get_mscale(scale, m=1):
+        return 1.0 if scale <= 1 else 0.1 * m * math.log(scale) + 1.0
+
+    af = rs.get("attention_factor")
+    if af is None:
+        ms, msa = rs.get("mscale"), rs.get("mscale_all_dim")
+        af = float(get_mscale(factor, ms) / get_mscale(factor, msa)) if ms and msa else get_mscale(factor)
+    beta_fast, beta_slow = rs.get("beta_fast") or 32, rs.get("beta_slow") or 1
+
+    def corr(rot):
+        return (dim * math.log(old / (rot * 2 * math.pi))) / (2 * math.log(base))
+
+    lo, hi = corr(beta_fast), corr(beta_slow)
+    if rs.get("truncate", True):
+        lo, hi = math.floor(lo), math.ceil(hi)
+    lo, hi = max(lo, 0), min(hi, dim - 1)
+    if lo == hi:
+        hi += 0.001
+    ramp = torch.clamp((torch.arange(dim // 2, dtype=torch.float32) - lo) / (hi - lo), 0, 1)
+    pos_freqs = base ** (torch.arange(0, dim, 2).to(dtype=torch.float) / dim)
+    extra, inter = 1.0 / pos_freqs, 1.0 / (factor * pos_freqs)
+    ef = 1 - ramp
+    return inter * (1 - ef) + extra * ef, af
+
+
+def rope_type(rs: dict | None) -> str:
+    return (rs or {}).get("rope_type", (rs or {}).get("type", "default")) or "default"
+
+
+def attention_factor(cfg: Config) -> float:
+    """Factor on cos / sin (YaRN; 1 otherwise)."""
+    if rope_type(cfg.rope_scaling) != "yarn":
+        return 1.0
+    return yarn(cfg.rope_theta, cfg.head_dim, cfg.rope_scaling, cfg.max_pos)[1]
+
+
 def inv_freq(cfg: Config) -> torch.Tensor:
     """transformers' computation exactly (fp32 on the CPU, llama3 scaling in fp32): a float64 version differs
     in the last bit of about a third of the entries, which the bf16 tables mostly hide but OLMo-2's fp32 ones
     do not (2026-12-02, OLMo-2-1B: hidden states differed from layer 0 on an 800-token prompt)."""
     f = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.int64).float() / cfg.head_dim))
     rs = cfg.rope_scaling
+    if rope_type(rs) == "yarn":
+        return yarn(cfg.rope_theta, cfg.head_dim, rs, cfg.max_pos)[0]
     if rs and rs.get("rope_type", rs.get("type")) == "llama3":
         factor, lo, hi = rs["factor"], rs.get("low_freq_factor", 1.0), rs.get("high_freq_factor", 4.0)
         old = rs.get("original_max_position_embeddings", 8192)
@@ -222,13 +268,15 @@ class Rope:
         t = torch.arange(max_ctx, dtype=torch.float32, device=device)
         fr = t[:, None] * inv_freq(cfg).to(device)[None, :]
         emb = torch.cat([fr, fr], -1)
-        self.cos = emb.cos().to(torch.bfloat16)
-        self.sin = emb.sin().to(torch.bfloat16)
+        af = attention_factor(cfg)          # YaRN: HF multiplies cos / sin before the cast
+        c_, s_ = (emb.cos(), emb.sin()) if af == 1.0 else (emb.cos() * af, emb.sin() * af)
+        self.cos = c_.to(torch.bfloat16)
+        self.sin = s_.to(torch.bfloat16)
         self.f32 = cfg.olmo2
         if self.f32:    # OLMo-2: cos / sin stay fp32 (computed on the GPU, as HF does) and q, k rotate in fp32
             fr = torch.arange(max_ctx, dtype=torch.float32, device=device)[:, None] * inv_freq(cfg).to(device)[None, :]
             emb = torch.cat([fr, fr], -1)
-            self.cos32, self.sin32 = emb.cos(), emb.sin()
+            self.cos32, self.sin32 = (emb.cos(), emb.sin()) if af == 1.0 else (emb.cos() * af, emb.sin() * af)
 
     def _gemma3(self, cfg: Config, max_ctx: int, device) -> None:
         """Global and sliding-window tables, computed on the GPU from HF's fp32 inv_freq, as HF does."""

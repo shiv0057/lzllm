@@ -125,7 +125,7 @@ class GGUF:
 
 
 # ---------------------------------------------------------------------- names
-_LAYER = {"attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
+_LAYER = {"attn_q_norm": "self_attn.q_norm", "attn_k_norm": "self_attn.k_norm", "attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
           "attn_output": "self_attn.o_proj", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.up_proj",
           "ffn_down": "mlp.down_proj", "attn_norm": "input_layernorm", "ffn_norm": "post_attention_layernorm"}
 _TOP = {"token_embd": "model.embed_tokens", "output_norm": "model.norm", "output": "lm_head"}
@@ -259,6 +259,55 @@ def _import_qwen4(file: Path, hf: str | Path, name: str | None, cb=None) -> Path
     return out
 
 
+HF_ARCH = {"llama": ("LlamaForCausalLM", "MistralForCausalLM"), "qwen2": ("Qwen2ForCausalLM",),
+           "qwen3": ("Qwen3ForCausalLM",), "qwen3moe": ("Qwen3MoeForCausalLM",)}
+
+
+def _import_moe(file: Path, hf: str | Path, name: str | None, cb=None) -> Path:
+    """Qwen3-MoE: weights re-laid out to HF names (gguf_qwen4.import_moe, SPEC_34)."""
+    import shutil
+    from .gguf_qwen4 import import_moe
+    from .store import META_FILES, models_dir
+    src = _hf_files(hf, ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
+                         "special_tokens_map.json"])
+    cfg = json.loads((src / "config.json").read_text())
+    if (cfg.get("architectures") or [""])[0] not in HF_ARCH["qwen3moe"]:
+        raise ValueError(f"config.json architecture {cfg.get('architectures')} does not match a qwen3moe GGUF")
+    g = GGUF(file)
+    bad = _check_config(g, {k: v for k, v in cfg.items() if k != "intermediate_size"})
+    ne = cfg.get("num_experts") or cfg.get("num_local_experts")
+    if g.meta.get("qwen3moe.expert_count") not in (None, ne):
+        bad.append(f"expert_count: gguf {g.meta.get('qwen3moe.expert_count')} vs config.json {ne}")
+    g.close()
+    if bad:
+        raise ValueError("config.json does not match the GGUF file: " + "; ".join(bad))
+    name = name or file.name.split("-0000")[0].removesuffix(".gguf")
+    out = models_dir() / name
+    if out.exists() and any(out.iterdir()):
+        raise ValueError(f"{out} exists (lzllm rm {name} first)")
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        man = import_moe(file, cfg, out, cb)
+        for f in META_FILES:
+            if (src / f).exists() and f != "config.json":
+                shutil.copy2(src / f, out / f)
+        if "lm_head.weight" in man["tensors"]:
+            cfg["tie_word_embeddings"] = False
+        (out / "config.json").write_text(json.dumps(cfg, indent=1))
+        count: dict = {}
+        for t in man["tensors"].values():
+            count[t["fmt"]] = count.get(t["fmt"], 0) + 1
+        man.update({"format_version": 1, "source": str(hf), "policy": "gguf", "gguf_arch": "qwen3moe",
+                    "stats": {"count": count, "ratio": 0,
+                              "gguf_bytes": sum(Path(f).stat().st_size for f in man["gguf_files"]),
+                              "stored_bytes": sum(t["nbytes"] for t in man["tensors"].values())}})
+        (out / "manifest.json").write_text(json.dumps(man, indent=1))
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+    return out
+
+
 def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=None) -> Path:
     """Write ~/.lzllm/models/<name>/ for a GGUF file. hf: a directory or an HF repo id with config.json and the
     tokenizer of the same model (GGUF's own tokenizer metadata is not used)."""
@@ -270,8 +319,11 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=No
     if arch == "qwen4exp":
         g.close()
         return _import_qwen4(file, hf, name, cb)
-    if arch != "llama":
-        raise ValueError(f"GGUF architecture {arch!r} not supported ('llama', 'qwen4exp')")
+    if arch == "qwen3moe":
+        g.close()
+        return _import_moe(file, hf, name, cb)
+    if arch not in HF_ARCH:
+        raise ValueError(f"GGUF architecture {arch!r} not supported ({', '.join([*HF_ARCH, 'qwen4exp'])})")
     files = ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
              "special_tokens_map.json"]
     src = Path(hf).expanduser()
@@ -287,8 +339,8 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=No
                     raise
         src = tmp
     cfg = json.loads((src / "config.json").read_text())
-    if cfg.get("architectures", [""])[0] not in ("LlamaForCausalLM", "MistralForCausalLM"):
-        raise ValueError(f"config.json architecture {cfg.get('architectures')} does not match a llama GGUF")
+    if cfg.get("architectures", [""])[0] not in HF_ARCH[arch]:
+        raise ValueError(f"config.json architecture {cfg.get('architectures')} does not match a {arch} GGUF")
     bad = _check_config(g, cfg)
     if bad:
         raise ValueError("config.json does not match the GGUF file: " + "; ".join(bad))
@@ -302,7 +354,7 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=No
         if tn not in ("f32", "f16", "bf16") and tn not in KQUANT:
             raise ValueError(f"{gn}: GGUF type {tn} not supported")
         fmt = {"f32": "raw", "f16": "raw", "bf16": "raw"}.get(tn, tn)
-        perm = heads if hn.endswith("q_proj.weight") else kvh if hn.endswith("k_proj.weight") else 0
+        perm = 0 if arch != "llama" else heads if hn.endswith("q_proj.weight") else kvh if hn.endswith("k_proj.weight") else 0
         tensors[hn] = {"fmt": fmt, "shape": list(ti.shape), "gguf": gn, "gguf_type": tn, "permute": perm,
                        "nbytes": part_bytes(ti)}
         count[tn] = count.get(tn, 0) + 1

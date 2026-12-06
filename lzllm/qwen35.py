@@ -86,13 +86,14 @@ class Config35:
     max_pos: int
     tie: bool
     gate_act: str = "silu"      # DeltaNet output gate (Qwen4: config output_gate_type)
+    rope_scaling: dict | None = None    # YaRN (spec/SPEC_33_yarn_rope.md); None: default RoPE
 
     @staticmethod
     def from_hf(c: dict) -> "Config35":
         arch = (c.get("architectures") or ["?"])[0]
         t = c.get("text_config", c)
         rp = t.get("rope_parameters") or {}
-        if rp.get("rope_type", "default") != "default":
+        if rp.get("rope_type", "default") not in ("default", "yarn"):
             raise ValueError(f"rope type {rp.get('rope_type')} not supported yet")
         hd = t.get("head_dim") or t["hidden_size"] // t["num_attention_heads"]
         prf = rp.get("partial_rotary_factor", t.get("partial_rotary_factor", 1.0))
@@ -108,6 +109,7 @@ class Config35:
                         moe_inter=t["moe_intermediate_size"], shared_inter=t["shared_expert_intermediate_size"],
                         eps=t.get("rms_norm_eps", 1e-6), vocab=t["vocab_size"],
                         max_pos=t.get("max_position_embeddings", 32768),
+                        rope_scaling=rp if rp.get("rope_type") == "yarn" else None,
                         tie=bool(c.get("tie_word_embeddings", t.get("tie_word_embeddings", False))))
 
     @property
@@ -218,10 +220,18 @@ class Rope35:
 
     def __init__(self, cfg: Config35, max_ctx: int, device):
         # inv_freq on the CPU, the table on the GPU: exactly how HF computes it (CPU and GPU cos/sin differ in the last bit)
-        inv = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.rot_dim, 2, dtype=torch.float) / cfg.rot_dim))
+        af = 1.0
+        if cfg.rope_scaling is not None:        # YaRN
+            from .model import yarn
+            inv, af = yarn(cfg.rope_theta, cfg.rot_dim, cfg.rope_scaling, cfg.max_pos)
+        else:
+            inv = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.rot_dim, 2, dtype=torch.float) / cfg.rot_dim))
         fr = torch.arange(max_ctx, dtype=torch.float, device=device)[:, None] * inv.to(device)[None, :]
-        self.cos = torch.cat([fr.cos(), fr.cos()], -1).to(torch.bfloat16)
-        self.sin = torch.cat([fr.sin(), fr.sin()], -1).to(torch.bfloat16)
+        c_, s_ = torch.cat([fr.cos(), fr.cos()], -1), torch.cat([fr.sin(), fr.sin()], -1)
+        if af != 1.0:
+            c_, s_ = c_ * af, s_ * af
+        self.cos = c_.to(torch.bfloat16)
+        self.sin = s_.to(torch.bfloat16)
         self.rd = cfg.rot_dim
 
     def apply(self, x: torch.Tensor, pos0: int) -> torch.Tensor:

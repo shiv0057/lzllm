@@ -279,3 +279,52 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
     T.close()
     report("done")
     return {"tensors": w.tensors, "ple_gguf": ple, "gguf_files": [str(f) for f in files]}
+
+
+# ---------------------------------------------------------------------- Qwen3-MoE (spec/SPEC_34_gguf_qwen3.md)
+_MOE_LAYER = {"attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
+              "attn_output": "self_attn.o_proj", "attn_q_norm": "self_attn.q_norm", "attn_k_norm": "self_attn.k_norm",
+              "attn_norm": "input_layernorm", "ffn_norm": "post_attention_layernorm", "ffn_gate_inp": "mlp.gate"}
+_MOE_TOP = {"token_embd.weight": "model.embed_tokens.weight", "output_norm.weight": "model.norm.weight",
+            "output.weight": "lm_head.weight"}
+
+
+def import_moe(first: Path, cfg: dict, out: Path, cb=None) -> dict:
+    """Write the weights of a qwen3moe GGUF to `out` with HF names; experts split per expert, gate | up rows
+    concatenated into gate_up_proj. Blocks are kept as they are (no re-quantization)."""
+    files = split_files(first)
+    T = _Tensors(files)
+    L, E = cfg["num_hidden_layers"], cfg.get("num_experts") or cfg.get("num_local_experts")
+    w = _Writer(out)
+    done = set()
+
+    def put(gn: str, hn: str) -> None:
+        tn, a = T.array(gn)
+        w.add(hn, tn, a, list(T.t[gn][1].shape), "bf16" if tn in ("f32", "f16") else None)
+        done.add(gn)
+
+    for gn, hn in _MOE_TOP.items():
+        if T.has(gn):
+            put(gn, hn)
+    for i in range(L):
+        b, p = f"blk.{i}.", f"model.layers.{i}."
+        for g, h in _MOE_LAYER.items():
+            for suf in ("weight", "bias"):
+                if T.has(f"{b}{g}.{suf}"):
+                    put(f"{b}{g}.{suf}", f"{p}{h}.{suf}")
+        tg, ag = T.array(b + "ffn_gate_exps.weight")
+        tu, au = T.array(b + "ffn_up_exps.weight")
+        td, ad = T.array(b + "ffn_down_exps.weight")
+        sg, sd = T.t[b + "ffn_gate_exps.weight"][1].shape, T.t[b + "ffn_down_exps.weight"][1].shape
+        if tg != tu:
+            raise ValueError(f"layer {i}: expert gate / up in different types ({tg}, {tu})")
+        for e in range(E):
+            w.add(f"{p}mlp.experts.{e}.gate_up_proj.weight", tg, np.concatenate([ag[e], au[e]]), [2 * sg[1], sg[2]],
+                  "bf16" if tg in ("f32", "f16") else None)
+            w.add(f"{p}mlp.experts.{e}.down_proj.weight", td, ad[e], [sd[1], sd[2]], "bf16" if td in ("f32", "f16") else None)
+        done |= {b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight", b + "ffn_down_exps.weight"}
+        if cb: cb(i + 1, L, f"layer {i}")
+    w.flush()
+    skipped = sorted(set(T.t) - done)
+    T.close()
+    return {"tensors": w.tensors, "gguf_files": [str(f) for f in files], "skipped": skipped}

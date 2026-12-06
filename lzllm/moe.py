@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from . import gpu
+from .kernels import kquant
 from .engine import Engine, _bf16
 from .model import LAYER_KEYS, MOE, NORM_KEYS, Config, Layer, Rope, rms_norm
 from .placement import Plan
@@ -109,7 +110,8 @@ class EngineMoE(Engine):
             w["router"] = raw(pre + "mlp.gate.weight", run)
             names = [(expert_name(i, e, "gate_up_proj"), expert_name(i, e, "down_proj")) for e in range(cfg.experts)]
             fmts = {T[n]["fmt"] for pair in names for n in pair}
-            stack = GROUPED and not host and len(fmts) == 1 and fmts <= {"zn4", "eh"}
+            stack = GROUPED and not host and len(fmts) == 1 and (fmts <= {"zn4", "eh"} or (fmts <= set(kquant.FMT_ID)
+                                                                     and kquant.GROUPED_ENABLED))
             ex = [(linear(g[:-7], "cpu" if host or stack else run), linear(d[:-7], "cpu" if host or stack else run))
                   for g, d in names]
             stacked = None

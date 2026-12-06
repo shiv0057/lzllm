@@ -34,11 +34,11 @@
 | :--- | :--- | :--- |
 | **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
 | **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral | Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
-| **GGUF**（llama.cpp、そのまま実行） | Llama 系、Qwen4-MoE（`qwen4exp`） · `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`（`Q4_K_M`、`Q5_K_M`、`Q6_K`、`Q8_0` のファイル） | Llama-3.2-1B-Instruct `Q4_K_M`、Llama-3.3-70B-Instruct `Q4_K_M`、Qwen4-35B-A3B `Q4_K_M`（ggml-org） |
+| **GGUF**（llama.cpp、そのまま実行） | Llama 系、Qwen2 / Qwen3 / Qwen3-MoE（[spec](spec/SPEC_34_gguf_qwen3.md)）、Qwen4-MoE（`qwen4exp`） · `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`（`Q4_K_M`、`Q5_K_M`、`Q6_K`、`Q8_0` のファイル） | Llama-3.2-1B-Instruct `Q4_K_M`、Llama-3.3-70B-Instruct `Q4_K_M`、Qwen4-35B-A3B `Q4_K_M`（ggml-org） |
 
 > GGUF の重みはすでに（非可逆に）量子化されています。`lzllm import-gguf` はファイルをコピーせずに登録し、ブロックはそのまま（ゼロコピーで）ロードしてカーネルの中で展開します。無損失の保証（`export --check`、BF16 チェックポイントとのビット一致）は対象外です。`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では、同じ `.gguf` を読み込んだ `transformers` と隠れ状態・logits がビット単位で一致します（[spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)）。Qwen4-MoE の GGUF（分割ファイルは 1 つ目を指定、`--hf Qwen/Qwen4-35B-A3B`）は取り込み時に HF の並びへ戻して書き出し（約 20 GiB、n-gram の表は `.gguf` から読む）、llama.cpp の変換を通した `tests/test_gguf_qwen4.py` で確認（[spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)）。
 >
-> Granite 3.x・SmolLM3・Mixtral・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3` および Gemma 3 の `linear` に対応しています（YaRN 等および API サーバーは未実装）。
+> Granite 3.x・SmolLM3・Mixtral・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3`、`yarn`（[spec](spec/SPEC_33_yarn_rope.md)）、Gemma 3 の `linear` に対応しています。OpenAI 互換 API は `lzllm api` と TUI で使えます。
 
 ---
 
