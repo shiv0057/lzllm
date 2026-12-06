@@ -17,7 +17,7 @@ from .qlinear import QLinear
 PLAIN = {"Qwen2ForCausalLM", "Qwen3ForCausalLM", "LlamaForCausalLM", "MistralForCausalLM"}
 VARIANTS = {"GraniteForCausalLM", "SmolLM3ForCausalLM", "Olmo2ForCausalLM",
             "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration"}     # Gemma 3: text model only
-MOE = {"Qwen3MoeForCausalLM", "MixtralForCausalLM"}        # attention as Qwen3 / Llama, routed experts (lzllm.moe)
+MOE = {"Qwen3MoeForCausalLM", "MixtralForCausalLM", "GptOssForCausalLM"}        # attention as Qwen3 / Llama, routed experts (lzllm.moe)
 SUPPORTED = PLAIN | VARIANTS | MOE
 
 
@@ -56,6 +56,11 @@ class Config:
     windows: list[int | None] | None = None     # sliding window of layer i (None: global attention)
     rope_local_theta: float | None = None
     softcap: float | None = None
+    # gpt-oss (spec/SPEC_38_gpt_oss.md): attention sinks, q/k/v/o and expert biases, sliding / full layers
+    # (windows), router softmax over the top-k logits, clamped SwiGLU (up + 1) * gate * sigmoid(alpha * gate)
+    gptoss: bool = False
+    swiglu_alpha: float = 1.702
+    swiglu_limit: float = 7.0
 
     def act(self, x: torch.Tensor) -> torch.Tensor:
         return F.gelu(x, approximate="tanh") if self.gemma3 else F.silu(x)
@@ -98,6 +103,12 @@ class Config:
             extra = _gemma3(c)
             if arch == "Gemma3ForConditionalGeneration":    # HF applies final_logit_softcapping only in the
                 extra["softcap"] = None                     # text-only class (real configs: null anyway)
+        elif arch == "GptOssForCausalLM":
+            n = c["num_hidden_layers"]
+            lt = c.get("layer_types") or ["sliding_attention" if (i + 1) % 2 else "full_attention" for i in range(n)]
+            extra = dict(experts=c["num_local_experts"], top_k=c["num_experts_per_tok"], gptoss=True,
+                         windows=[c["sliding_window"] if t == "sliding_attention" else None for t in lt],
+                         swiglu_alpha=float(c.get("swiglu_alpha", 1.702)), swiglu_limit=float(c.get("swiglu_limit", 7.0)))
         elif arch == "MixtralForCausalLM":
             extra = dict(experts=c["num_local_experts"], top_k=c["num_experts_per_tok"], route_f32=True)
         extra.setdefault("inter", c["intermediate_size"])
@@ -329,6 +340,8 @@ class Layer:
             return self.forward_fused(x, pos0, kv, rope, w)
         if c.gemma3:
             return self.forward_gemma3(x, pos0, kv, rope, w)
+        if c.gptoss:
+            return self.forward_gptoss(x, pos0, kv, rope, w)
         T = x.shape[0]
         h = x if c.olmo2 else rms_norm(x, w["in_norm"], c.eps)
         q, k, v = w["q"](h), w["k"](h), w["v"](h)
@@ -409,6 +422,39 @@ class Layer:
         h = gemma_norm(x, w["pre_ff_norm"], c.eps)
         m = w["down"](F.gelu(w["gate"](h), approximate="tanh") * w["up"](h))
         return x + gemma_norm(m, w["post_ff_norm"], c.eps)
+
+    def forward_gptoss(self, x, pos0, kv, rope, w):
+        """gpt-oss: HF's eager attention with sinks (the only attention HF has for it: QK^T * scale + mask, the
+        per-head sink logit appended, max subtracted, softmax in BF16, sink column dropped, times V)."""
+        c = self.cfg
+        T = x.shape[0]
+        h = rms_norm_f32w(x, w["in_norm"], c.eps)          # weight applied in fp32 (GptOssRMSNorm)
+        q = w["q"](h).view(T, c.heads, c.head_dim).transpose(0, 1)
+        k = w["k"](h).view(T, c.kv_heads, c.head_dim).transpose(0, 1)
+        v = w["v"](h).view(T, c.kv_heads, c.head_dim).transpose(0, 1)
+        q, k = rope.apply(q, pos0), rope.apply(k, pos0)
+        kc, vc = kv
+        kc[:, pos0: pos0 + T] = k
+        vc[:, pos0: pos0 + T] = v
+        L = pos0 + T
+        W = self.window
+        j0 = max(0, pos0 - W + 1) if W is not None else 0      # keys no query of this step can see are skipped
+        rep = c.heads // c.kv_heads
+        kk = kc[:, j0:L].repeat_interleave(rep, 0)
+        vv = vc[:, j0:L].repeat_interleave(rep, 0)
+        a = torch.matmul(q, kk.transpose(1, 2)) * (c.attn_scale or c.head_dim ** -0.5)     # [H, T, L - j0]
+        if T > 1 or W is not None:
+            i = torch.arange(T, device=x.device)[:, None] + pos0
+            j = torch.arange(j0, L, device=x.device)[None, :]
+            m = (j <= i) & (j > i - W) if W is not None else j <= i
+            a = a + torch.zeros(m.shape, dtype=a.dtype, device=a.device).masked_fill(~m, torch.finfo(a.dtype).min)
+        a = torch.cat([a, w["sinks"].reshape(-1, 1, 1).expand(-1, T, 1).to(a.dtype)], -1)
+        a = a - a.max(-1, keepdim=True).values
+        p = F.softmax(a, dim=-1, dtype=a.dtype)[..., :-1]
+        o = torch.matmul(p, vv).transpose(0, 1).reshape(T, c.heads * c.head_dim)
+        x = x + w["o"](o)
+        h = rms_norm_f32w(x, w["post_norm"], c.eps)
+        return x + self.mlp(h, w)
 
     def forward_fused(self, x, pos0, kv, rope, w):
         """Same math as forward() with merged q|k|v and gate|up and fused elementwise kernels."""

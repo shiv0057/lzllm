@@ -11,6 +11,8 @@ model loads by copying file bytes to the GPU; the kernels unpack the blocks (spe
   q3_k   110 B / 256: hmask[32], qs[64] (2 low bits), scales[12] (16 x 6-bit, offset 32), d f16
   iq4_xs 136 B / 256: d f16, scales_h u16, scales_l[4] (8 x 6-bit, offset 32), qs[128] (4-bit indices into
                       the IQ4_NL table)
+  mxfp4   17 B /  32: e8m0 scale, qs[16] (FP4 E2M1; element 2i in the low nibble, 2i+1 in the high one: the
+                      order of HF gpt-oss checkpoints, spec/SPEC_38_gpt_oss.md)
 
 Element e (0..255) of a 256-step, as ggml's dequantize_row_*:
   q4_k / q5_k  j = e/32, c = e/64, l = e%32: q = nibble (j%2) of qs[32c + l] (+ 16 * bit j of qh[l]);
@@ -22,6 +24,7 @@ Element e (0..255) of a 256-step, as ggml's dequantize_row_*:
                index 8h + 2j + s; q2_k w = d * (sc & 15) * q - dmin * (sc >> 4); q3_k w = d * (sc - 32) *
                (q - 4 * !(hmask[16s + l] >> 4h + j & 1))
   iq4_xs       b = e/32, l = e%32: idx = nibble (l/16) of qs[16b + l%16]; w = d * (ls_b - 32) * kvalues[idx]
+  mxfp4        b = e/32, l = e%32: idx = nibble (l%2) of qs_b[l/2]; w = E2M1[idx] * 2^(s_b - 127)
 Products are formed in fp32 like ggml (llama.cpp's GPU path also quantizes the activations to 8 bits;
 here they stay BF16 / fp32, so results agree to rounding, not bit for bit).
 
@@ -47,9 +50,9 @@ import torch
 import triton
 import triton.language as tl
 
-FMT_ID = {"q4_k": 0, "q5_k": 1, "q6_k": 2, "q8_0": 3, "q2_k": 4, "q3_k": 5, "iq4_xs": 6}
+FMT_ID = {"q4_k": 0, "q5_k": 1, "q6_k": 2, "q8_0": 3, "q2_k": 4, "q3_k": 5, "iq4_xs": 6, "mxfp4": 7}
 ROW_BYTES = {"q4_k": (256, 144), "q5_k": (256, 176), "q6_k": (256, 210), "q8_0": (32, 34), "q2_k": (256, 84),
-             "q3_k": (256, 110), "iq4_xs": (256, 136)}   # elements, bytes per block
+             "q3_k": (256, 110), "iq4_xs": (256, 136), "mxfp4": (256, 136)}   # elements, bytes per block
 MM_ENABLED = os.environ.get("LZLLM_KQ_MM", "1") != "0"
 
 # arch -> fmt -> [(max M, route)], first match wins; past the last row: decode + GEMM
@@ -162,14 +165,30 @@ def _deq(B, r, kb, RB, e, FMT: tl.constexpr, PERM: tl.constexpr):
             hm = tl.load(base + s * 16 + ll)
             q = ((qb >> (2 * jj).to(tl.uint8)) & 3).to(tl.int32) - tl.where(((hm >> (h * 4 + jj).to(tl.uint8)) & 1) == 1, 0, 4)
             w = (_f16(base, 108) * sc.to(tl.float32)) * q.to(tl.float32)
-    else:
+    elif FMT == 6:
         base = B + r * RB + kb * 136
         sh = tl.load(base + 2).to(tl.int32) | (tl.load(base + 3).to(tl.int32) << 8)
         ls = ((tl.load(base + 4 + j // 2) >> (4 * (j % 2)).to(tl.uint8)) & 15).to(tl.int32) | (((sh >> (2 * j)) & 3) << 4)
         qb = tl.load(base + 8 + j * 16 + l % 16)
         idx = tl.where(l < 16, qb & 15, qb >> 4).to(tl.int32)
         w = (_f16(base, 0) * (ls - 32).to(tl.float32)) * _iq4nl(idx)
+    else:
+        base = B + r * RB + kb * 136 + j * 17
+        sb = tl.load(base).to(tl.int32)
+        qb = tl.load(base + 1 + l // 2)
+        idx = tl.where(l % 2 == 1, qb >> 4, qb & 15).to(tl.int32)
+        # 2^(s - 127) from the exponent bits; s = 0 is the subnormal 2^-127
+        sc = tl.where(sb == 0, (1 << 22), sb << 23).to(tl.float32, bitcast=True)
+        w = _e2m1(idx) * sc
     return w
+
+
+@triton.jit
+def _e2m1(i):
+    """FP4 E2M1 value of the 4-bit code i (fp32): [0, .5, 1, 1.5, 2, 3, 4, 6], bit 3 = sign."""
+    m = i & 7
+    a = tl.where(m < 4, m.to(tl.float32) * 0.5, tl.where(m == 4, 2.0, tl.where(m == 5, 3.0, tl.where(m == 6, 4.0, 6.0))))
+    return tl.where(i >= 8, -a, a)
 
 
 @triton.jit
@@ -186,7 +205,7 @@ def _iq4nl(i):
 
 
 @triton.jit
-def _gemv_kernel(X, B, Y, N, NB, RB, sxm, GI, BN: tl.constexpr, FMT: tl.constexpr, PERM: tl.constexpr,
+def _gemv_kernel(X, B, Y, N, NB, K, RB, sxm, GI, BN: tl.constexpr, FMT: tl.constexpr, PERM: tl.constexpr,
                  GROUPED: tl.constexpr = False):
     """GROUPED: B holds G matrices of N rows stacked along the rows; program column m computes
     y[m] = x[m] @ W_{GI[m]}^T (sxm = 0: the same x for every m)."""
@@ -201,13 +220,13 @@ def _gemv_kernel(X, B, Y, N, NB, RB, sxm, GI, BN: tl.constexpr, FMT: tl.constexp
     acc = tl.zeros([BN], dtype=tl.float32)
     for kb in range(NB):
         w = _deq(B, r, kb, RB, e, FMT, PERM)
-        x = tl.load(X + m * sxm + kb * 256 + e).to(tl.float32)
+        x = tl.load(X + m * sxm + kb * 256 + e, mask=kb * 256 + e < K, other=0.0).to(tl.float32)
         acc += tl.sum(w * x, 1)
     tl.store(Y + m * N + rows, acc.to(tl.bfloat16), mask=ok)
 
 
 @triton.jit
-def _mm_kernel(X, B, Y, M, N, NB, RB, sxm, BM: tl.constexpr, BN: tl.constexpr, FMT: tl.constexpr,
+def _mm_kernel(X, B, Y, M, N, NB, K, RB, sxm, BM: tl.constexpr, BN: tl.constexpr, FMT: tl.constexpr,
                PERM: tl.constexpr):
     """Prefill: y[BM, BN] tile = x @ W^T with W dequantized in registers (BF16, as decode) and fed to tl.dot."""
     pm = tl.program_id(0)
@@ -222,13 +241,13 @@ def _mm_kernel(X, B, Y, M, N, NB, RB, sxm, BM: tl.constexpr, BN: tl.constexpr, F
     acc = tl.zeros([BM, BN], dtype=tl.float32)
     for kb in range(NB):
         w = _deq(B, r, kb, RB, e, FMT, PERM).to(tl.bfloat16)
-        x = tl.load(X + xr * sxm + kb * 256 + e)
+        x = tl.load(X + xr * sxm + kb * 256 + e, mask=kb * 256 + e < K, other=0.0)
         acc += tl.dot(x, tl.trans(w))
     tl.store(Y + rm.to(tl.int64)[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=okm[:, None] & okn[None, :])
 
 
 @triton.jit
-def _decode_kernel(B, IDS, OUT, N, NB, RB, BN: tl.constexpr, FMT: tl.constexpr, PERM: tl.constexpr,
+def _decode_kernel(B, IDS, OUT, N, NB, K, RB, BN: tl.constexpr, FMT: tl.constexpr, PERM: tl.constexpr,
                    GATHER: tl.constexpr):
     pid = tl.program_id(0)
     kb = tl.program_id(1)
@@ -241,7 +260,7 @@ def _decode_kernel(B, IDS, OUT, N, NB, RB, BN: tl.constexpr, FMT: tl.constexpr, 
     r = src.to(tl.int64)[:, None]
     e = tl.arange(0, 256)[None, :]
     w = _deq(B, r, kb, RB, e, FMT, PERM)
-    tl.store(OUT + o.to(tl.int64)[:, None] * (NB * 256) + kb * 256 + e, w.to(tl.bfloat16), mask=ok[:, None])
+    tl.store(OUT + o.to(tl.int64)[:, None] * K + kb * 256 + e, w.to(tl.bfloat16), mask=ok[:, None] & (kb * 256 + e < K))
 
 
 class KQuant:
@@ -252,8 +271,10 @@ class KQuant:
         self.fmt, self.id = fmt, FMT_ID[fmt]
 
     def _rb(self, k: int) -> int:
+        """Bytes per row. K need not be a multiple of 256 (MXFP4 of gpt-oss: 2880): rows are then padded with
+        zero blocks to whole 256-element steps (mxfp4_pack) and the kernels mask the columns >= K."""
         el, by = ROW_BYTES[self.fmt]
-        return k // el * by
+        return -(-k // 256) * (256 // el) * by
 
     def matmul(self, x: torch.Tensor, p: dict, n: int, k: int, out: torch.Tensor | None = None) -> torch.Tensor:
         m = x.shape[0]
@@ -262,7 +283,7 @@ class KQuant:
         y = out if out is not None else torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
         bn, warps = GEMV.get(arch(x.device), (8, 4))
         with torch.cuda.device(x.device):
-            _gemv_kernel[(triton.cdiv(n, bn), m)](x, p["blk"], y, n, k // 256, self._rb(k), x.stride(0), y,
+            _gemv_kernel[(triton.cdiv(n, bn), m)](x, p["blk"], y, n, -(-k // 256), k, self._rb(k), x.stride(0), y,
                                                   BN=bn, FMT=self.id, PERM=p.get("_perm", 0), num_warps=warps)
         return y
 
@@ -271,7 +292,7 @@ class KQuant:
         bm, bn, warps = cfg or (64, 64, 8)
         y = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
         with torch.cuda.device(x.device):
-            _mm_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](x, p["blk"], y, m, n, k // 256, self._rb(k), x.stride(0),
+            _mm_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](x, p["blk"], y, m, n, -(-k // 256), k, self._rb(k), x.stride(0),
                                                                 BM=bm, BN=bn, FMT=self.id, PERM=p.get("_perm", 0),
                                                                 num_warps=warps)
         return y
@@ -280,7 +301,7 @@ class KQuant:
         o = out[:n * k].view(n, k)
         bn = 8
         with torch.cuda.device(p["blk"].device):
-            _decode_kernel[(triton.cdiv(n, bn), k // 256)](p["blk"], o, o, n, k // 256, self._rb(k), BN=bn,
+            _decode_kernel[(triton.cdiv(n, bn), -(-k // 256))](p["blk"], o, o, n, -(-k // 256), k, self._rb(k), BN=bn,
                                                            FMT=self.id, PERM=p.get("_perm", 0), GATHER=False,
                                                            num_warps=4)
         return o
@@ -290,13 +311,24 @@ class KQuant:
         t = ids.numel()
         o = out if out is not None else torch.empty(t, k, dtype=torch.bfloat16, device=ids.device)
         with torch.cuda.device(ids.device):
-            _decode_kernel[(triton.cdiv(t, 4), k // 256)](p["blk"], ids, o, t, k // 256, self._rb(k), BN=4,
+            _decode_kernel[(triton.cdiv(t, 4), -(-k // 256))](p["blk"], ids, o, t, -(-k // 256), k, self._rb(k), BN=4,
                                                           FMT=self.id, PERM=p.get("_perm", 0), GATHER=True,
                                                           num_warps=4)
         return o
 
 
 FORMATS = {f: KQuant(f) for f in FMT_ID}
+
+
+def mxfp4_pack(blocks: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """HF MXFP4 blocks [N, K/32, 16] u8 + e8m0 scales [N, K/32] u8 -> the `mxfp4` rows [N, K/32 * 17]
+    ([scale, qs[16]] per 32 elements; the bits as they are)."""
+    n, g = scales.shape
+    rows = torch.cat([scales.reshape(n, g, 1), blocks.reshape(n, g, 16)], -1)
+    pad = -g % 8                     # whole 256-element steps: zero blocks (scale 0, codes 0) decode to 0
+    if pad:
+        rows = torch.cat([rows, torch.zeros(n, pad, 17, dtype=torch.uint8)], 1)
+    return rows.reshape(n, -1).contiguous()
 
 # ------------------------------------------------------------------ MoE: experts stacked (qwen35._stack_experts)
 GROUPED_ENABLED = os.environ.get("LZLLM_KQ_GROUPED", "1") != "0"
@@ -321,6 +353,6 @@ def grouped_gemv(x: torch.Tensor, p: dict, gi: torch.Tensor, n: int, k: int,
     y = out if out is not None else torch.empty(g, n, dtype=torch.bfloat16, device=x.device)
     bn, warps = GEMV.get(arch(x.device), (8, 4))
     with torch.cuda.device(x.device):
-        _gemv_kernel[(triton.cdiv(n, bn), g)](x, p["blk"], y, n, k // 256, f._rb(k), 0 if x.shape[0] == 1 else k,
+        _gemv_kernel[(triton.cdiv(n, bn), g)](x, p["blk"], y, n, -(-k // 256), k, f._rb(k), 0 if x.shape[0] == 1 else k,
                                               gi, BN=bn, FMT=f.id, PERM=0, GROUPED=True, num_warps=warps)
     return y

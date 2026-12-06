@@ -85,6 +85,10 @@ def export(cm: CompressedModel, out: Path | None, device: str = "cuda:0", check:
                          f"from the source to make it restorable")
     gpu.init()
     sf, smap = cm.manifest["source_files"], cm.manifest["source_map"]
+    if any(isinstance(pc, list) and pc[0] in ("mxfp4", "expert_deint")
+           for keys in smap.values() for ents in keys.values() for _, pc in ents):
+        raise ValueError("export of MXFP4 models (gpt-oss) is not supported yet: the expert rows were reordered "
+                         "(spec/SPEC_38_gpt_oss.md)")
     rd = _Reader(cm, device)
     if out is not None and not check:
         out.mkdir(parents=True, exist_ok=True)

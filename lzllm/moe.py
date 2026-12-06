@@ -12,9 +12,9 @@ import torch
 import torch.nn.functional as F
 
 from . import gpu
-from .kernels import kquant
+from .kernels import kquant, ops
 from .engine import Engine, _bf16
-from .model import LAYER_KEYS, MOE, NORM_KEYS, Config, Layer, Rope, rms_norm
+from .model import LAYER_KEYS, MOE, NORM_KEYS, Config, Layer, Rope, rms_norm, rms_norm_f32w
 from .placement import Plan
 from .qlinear import QLinear, Scratch, load_embedding
 from .qwen35 import (GROUPED, _Files, can_stack, _pin_into, _stack_experts, expert_name, route, routed_experts,
@@ -51,8 +51,68 @@ class LayerMoE(Layer):
 
     def mlp(self, h: torch.Tensor, w: dict) -> torch.Tensor:
         c = self.cfg
+        if c.gptoss:
+            return self.mlp_gptoss(h, w)
         top_v, top_i = route(h, w["router"], c.top_k, norm=c.norm_topk, keep_f32=c.route_f32)
         return routed_experts(self, h, top_v, top_i, c.inter, c.hidden)
+
+
+    def mlp_gptoss(self, h: torch.Tensor, w: dict) -> torch.Tensor:
+        """gpt-oss router + experts in HF's order and dtypes (GptOssTopKRouter, GptOssExperts eager loop):
+        softmax over the top-k router logits (BF16); per hit expert in ascending id, x W^T then + b (gate_up rows
+        are gate first, see compress._MxSrc), clamped SwiGLU, down, + b, times the routing weight, index_add."""
+        c = self.cfg
+        logits = F.linear(h, w["router"], w["router_b"])
+        top_v, top_i = torch.topk(logits, c.top_k, dim=-1)
+        scores = F.softmax(top_v, dim=1, dtype=top_v.dtype)
+        I = self.experts[0][0].n // 2
+        from .qlinear import FUSED_MAX_M
+        if h.shape[0] == 1 and self.stacked is not None and FUSED_MAX_M != 0:
+            # decode: one grouped GEMV for the k gate_up, one for the k down (ascending expert id, no host sync);
+            # the same kernels, bias adds and combine order as the loop below
+            ids, perm = torch.sort(top_i[0])
+            mod, gu_st, dn_st = self.stacked
+            bg, bd = self.ex_bias_st
+            y = mod.grouped_gemv(h, gu_st, ids, 2 * I, c.hidden) + bg[ids]
+            gate = y[:, :I].clamp(max=c.swiglu_limit)
+            up = y[:, I:].clamp(min=-c.swiglu_limit, max=c.swiglu_limit)
+            z = (up + 1) * (gate * torch.sigmoid(gate * c.swiglu_alpha))
+            y = mod.grouped_gemv(z, dn_st, ids, c.hidden, I) + bd[ids]
+            return ops.weighted_seq_sum(y, scores[0, perm])
+        out = torch.zeros_like(h)
+        if h.shape[0] == 1:
+            order = sorted(zip(top_i[0].tolist(), range(c.top_k)))
+            hits = [(e, torch.zeros(1, dtype=torch.long, device=h.device), slot) for e, slot in order]
+        else:
+            hits = []
+            for e in torch.unique(top_i.reshape(-1)).tolist():
+                slot, tok = torch.where(top_i.T == e)          # HF: by top-k slot, then token
+                hits.append((e, tok, slot))
+        from .qlinear import FUSED_MAX_M
+        # HF parity path (LZLLM_FUSED_MAX_M=0): HF multiplies x @ W with W stored [K, N]; the same layout gives
+        # the same BLAS kernel (F.linear on [N, K] rounds differently on gfx1100)
+        # (gate_up also in HF's interleaved column order: on gfx1100 the column order changes the rounding)
+        mm = (lambda q, x: x @ q.dense().T.contiguous()) if FUSED_MAX_M == 0 else (lambda q, x: q(x))
+
+        def mm_gu(q, x):
+            if FUSED_MAX_M != 0:
+                return q(x)
+            wt = q.dense().T                                    # [K, 2I], gate | up
+            wi = torch.stack([wt[:, :I], wt[:, I:]], -1).reshape(wt.shape[0], -1).contiguous()
+            y = x @ wi
+            return torch.cat([y[:, 0::2], y[:, 1::2]], -1)
+        for e, tok, slot in hits:
+            gu, dn = self._expert(e)
+            bg, bd = self.ex_bias[e]
+            x = h[tok]
+            y = mm_gu(gu, x) + bg
+            gate = y[:, :I].clamp(max=c.swiglu_limit)
+            up = y[:, I:].clamp(min=-c.swiglu_limit, max=c.swiglu_limit)
+            z = (up + 1) * (gate * torch.sigmoid(gate * c.swiglu_alpha))
+            y = mm(dn, z) + bd
+            wt = scores[tok, slot, None] if isinstance(slot, torch.Tensor) else scores[:, slot, None]
+            out.index_add_(0, tok, (y * wt).to(out.dtype))
+        return out
 
 
 class EngineMoE(Engine):
@@ -107,11 +167,21 @@ class EngineMoE(Engine):
             run = plan.compute_host if host else dev
             w = {k: linear(pre + LAYER_KEYS[k], run) for k in ATTN}
             w.update({k: raw(pre + s, run) for k, s in NORM_KEYS.items() if pre + s in T})
-            w["router"] = raw(pre + "mlp.gate.weight", run)
+            if cfg.gptoss:
+                w["router"] = raw(pre + "mlp.router.weight", run)
+                w["router_b"] = raw(pre + "mlp.router.bias", run)
+                w["sinks"] = raw(pre + "self_attn.sinks", run)
+            else:
+                w["router"] = raw(pre + "mlp.gate.weight", run)
             names = [(expert_name(i, e, "gate_up_proj"), expert_name(i, e, "down_proj")) for e in range(cfg.experts)]
             stack = GROUPED and not host and can_stack(T, names)
             ex = [(linear(g[:-7], "cpu" if host or stack else run), linear(d[:-7], "cpu" if host or stack else run))
                   for g, d in names]
+            ex_bias = None
+            if cfg.gptoss:          # expert biases are added on their own (HF: x @ W + b, not addmm)
+                ex_bias = [(g.bias.to(run), d.bias.to(run)) for g, d in ex]
+                for g, d in ex:
+                    g.bias = d.bias = None
             stacked = None
             if host:
                 _pin_into([q for pair in ex for q in pair])
@@ -119,6 +189,9 @@ class EngineMoE(Engine):
                 stacked, ex = _stack_experts(ex, run)
             self.layers.append(LayerMoE(cfg, w, i, ex, torch.device(run), host))
             self.layers[-1].stacked = stacked
+            self.layers[-1].ex_bias = ex_bias
+            if ex_bias is not None:
+                self.layers[-1].ex_bias_st = (torch.stack([b for b, _ in ex_bias]), torch.stack([b for _, b in ex_bias]))
             self.layer_dev.append(torch.device(run))
             shape = (cfg.kv_heads, plan.ctx, cfg.head_dim)
             self.kv.append((torch.zeros(shape, dtype=torch.bfloat16, device=run),
@@ -135,6 +208,17 @@ class EngineMoE(Engine):
         report("ready")
 
     @torch.inference_mode()
+    def hidden_after(self, ids: list[int], upto: int) -> list[torch.Tensor]:
+        """Debug/parity: hidden states after embedding and after each of the first `upto` layers (from pos 0)."""
+        x = self.embed(torch.tensor(ids, dtype=torch.long, device=self.embed.device))
+        out = [x]
+        for i, layer in enumerate(self.layers[:upto]):
+            d = self.layer_dev[i]
+            x = layer.forward(gpu.move(x, d), 0, self.kv[i], self.ropes[d])
+            out.append(x)
+        return out
+
+    @torch.inference_mode()
     def forward(self, ids: list[int], pos0: int) -> torch.Tensor:
         idx = torch.tensor(ids, dtype=torch.long, device=self.embed.device)
         x = self.embed(idx)
@@ -143,5 +227,6 @@ class EngineMoE(Engine):
             if x.device != d:
                 x = gpu.move(x, d)
             x = layer.forward(x, pos0, self.kv[i], self.ropes[d])
-        x = rms_norm(gpu.move(x[-1:], self.head_dev), self.final_norm, self.cfg.eps)
+        norm = rms_norm_f32w if self.cfg.gptoss else rms_norm
+        x = norm(gpu.move(x[-1:], self.head_dev), self.final_norm, self.cfg.eps)
         return self.lm_head(x).float()[0]

@@ -95,5 +95,41 @@ for tn in ("q4_k", "q6_k"):
     y = FORMATS[tn].matmul(x, p, n, k).float().cpu()
     yr = x.float().cpu() @ ref_hf.T
     check(((y - yr).abs().max() / yr.abs().max()).item() < 1e-2, f"{tn}: permuted Q / K GEMV in HF row order")
+# MXFP4 (gpt-oss experts, spec/SPEC_38_gpt_oss.md) against transformers' convert_moe_packed_tensors; blocks and
+# scales interleaved per 32 elements ([scale, qs[16]]), the layout compress writes
+from transformers.integrations.mxfp4 import convert_moe_packed_tensors   # noqa: E402
+from lzllm.kernels.kquant import concat, grouped_gemv, mxfp4_pack       # noqa: E402
+for k in (1024, 2880):              # 2880: gpt-oss's K, not a multiple of 256 (rows padded, columns masked)
+    E, n = 3, 96
+    blocks = torch.from_numpy(rng.integers(0, 256, size=(E, n, k // 32, 16), dtype=np.uint8))
+    scales = torch.from_numpy(rng.integers(112, 132, size=(E, n, k // 32), dtype=np.uint8))
+    scales[0, 0, :3] = torch.tensor([0, 1, 127], dtype=torch.uint8)          # subnormal 2^-127, 2^-126, 1
+    ref_all = convert_moe_packed_tensors(blocks, scales).transpose(1, 2).float()      # [E, n, k] bf16 values
+    fm = FORMATS["mxfp4"]
+    parts = [{"blk": mxfp4_pack(blocks[e], scales[e]).to(dev)} for e in range(E)]
+    for e in range(E):
+        out = torch.empty(n * k, dtype=torch.bfloat16, device=dev)
+        w = fm.decode(parts[e], n, k, out).float().cpu()
+        check(torch.equal(w, ref_all[e]), f"mxfp4 K={k} expert {e}: decode == transformers (BF16)")
+    ids = torch.tensor([5, 0, 95], device=dev)
+    check(torch.equal(fm.rows(parts[1], ids, n, k).float().cpu(), ref_all[1][ids.cpu()]), f"mxfp4 K={k}: rows (gather)")
+    for m in (1, 3):
+        x = torch.randn(m, k, device=dev).to(torch.bfloat16)
+        y = fm.matmul(x, parts[2], n, k).float().cpu()
+        yr = x.float().cpu() @ ref_all[2].T
+        err = ((y - yr).abs().max() / yr.abs().max()).item()
+        check(err < 1e-2, f"mxfp4 K={k}: matmul M={m} vs fp32 reference (rel max err {err:.1e})")
+    for m, cfg in ((5, (16, 16, 4)), (40, (32, 32, 4)), (70, (64, 64, 8))):
+        x = torch.randn(m, k, device=dev).to(torch.bfloat16)
+        y = fm.matmul_large(x, parts[2], n, k, cfg).float().cpu()
+        yr = x.float().cpu() @ ref_all[2].T
+        err = ((y - yr).abs().max() / yr.abs().max()).item()
+        check(err < 1e-2, f"mxfp4 K={k}: matmul_large M={m} {cfg} (rel max err {err:.1e})")
+    st = concat([{**p_, "_fmt": "mxfp4"} for p_ in parts])
+    x = torch.randn(1, k, device=dev).to(torch.bfloat16)
+    gi = torch.tensor([0, 2], device=dev)
+    y = grouped_gemv(x, st, gi, n, k)
+    check(torch.equal(y, torch.cat([fm.matmul(x, parts[i], n, k) for i in (0, 2)])), f"mxfp4 K={k}: grouped GEMV == per expert")
+
 print("-> all passed" if not fails else f"-> FAILED: {fails}")
 raise SystemExit(1 if fails else 0)

@@ -107,6 +107,57 @@ class _Src:
         return _Src._last[1][self.expert]
 
 
+class _MxSrc:
+    """One expert of a gpt-oss MXFP4 expert stack (`..._blocks` [E, N, K/32, 16] + `..._scales` [E, N, K/32]):
+    the `mxfp4` rows of kquant ([scale, qs[16]] per 32 elements, bits unchanged). gate_up rows are interleaved
+    gate / up in the checkpoint and come out gate first (spec/SPEC_38_gpt_oss.md)."""
+
+    def __init__(self, f, blocks: str, scales: str, expert: int, deinterleave: bool):
+        self.f, self.blocks, self.scales, self.expert, self.deint = f, blocks, scales, expert, deinterleave
+
+    def origin(self):
+        return [(_FILE_OF[id(self.f)], self.blocks, ("mxfp4", self.expert)),
+                (_FILE_OF[id(self.f)], self.scales, ("mxfp4", self.expert))]
+
+    def get_slice(self, _name=None):
+        return self
+
+    def get_shape(self):
+        _, n, g, _ = self.f.get_slice(self.blocks).get_shape()
+        return [n, g * 32]
+
+    def get_dtype(self):
+        return "MXFP4"
+
+    def packed_bytes(self) -> int:
+        n, k = self.get_shape()
+        return n * -(-k // 256) * 136          # rows padded to whole 256-element steps (kquant.mxfp4_pack)
+
+    def get_tensor(self, _name=None) -> torch.Tensor:
+        from .kernels.kquant import mxfp4_pack
+        b = self.f.get_slice(self.blocks)[self.expert]
+        sc = self.f.get_slice(self.scales)[self.expert]
+        if self.deint:
+            perm = torch.cat([torch.arange(0, b.shape[0], 2), torch.arange(1, b.shape[0], 2)])
+            b, sc = b[perm], sc[perm]
+        return mxfp4_pack(b, sc)
+
+
+class _BiasSrc(_Src):
+    """One expert's row of a stacked [E, N] expert bias; gate_up rows gate first, as _MxSrc."""
+
+    def __init__(self, f, key: str, expert: int, deinterleave: bool):
+        super().__init__(f, key, expert)
+        self.deint = deinterleave
+
+    def origin(self):
+        return [(_FILE_OF[id(self.f)], self.key, ("expert_deint" if self.deint else "expert", self.expert))]
+
+    def get_tensor(self, _name=None) -> torch.Tensor:
+        t = super().get_tensor()
+        return torch.cat([t[0::2], t[1::2]]) if self.deint else t
+
+
 GEMMA_DROP = ("vision_tower.", "multi_modal_projector.", "model.vision_tower.", "model.multi_modal_projector.")
 GEMMA_RENAME = (("language_model.model.", "model."), ("model.language_model.", "model."), ("language_model.lm_head.", "lm_head."))
 
@@ -153,6 +204,17 @@ def _iter_tensors(src: Path):
                     if len(got) == 2:
                         out.append((f"{m.group(1)}.{m.group(2)}.gate_up_proj.weight",
                                     _Src(None, (got["gate"], got["up"])), p))
+                elif name.endswith(("_proj_blocks", "_proj_scales", "_proj_bias")) and ".mlp.experts." in name:
+                    base, which = name.rsplit(".", 1)              # gpt-oss: MXFP4 stacks + bias [E, N]
+                    which, part = which.rsplit("_", 1)
+                    deint = which == "gate_up_proj"
+                    E = f.get_slice(k).get_shape()[0]
+                    for e in range(E):
+                        if part == "blocks":
+                            out.append((f"{base}.{e}.{which}.weight",
+                                        _MxSrc(f, k, k[:-len("blocks")] + "scales", e, deint), p))
+                        elif part == "bias":
+                            out.append((f"{base}.{e}.{which}.bias", _BiasSrc(f, k, e, deint), p))
                 elif name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):     # stacked [E, N, K]
                     base, which = name.rsplit(".", 1)
                     for e in range(f.get_slice(k).get_shape()[0]):
@@ -233,7 +295,7 @@ def estimate(src: Path, device="cuda:0", cb: Callable[[Progress], None] | None =
         shape, dt = tuple(sl.get_shape()), sl.get_dtype()
         nbytes = 2 * int(torch.tensor(shape).prod()) if dt == "BF16" else None
         e = {"raw": nbytes, "zn4": None, "eh": None, "shape": list(shape),
-             "bytes": int(torch.tensor(shape).prod()) * _DTYPE_BYTES.get(dt, 2)}
+             "bytes": f.packed_bytes() if isinstance(f, _MxSrc) else int(torch.tensor(shape).prod()) * _DTYPE_BYTES.get(dt, 2)}
         if nbytes is not None and (_is_linear(k, shape, dt) or _is_embed(k, shape, dt)):
             w = _to_gpu(f.get_tensor(k), device)
             if zn4.supported(shape):
@@ -429,6 +491,19 @@ def compress(src: Path, out: Path, policy: str = "speed", budget_bytes: int | No
             if cb: cb(Progress("encode", i + 1, len(entries), k, "raw (referenced)"))
             continue
         t = f.get_tensor(k)
+        if isinstance(f, _MxSrc):             # gpt-oss experts: MXFP4 blocks as they are
+            parts = {"blk": t}
+            fname = f"weights-{shard_idx:05d}.safetensors"
+            shard[f"{k}::blk"] = t
+            manifest["tensors"][k] = {"fmt": "mxfp4", "shape": f.get_shape(), "dtype": "mxfp4", "file": fname,
+                                      "parts": ["blk"], "nbytes": t.numel()}
+            stats["raw_bytes"] += t.numel(); stats["stored_bytes"] += t.numel()
+            stats["count"]["mxfp4"] = stats["count"].get("mxfp4", 0) + 1
+            shard_bytes += t.numel()
+            if shard_bytes >= SHARD_BYTES:
+                flush()
+            if cb: cb(Progress("encode", i + 1, len(entries), k, "mxfp4"))
+            continue
         if fmts is not None:
             fmt = fmts[k]
         elif policy == "none":
