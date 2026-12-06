@@ -50,9 +50,11 @@ import torch
 import triton
 import triton.language as tl
 
-FMT_ID = {"q4_k": 0, "q5_k": 1, "q6_k": 2, "q8_0": 3, "q2_k": 4, "q3_k": 5, "iq4_xs": 6, "mxfp4": 7}
+FMT_ID = {"q4_k": 0, "q5_k": 1, "q6_k": 2, "q8_0": 3, "q2_k": 4, "q3_k": 5, "iq4_xs": 6, "mxfp4": 7, "iq4_nl": 8,
+          "q5_1": 9}
 ROW_BYTES = {"q4_k": (256, 144), "q5_k": (256, 176), "q6_k": (256, 210), "q8_0": (32, 34), "q2_k": (256, 84),
-             "q3_k": (256, 110), "iq4_xs": (256, 136), "mxfp4": (256, 136)}   # elements, bytes per block
+             "q3_k": (256, 110), "iq4_xs": (256, 136), "mxfp4": (256, 136),
+             "iq4_nl": (32, 18), "q5_1": (32, 24)}   # elements, bytes per block
 MM_ENABLED = os.environ.get("LZLLM_KQ_MM", "1") != "0"
 
 # arch -> fmt -> [(max M, route)], first match wins; past the last row: decode + GEMM
@@ -172,6 +174,17 @@ def _deq(B, r, kb, RB, e, FMT: tl.constexpr, PERM: tl.constexpr):
         qb = tl.load(base + 8 + j * 16 + l % 16)
         idx = tl.where(l < 16, qb & 15, qb >> 4).to(tl.int32)
         w = (_f16(base, 0) * (ls - 32).to(tl.float32)) * _iq4nl(idx)
+    elif FMT == 8:          # iq4_nl: [d f16, qs 16]; element l < 16 low nibble of qs[l], else high of qs[l - 16]
+        base = B + r * RB + (kb * 8 + j) * 18
+        qb = tl.load(base + 2 + l % 16)
+        idx = tl.where(l < 16, qb & 15, qb >> 4).to(tl.int32)
+        w = _f16(base, 0) * _iq4nl(idx)
+    elif FMT == 9:          # q5_1: [d f16, m f16, qh u32, qs 16]; 5th bit of element l is bit l of qh
+        base = B + r * RB + (kb * 8 + j) * 24
+        qb = tl.load(base + 8 + l % 16)
+        hb = tl.load(base + 4 + l // 8)
+        q = tl.where(l < 16, qb & 15, qb >> 4).to(tl.int32) | (((hb >> (l % 8).to(tl.uint8)) & 1).to(tl.int32) << 4)
+        w = _f16(base, 0) * q.to(tl.float32) + _f16(base, 2)
     else:
         base = B + r * RB + kb * 136 + j * 17
         sb = tl.load(base).to(tl.int32)

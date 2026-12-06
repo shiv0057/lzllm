@@ -34,9 +34,9 @@ def check(ok, what):
 
 rng = np.random.default_rng(0)
 QTYPE = {"q4_k": QT.Q4_K, "q5_k": QT.Q5_K, "q6_k": QT.Q6_K, "q8_0": QT.Q8_0, "q2_k": QT.Q2_K, "q3_k": QT.Q3_K,
-         "iq4_xs": QT.IQ4_XS}
+         "iq4_xs": QT.IQ4_XS, "iq4_nl": QT.IQ4_NL, "q5_1": QT.Q5_1}
 F16_FIELDS = {"q4_k": [0, 2], "q5_k": [0, 2], "q6_k": [208], "q8_0": [0], "q2_k": [80, 82], "q3_k": [108],
-              "iq4_xs": [0]}       # byte offsets of f16 scales
+              "iq4_xs": [0], "iq4_nl": [0], "q5_1": [0, 2]}       # byte offsets of f16 scales
 
 
 def random_blocks(tn, n, k):
@@ -47,7 +47,7 @@ def random_blocks(tn, n, k):
     return raw.reshape(-1)
 
 
-for tn in ("q4_k", "q5_k", "q6_k", "q8_0", "q2_k", "q3_k", "iq4_xs"):
+for tn in ("q4_k", "q5_k", "q6_k", "q8_0", "q2_k", "q3_k", "iq4_xs", "iq4_nl", "q5_1"):
     n, k = 96, 1024
     raw = random_blocks(tn, n, k)
     ref = torch.from_numpy(gq.dequantize(raw, QTYPE[tn]).reshape(n, k).astype(np.float32))
@@ -73,6 +73,26 @@ for tn in ("q4_k", "q5_k", "q6_k", "q8_0", "q2_k", "q3_k", "iq4_xs"):
         yr = x.float().cpu() @ ref.to(torch.bfloat16).float().T
         err = ((y - yr).abs().max() / yr.abs().max()).item()
         check(err < 1e-2, f"{tn}: matmul_large M={m} {cfg} vs reference (rel max err {err:.1e})")
+
+# K not a multiple of 256 (GLM-4.5-Air expert down: 1408) in 32-element block types: rows padded with zero blocks
+# to the next 256 step at import (gguf_qwen4._Writer.add), columns >= K masked by the kernels
+for tn in ("iq4_nl", "q5_1", "q8_0"):
+    n, k = 64, 1408
+    _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
+    raw = random_blocks(tn, n, k)
+    ref = torch.from_numpy(gq.dequantize(raw, QTYPE[tn]).reshape(n, k).astype(np.float32))
+    blk = raw.reshape(n, k // bs * bb)
+    blk = np.concatenate([blk, np.zeros((n, (-(-k // 256) * 256 - k) // bs * bb), np.uint8)], 1)
+    parts = {"blk": torch.from_numpy(blk).to(dev)}
+    fm = FORMATS[tn]
+    w = fm.decode(parts, n, k, torch.empty(n * k, dtype=torch.bfloat16, device=dev)).float().cpu()
+    check(torch.equal(w, ref.to(torch.bfloat16).float()), f"{tn} K={k}: decode == reference (BF16)")
+    for m in (1, 40):
+        x = torch.randn(m, k, device=dev).to(torch.bfloat16)
+        y = (fm.matmul(x, parts, n, k) if m == 1 else fm.matmul_large(x, parts, n, k, (32, 32, 4))).float().cpu()
+        yr = x.float().cpu() @ ref.to(torch.bfloat16).float().T
+        err = ((y - yr).abs().max() / yr.abs().max()).item()
+        check(err < 1e-2, f"{tn} K={k}: matmul M={m} (rel max err {err:.1e})")
 
 # Q / K rows: llama.cpp's converter (convert_hf_to_gguf.LlamaModel.permute) stored HF rows permuted; with
 # permute=heads the kernels must give the rows back in HF order (decode, rows, GEMV)

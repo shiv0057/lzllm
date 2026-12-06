@@ -29,12 +29,12 @@ import torch
 # ggml types: (name, block size in elements, bytes per block)
 TYPES = {0: ("f32", 1, 4), 1: ("f16", 1, 2), 8: ("q8_0", 32, 34), 12: ("q4_k", 256, 144), 13: ("q5_k", 256, 176),
          14: ("q6_k", 256, 210), 10: ("q2_k", 256, 84), 11: ("q3_k", 256, 110), 23: ("iq4_xs", 256, 136),
-         30: ("bf16", 1, 2)}
+         30: ("bf16", 1, 2), 20: ("iq4_nl", 32, 18), 7: ("q5_1", 32, 24)}
 TYPE_NAMES = {2: "q4_0", 3: "q4_1", 6: "q5_0", 7: "q5_1", 9: "q8_1", 10: "q2_k", 11: "q3_k", 15: "q8_k",
               16: "iq2_xxs", 17: "iq2_xs", 18: "iq3_xxs", 19: "iq1_s", 20: "iq4_nl", 21: "iq3_s", 22: "iq2_s",
               23: "iq4_xs", 29: "iq1_m"}
 
-KQUANT = ("q8_0", "q4_k", "q5_k", "q6_k", "q2_k", "q3_k", "iq4_xs")
+KQUANT = ("q8_0", "q4_k", "q5_k", "q6_k", "q2_k", "q3_k", "iq4_xs", "iq4_nl", "q5_1")
 _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
 
@@ -278,25 +278,28 @@ def _import_qwen4(file: Path, hf: str | Path, name: str | None, cb=None, arch: s
 
 
 HF_ARCH = {"llama": ("LlamaForCausalLM", "MistralForCausalLM"), "qwen2": ("Qwen2ForCausalLM",),
-           "qwen3": ("Qwen3ForCausalLM",), "qwen3moe": ("Qwen3MoeForCausalLM",),
+           "qwen3": ("Qwen3ForCausalLM",), "qwen3moe": ("Qwen3MoeForCausalLM",), "glm4moe": ("Glm4MoeForCausalLM",),
            "gemma3": ("Gemma3ForCausalLM", "Gemma3ForConditionalGeneration")}
 
 
-def _import_moe(file: Path, hf: str | Path, name: str | None, cb=None) -> Path:
-    """Qwen3-MoE: weights re-laid out to HF names (gguf_qwen4.import_moe, SPEC_34)."""
+def _import_moe(file: Path, hf: str | Path, name: str | None, cb=None, arch: str = "qwen3moe") -> Path:
+    """Qwen3-MoE / GLM-4-MoE: weights re-laid out to HF names (gguf_qwen4.import_moe, SPEC_34 / SPEC_39)."""
     import shutil
     from .gguf_qwen4 import import_moe
     from .store import META_FILES, models_dir
     src = _hf_files(hf, ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
                          "special_tokens_map.json"])
     cfg = json.loads((src / "config.json").read_text())
-    if (cfg.get("architectures") or [""])[0] not in HF_ARCH["qwen3moe"]:
-        raise ValueError(f"config.json architecture {cfg.get('architectures')} does not match a qwen3moe GGUF")
+    if (cfg.get("architectures") or [""])[0] not in HF_ARCH[arch]:
+        raise ValueError(f"config.json architecture {cfg.get('architectures')} does not match a {arch} GGUF")
     g = GGUF(file)
-    bad = _check_config(g, {k: v for k, v in cfg.items() if k != "intermediate_size"})
-    ne = cfg.get("num_experts") or cfg.get("num_local_experts")
-    if g.meta.get("qwen3moe.expert_count") not in (None, ne):
-        bad.append(f"expert_count: gguf {g.meta.get('qwen3moe.expert_count')} vs config.json {ne}")
+    nl = cfg["num_hidden_layers"] + (cfg.get("num_nextn_predict_layers") or 0 if arch == "glm4moe" else 0)
+    bad = _check_config(g, {k: v for k, v in cfg.items() if k not in ("intermediate_size", "num_hidden_layers")})
+    if g.meta.get(f"{arch}.block_count") not in (None, nl, cfg["num_hidden_layers"]):
+        bad.append(f"block_count: gguf {g.meta.get(f'{arch}.block_count')} vs config.json {nl}")
+    ne = cfg.get("num_experts") or cfg.get("num_local_experts") or cfg.get("n_routed_experts")
+    if g.meta.get(f"{arch}.expert_count") not in (None, ne):
+        bad.append(f"expert_count: gguf {g.meta.get(f'{arch}.expert_count')} vs config.json {ne}")
     g.close()
     if bad:
         raise ValueError("config.json does not match the GGUF file: " + "; ".join(bad))
@@ -306,7 +309,7 @@ def _import_moe(file: Path, hf: str | Path, name: str | None, cb=None) -> Path:
         raise ValueError(f"{out} exists (lzllm rm {name} first)")
     out.mkdir(parents=True, exist_ok=True)
     try:
-        man = import_moe(file, cfg, out, cb)
+        man = import_moe(file, cfg, out, cb, arch)
         for f in META_FILES:
             if (src / f).exists() and f != "config.json":
                 shutil.copy2(src / f, out / f)
@@ -316,7 +319,7 @@ def _import_moe(file: Path, hf: str | Path, name: str | None, cb=None) -> Path:
         count: dict = {}
         for t in man["tensors"].values():
             count[t["fmt"]] = count.get(t["fmt"], 0) + 1
-        man.update({"format_version": 1, "source": str(hf), "policy": "gguf", "gguf_arch": "qwen3moe",
+        man.update({"format_version": 1, "source": str(hf), "policy": "gguf", "gguf_arch": arch,
                     "stats": {"count": count, "ratio": 0,
                               "gguf_bytes": sum(Path(f).stat().st_size for f in man["gguf_files"]),
                               "stored_bytes": sum(t["nbytes"] for t in man["tensors"].values())}})
@@ -338,9 +341,9 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=No
     if arch in QWEN_LINEAR:
         g.close()
         return _import_qwen4(file, hf, name, cb, arch)
-    if arch == "qwen3moe":
+    if arch in ("qwen3moe", "glm4moe"):
         g.close()
-        return _import_moe(file, hf, name, cb)
+        return _import_moe(file, hf, name, cb, arch)
     if arch not in HF_ARCH:
         raise ValueError(f"GGUF architecture {arch!r} not supported ({', '.join([*HF_ARCH, *QWEN_LINEAR])})")
     files = ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
@@ -401,6 +404,43 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=No
 
 
 _open: dict[str, GGUF] = {}
+
+
+def load_src(meta: dict) -> dict[str, torch.Tensor]:
+    """Parts of a manifest entry that references GGUF bytes (gguf_qwen4._Writer.ref; CPU tensors, copies):
+    the rows of each [file, tensor, expert] concatenated; block rows padded with zero blocks to whole
+    256-element steps when K is not a multiple of 256 (they decode to 0, kquant._rb)."""
+    k = meta["shape"][-1]
+    arrs = []
+    for f, tname, e in meta["src"]:
+        g = _open.get(f) or _open.setdefault(f, GGUF(f))
+        ti = g.tensors[tname]
+        tn = ti.type_name
+        raw = g.raw(tname)
+        if tn in KQUANT:
+            _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
+            a = raw.reshape(-1, ti.shape[-1] // bs * bb)
+            if e is not None:
+                rows = ti.shape[-2]
+                a = a[e * rows:(e + 1) * rows]
+        else:
+            dt = {"f32": np.float32, "f16": np.float16, "bf16": np.uint16}[tn]
+            a = raw.view(dt).reshape(ti.shape)
+            if e is not None:
+                a = a[e]
+        arrs.append(a)
+    tn = meta["gguf_type"]
+    if tn in KQUANT:
+        blk = np.concatenate(arrs) if len(arrs) > 1 else np.array(arrs[0], copy=True)
+        if k % 256:
+            _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
+            full = -(-k // 256) * 256 // bs * bb
+            blk = np.concatenate([blk, np.zeros((blk.shape[0], full - blk.shape[1]), np.uint8)], 1)
+        return {"blk": torch.from_numpy(blk), "_perm": 0}
+    a = np.concatenate(arrs) if len(arrs) > 1 else np.array(arrs[0], copy=True)
+    t = torch.from_numpy(a).view(torch.bfloat16) if tn == "bf16" else torch.from_numpy(a)
+    t = t.reshape(meta["shape"])
+    return {"w": t.to(torch.float32 if meta["dtype"] == "float32" else torch.bfloat16)}
 
 
 def load_parts(manifest: dict, name: str) -> dict[str, torch.Tensor]:

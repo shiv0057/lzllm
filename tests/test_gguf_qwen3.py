@@ -82,7 +82,14 @@ ARCHS["qwen3_5_moe"] = ("Qwen3_5MoeTextConfig", "Qwen3_5MoeForCausalLM",
                              shared_expert_intermediate_size=256, attention_bias=False,
                              rope_parameters={"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25,
                                               "mrope_section": [6, 5, 5], "mrope_interleaved": True}))
-TOKENIZER = {"gemma3": "*gemma-3*"}
+# GLM-4-MoE (llama.cpp "glm4moe"): dense first layer, sigmoid router + correction bias (F32), shared expert,
+# partial RoPE, q/k/v biases; the converter needs GLM's tokenizer (config + tokenizer of zai-org/GLM-4.5-Air)
+ARCHS["glm4_moe"] = ("Glm4MoeConfig", "Glm4MoeForCausalLM",
+                     dict(n_routed_experts=8, num_experts_per_tok=2, moe_intermediate_size=256, n_shared_experts=1,
+                          first_k_dense_replace=1, norm_topk_prob=True, routed_scaling_factor=1.5, n_group=1,
+                          topk_group=1, attention_bias=True, use_qk_norm=False, num_nextn_predict_layers=0,
+                          rope_parameters={"rope_type": "default", "rope_theta": 1e6, "partial_rotary_factor": 0.5}))
+TOKENIZER = {"gemma3": "*gemma-3*", "glm4_moe": "zai-org--GLM-4.5-Air*"}
 
 
 def tolerance(arch, outtype, name):
@@ -118,6 +125,9 @@ for arch in a.archs:
     hf = getattr(tf, mname)(cfg)
     bufs = {n: b.clone() for n, b in hf.named_buffers() if "inv_freq" in n}     # keep the fp32 RoPE buffers
     hf = hf.to(torch.bfloat16)
+    for n, b in hf.named_buffers():
+        if n.endswith("e_score_correction_bias"):
+            b.normal_(0, 0.1)
     for n, b in bufs.items():
         setattr(hf.get_submodule(n.rsplit(".", 1)[0]), n.rsplit(".", 1)[1], b)
     with torch.no_grad():
@@ -130,17 +140,28 @@ for arch in a.archs:
                 p.normal_(1, 0.1)
             elif p.dim() >= 2:
                 p.normal_(0, 0.05)
+            elif n.endswith("e_score_correction_bias"):
+                p.normal_(0, 0.1)
             else:
                 p.normal_(0, 0.05)                      # Qwen2 q / k / v biases
     hf = hf.to(dev).eval()
     sd = {k: v.detach().cpu().contiguous() for k, v in hf.state_dict().items()}
+    if arch == "glm4_moe":          # hub format (what llama.cpp's converter reads): one tensor per expert
+        for k in [k for k in sd if k.endswith(("experts.gate_up_proj", "experts.down_proj"))]:
+            v = sd.pop(k)
+            for e in range(v.shape[0]):
+                pre = k.rsplit(".", 1)[0] + f".{e}."
+                if k.endswith("gate_up_proj"):
+                    sd[pre + "gate_proj.weight"], sd[pre + "up_proj.weight"] = (t.contiguous() for t in v[e].chunk(2, 0))
+                else:
+                    sd[pre + "down_proj.weight"] = v[e].contiguous()
     src = tmp / arch
     src.mkdir()
     save_file(sd, str(src / "model.safetensors"), metadata={"format": "pt"})
     conf = cfg.to_dict()
     conf["architectures"] = [mname]
     (src / "config.json").write_text(json.dumps(conf))
-    for f in ("tokenizer.json", "tokenizer_config.json", "generation_config.json", "tokenizer.model"):
+    for f in ("tokenizer.json", "tokenizer_config.json", "generation_config.json", "tokenizer.model", "chat_template.jinja"):
         if (tok_src / f).exists():
             shutil.copy2(tok_src / f, src / f)
     ids = torch.randint(0, 5000, (120,), generator=torch.Generator().manual_seed(1)).tolist()

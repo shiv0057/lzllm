@@ -33,12 +33,12 @@ Conventional INT4 / INT8 quantization reduces VRAM usage by discarding weight pr
 | Type | Supported Architectures | Real-Weight Verified |
 | :--- | :--- | :--- |
 | **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
-| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral / gpt-oss (MXFP4 experts kept as is, [spec](spec/SPEC_38_gpt_oss.md)) | gpt-oss-20b, Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
-| **GGUF** (llama.cpp, run as is) | Llama family incl. Mistral, Qwen2 / Qwen3 / Qwen3-MoE ([spec](spec/SPEC_34_gguf_qwen3.md)), Gemma 3, Qwen3.5-MoE ([spec](spec/SPEC_36_gguf_gemma3_qwen35.md)), Qwen4-MoE (`qwen4exp`) · `Q2_K` / `Q3_K` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` (`Q2_K`, `Q3_K_M`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS` files, [spec](spec/SPEC_35_gguf_lowbit.md)) | Llama-3.2-1B-Instruct `Q4_K_M`, Llama-3.3-70B-Instruct `Q4_K_M`, Qwen4-35B-A3B `Q4_K_M` (ggml-org), Mistral-7B-Instruct-v0.3 / Gemma 3 12B it / Qwen3.5-35B-A3B `Q4_K_M` (bartowski) |
+| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral / gpt-oss (MXFP4 experts kept as is, [spec](spec/SPEC_38_gpt_oss.md)) / GLM-4-MoE ([spec](spec/SPEC_39_glm4_moe.md)) | gpt-oss-20b, Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
+| **GGUF** (auxiliary: llama.cpp files run as is, not losslessly compressed) | Llama family incl. Mistral, Qwen2 / Qwen3 / Qwen3-MoE ([spec](spec/SPEC_34_gguf_qwen3.md)), Gemma 3, Qwen3.5-MoE ([spec](spec/SPEC_36_gguf_gemma3_qwen35.md)), Qwen4-MoE (`qwen4exp`), GLM-4-MoE (`glm4moe`, [spec](spec/SPEC_39_glm4_moe.md)) · `Q2_K` / `Q3_K` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q5_1` / `IQ4_XS` / `IQ4_NL` (`Q2_K`, `Q3_K_M`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS` files, [spec](spec/SPEC_35_gguf_lowbit.md)) | Llama-3.2-1B-Instruct `Q4_K_M`, Llama-3.3-70B-Instruct `Q4_K_M`, Qwen4-35B-A3B `Q4_K_M` (ggml-org), Mistral-7B-Instruct-v0.3 / Gemma 3 12B it / Qwen3.5-35B-A3B `Q4_K_M`, GLM-4.5-Air `Q2_K` (bartowski) |
 
-> GGUF weights are already (lossily) quantized: `lzllm import-gguf` registers the file without copying it, the blocks are loaded zero-copy and unpacked inside the kernels, and the lossless invariants (`export --check`, bit-exact vs the BF16 checkpoint) do not apply. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and logits match `transformers` loading the same `.gguf` bit-for-bit ([spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)). A Qwen4-MoE GGUF (split files: pass the first, `--hf Qwen/Qwen4-35B-A3B`) is re-laid out to HF order on import (~20 GiB written; the n-gram table is read from the `.gguf`), checked with `tests/test_gguf_qwen4.py` against llama.cpp's converter ([spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)).
+> **GGUF is an auxiliary compatibility feature.** lzllm's purpose is lossless compression of BF16 weights (ZN4-RS / EH v2); GGUF support is kept working but not extended with new quantization types or architectures ([roadmap](spec/SPEC_32_model_roadmap.md)). GGUF weights are already (lossily) quantized: `lzllm import-gguf` registers the file without copying it, the blocks are loaded zero-copy and unpacked inside the kernels, and the lossless invariants (`export --check`, bit-exact vs the BF16 checkpoint) do not apply. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and logits match `transformers` loading the same `.gguf` bit-for-bit ([spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)). A Qwen4-MoE GGUF (split files: pass the first, `--hf Qwen/Qwen4-35B-A3B`) is re-laid out to HF order on import (~20 GiB written; the n-gram table is read from the `.gguf`), checked with `tests/test_gguf_qwen4.py` against llama.cpp's converter ([spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)).
 >
-> Granite 3.x, SmolLM3, Mixtral, and Gemma 3 (4B+ multimodal) are verified against Hugging Face `transformers` on synthetic models. RoPE scaling supports `llama3`, `yarn` ([spec](spec/SPEC_33_yarn_rope.md)) and Gemma 3 `linear`. An OpenAI-compatible API is available via `lzllm api` and the TUI.
+> Granite 3.x, SmolLM3, Mixtral, GLM-4-MoE, and Gemma 3 (4B+ multimodal) are verified against Hugging Face `transformers` on synthetic models. RoPE scaling supports `llama3`, `yarn` ([spec](spec/SPEC_33_yarn_rope.md)) and Gemma 3 `linear`. An OpenAI-compatible API is available via `lzllm api` and the TUI.
 
 ---
 
@@ -114,6 +114,7 @@ The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so 
 | `LZLLM_EH_COMPACT` | `1` | Compression time: set to `0` to write `EH v2` lane lengths as `int16` (older layout, for A/B); both layouts load |
 | `LZLLM_NGRAM_REF` | `0` | Set to `1` when compressing Qwen4-MoE to reference the n-gram table (~41 GB) in the source checkpoint instead of copying it (the source must then be kept) |
 | `LZLLM_KQ_GROUPED` | `1` | Set to `0` to run GGUF k-quant MoE experts one by one in decode instead of one grouped GEMV |
+| `LZLLM_GGUF_ZEROCOPY` | `1` | Qwen3-MoE / GLM-4-MoE GGUF import: the manifest references the .gguf bytes (no copy, no extra disk); `0` writes re-laid-out `weights-*.safetensors` as before ([spec](spec/SPEC_39_glm4_moe.md)) |
 | `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 prefill: solve DeltaNet's triangular systems with a doubling inverse instead of trsm. `auto`: on gfx12 only (R9700, where rocBLAS trsm is slow), `0`: always trsm, `1`: on every GPU ([spec](spec/SPEC_37_deltanet_inverse.md)) |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
 
@@ -264,7 +265,7 @@ Even under default fused kernels, perplexity (PPL) and mean KL divergence stay o
 
 ---
 
-### 4. GGUF Models (llama.cpp k-quants, run as is)
+### 4. GGUF Models (auxiliary: llama.cpp k-quants run as is, not losslessly compressed)
 
 | Model (Config) | GPU | Format | Weights (GiB) | Load (s) | Decode (Tok/s) | Prefill (Tok/s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |

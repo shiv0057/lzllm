@@ -17,7 +17,7 @@ from .qlinear import QLinear
 PLAIN = {"Qwen2ForCausalLM", "Qwen3ForCausalLM", "LlamaForCausalLM", "MistralForCausalLM"}
 VARIANTS = {"GraniteForCausalLM", "SmolLM3ForCausalLM", "Olmo2ForCausalLM",
             "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration"}     # Gemma 3: text model only
-MOE = {"Qwen3MoeForCausalLM", "MixtralForCausalLM", "GptOssForCausalLM"}        # attention as Qwen3 / Llama, routed experts (lzllm.moe)
+MOE = {"Qwen3MoeForCausalLM", "MixtralForCausalLM", "GptOssForCausalLM", "Glm4MoeForCausalLM"}        # attention as Qwen3 / Llama, routed experts (lzllm.moe)
 SUPPORTED = PLAIN | VARIANTS | MOE
 
 
@@ -56,6 +56,15 @@ class Config:
     windows: list[int | None] | None = None     # sliding window of layer i (None: global attention)
     rope_local_theta: float | None = None
     softcap: float | None = None
+    rot_dim: int | None = None         # partial RoPE (GLM-4-MoE): only the first rot_dim of each head rotate
+    # GLM-4-MoE: first `first_dense` layers are plain MLPs (`dense_inter`), sigmoid router with a correction
+    # bias and group top-k, routing weights * routed_scale, one shared expert (`mlp.shared_experts`)
+    glm: bool = False
+    first_dense: int = 0
+    dense_inter: int = 0
+    routed_scale: float = 1.0
+    n_group: int = 1
+    topk_group: int = 1
     # gpt-oss (spec/SPEC_38_gpt_oss.md): attention sinks, q/k/v/o and expert biases, sliding / full layers
     # (windows), router softmax over the top-k logits, clamped SwiGLU (up + 1) * gate * sigmoid(alpha * gate)
     gptoss: bool = False
@@ -109,6 +118,17 @@ class Config:
             extra = dict(experts=c["num_local_experts"], top_k=c["num_experts_per_tok"], gptoss=True,
                          windows=[c["sliding_window"] if t == "sliding_attention" else None for t in lt],
                          swiglu_alpha=float(c.get("swiglu_alpha", 1.702)), swiglu_limit=float(c.get("swiglu_limit", 7.0)))
+        elif arch == "Glm4MoeForCausalLM":
+            hd = c.get("head_dim") or c["hidden_size"] // heads
+            prf = rp.get("partial_rotary_factor", c.get("partial_rotary_factor", 0.5))
+            if c.get("n_shared_experts", 1) != 1:
+                raise ValueError("GLM-4-MoE with n_shared_experts != 1 is not supported yet")
+            extra = dict(experts=c["n_routed_experts"], top_k=c["num_experts_per_tok"], route_f32=True, glm=True,
+                         norm_topk=bool(c.get("norm_topk_prob", True)), inter=c["moe_intermediate_size"],
+                         dense_inter=c["intermediate_size"], first_dense=c.get("first_k_dense_replace", 0),
+                         routed_scale=float(c.get("routed_scaling_factor", 1.0)), n_group=c.get("n_group", 1),
+                         topk_group=c.get("topk_group", 1), rot_dim=int(hd * prf),
+                         qk_norm=bool(c.get("use_qk_norm", False)))
         elif arch == "MixtralForCausalLM":
             extra = dict(experts=c["num_local_experts"], top_k=c["num_experts_per_tok"], route_f32=True)
         extra.setdefault("inter", c["intermediate_size"])
@@ -119,6 +139,8 @@ class Config:
                     rope_scaling=c.get("rope_scaling") or (rp if rp.get("rope_type", "default") != "default" else None),
                     tie=bool(c.get("tie_word_embeddings", False)), vocab=c["vocab_size"],
                     max_pos=c.get("max_position_embeddings", 32768), qk_norm=arch in ("Qwen3ForCausalLM", "Qwen3MoeForCausalLM"))
+        if "qk_norm" in extra:
+            base["qk_norm"] = extra.pop("qk_norm")
         return Config(**{**base, **extra})
 
     def kv_bytes_per_token(self) -> int:
@@ -243,17 +265,18 @@ def attention_factor(cfg: Config) -> float:
     """Factor on cos / sin (YaRN; 1 otherwise)."""
     if rope_type(cfg.rope_scaling) != "yarn":
         return 1.0
-    return yarn(cfg.rope_theta, cfg.head_dim, cfg.rope_scaling, cfg.max_pos)[1]
+    return yarn(cfg.rope_theta, cfg.rot_dim or cfg.head_dim, cfg.rope_scaling, cfg.max_pos)[1]
 
 
 def inv_freq(cfg: Config) -> torch.Tensor:
     """transformers' computation exactly (fp32 on the CPU, llama3 scaling in fp32): a float64 version differs
     in the last bit of about a third of the entries, which the bf16 tables mostly hide but OLMo-2's fp32 ones
     do not (2026-12-02, OLMo-2-1B: hidden states differed from layer 0 on an 800-token prompt)."""
-    f = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.int64).float() / cfg.head_dim))
+    d = cfg.rot_dim or cfg.head_dim
+    f = 1.0 / (cfg.rope_theta ** (torch.arange(0, d, 2, dtype=torch.int64).float() / d))
     rs = cfg.rope_scaling
     if rope_type(rs) == "yarn":
-        return yarn(cfg.rope_theta, cfg.head_dim, rs, cfg.max_pos)[0]
+        return yarn(cfg.rope_theta, d, rs, cfg.max_pos)[0]
     if rs and rs.get("rope_type", rs.get("type")) == "llama3":
         factor, lo, hi = rs["factor"], rs.get("low_freq_factor", 1.0), rs.get("high_freq_factor", 4.0)
         old = rs.get("original_max_position_embeddings", 8192)
@@ -301,6 +324,9 @@ class Rope:
 
     def apply(self, x: torch.Tensor, pos0: int, local: bool = False) -> torch.Tensor:
         """x [heads, T, hd]; local: Gemma 3 sliding-window table"""
+        d = self.cos.shape[-1]
+        if d < x.shape[-1]:             # partial RoPE (HF: rotate the first d, concatenate the rest)
+            return torch.cat([self.apply(x[..., :d], pos0, local), x[..., d:]], -1)
         T = x.shape[1]
         h = x.shape[-1] // 2
         rot = torch.cat([-x[..., h:], x[..., :h]], -1)

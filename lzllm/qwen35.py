@@ -551,6 +551,9 @@ class _Files:
 
     def parts(self, name: str) -> dict:
         meta = self.cm.manifest["tensors"][name]
+        if "src" in meta:          # GGUF bytes referenced by the manifest (copies, not views of the mmap)
+            from .gguf import load_src
+            return load_src(meta)
         f = self.h.get(meta["file"])
         if f is None:
             f = self.h[meta["file"]] = safe_open(str(self.cm.path / meta["file"]), framework="pt")

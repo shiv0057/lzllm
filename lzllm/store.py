@@ -101,7 +101,10 @@ class CompressedModel:
         if self.manifest.get("gguf"):            # GGUF-backed (lzllm import-gguf): the .gguf file holds the weights
             f = Path(self.manifest["gguf"])
             return f.stat().st_size if f.exists() else 0
-        return sum(p.stat().st_size for p in self.path.glob("weights-*.safetensors"))
+        own = sum(p.stat().st_size for p in self.path.glob("weights-*.safetensors"))
+        if any("src" in t for t in self.manifest["tensors"].values()):     # references into the .gguf files
+            own += sum(Path(f).stat().st_size for f in self.manifest.get("gguf_files", []) if Path(f).exists())
+        return own
 
     @staticmethod
     def open(path: Path) -> "CompressedModel":
@@ -115,6 +118,9 @@ class CompressedModel:
         if "ref" in meta:              # referenced in the source checkpoint (LZLLM_NGRAM_REF=1)
             with safe_open(meta["ref"]["file"], framework="pt", device=str(device)) as f:
                 return {"w": f.get_tensor(meta["ref"]["key"])}
+        if "src" in meta:              # GGUF bytes referenced by the manifest (gguf_qwen4._Writer.ref)
+            from .gguf import load_src
+            return {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in load_src(meta).items()}
         if self.manifest.get("gguf"):
             from .gguf import load_parts
             # .clone() first: the blocks are views of the .gguf mmap, and a direct .to(cuda) makes ROCm pin

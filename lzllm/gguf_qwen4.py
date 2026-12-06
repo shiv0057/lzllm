@@ -35,6 +35,9 @@ from safetensors.torch import save_file
 from .gguf import GGUF, KQUANT, TYPES
 
 SHARD_BYTES = 2 << 30
+# qwen3moe / glm4moe: reference the GGUF's bytes from the manifest instead of writing a re-laid-out copy
+# (spec/SPEC_39_glm4_moe.md §6); 0 = write weights-*.safetensors as before
+ZEROCOPY = os.environ.get("LZLLM_GGUF_ZEROCOPY", "1") != "0"
 
 
 def split_files(first: Path) -> list[Path]:
@@ -81,11 +84,11 @@ class _Tensors:
         if tn == "bf16":
             return tn, raw.view(np.uint16).reshape(ti.shape)
         if tn not in KQUANT:
-            raise ValueError(f"{n}: GGUF type {tn} not supported (Q8_0, Q2_K..Q6_K, IQ4_XS, F32, F16, BF16)")
+            raise ValueError(f"{n}: GGUF type {tn} not supported (Q8_0, Q5_1, Q2_K..Q6_K, IQ4_XS, IQ4_NL, F32, F16, BF16)")
         _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
         k = ti.shape[-1]
-        if k % 256:
-            raise ValueError(f"{n}: {tn} with {k} columns: the kernels need a multiple of 256")
+        if k % bs:
+            raise ValueError(f"{n}: {tn} with {k} columns: not whole blocks")     # (rows padded in _Writer.add)
         return tn, raw.reshape(*ti.shape[:-1], k // bs * bb)
 
     def close(self):
@@ -113,7 +116,12 @@ class _Writer:
     def add(self, name: str, tn: str, a: np.ndarray, shape: list[int], dtype: str | None = None) -> None:
         """tn: GGUF type name of `a` (f32 / bf16 / a block type)."""
         if tn in KQUANT:
-            parts = {"blk": torch.from_numpy(np.array(a, copy=True))}
+            blk = np.array(a, copy=True).reshape(-1, a.shape[-1])
+            if shape[-1] % 256:     # K not a multiple of 256 (GLM-4.5-Air experts: 1408): zero blocks up to the
+                # next 256-element step, which decode to 0 (kquant._rb, the kernels mask the columns >= K)
+                full = blk.shape[1] * (-(-shape[-1] // 256) * 256) // shape[-1]
+                blk = np.concatenate([blk, np.zeros((blk.shape[0], full - blk.shape[1]), np.uint8)], 1)
+            parts = {"blk": torch.from_numpy(blk)}
             fmt = tn
         else:
             t = torch.from_numpy(np.array(a, copy=True))
@@ -132,6 +140,21 @@ class _Writer:
         self.bytes += nb
         if self.bytes >= SHARD_BYTES:
             self.flush()
+
+    def ref(self, name: str, tn: str, src: list, shape: list[int], dtype: str | None = None) -> None:
+        """Manifest entry that points into the GGUF instead of a copy: src = [[gguf file, tensor, expert or
+        None], ...] (rows concatenated in that order), loaded by gguf.load_src."""
+        if tn in KQUANT:
+            _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
+            nb = shape[0] * (-(-shape[-1] // 256) * 256) // bs * bb
+            fmt, dt = tn, "bfloat16"
+        else:
+            dt = dtype or ("float32" if tn == "f32" else "bfloat16")
+            dt = {"bf16": "bfloat16"}.get(dt, dt)
+            nb = int(np.prod(shape)) * (4 if dt == "float32" else 2)
+            fmt = "raw"
+        self.tensors[name] = {"fmt": fmt, "shape": list(shape), "dtype": dt, "src": src, "gguf_type": tn,
+                              "nbytes": nb}
 
     def flush(self) -> None:
         if self.shard:
@@ -327,22 +350,41 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
 _MOE_LAYER = {"attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
               "attn_output": "self_attn.o_proj", "attn_q_norm": "self_attn.q_norm", "attn_k_norm": "self_attn.k_norm",
               "attn_norm": "input_layernorm", "ffn_norm": "post_attention_layernorm", "ffn_gate_inp": "mlp.gate"}
+# GLM-4-MoE (glm4moe): post-attention norm named as in Gemma, dense MLP in the first layers, shared expert,
+# router correction bias (F32 in the file and in HF: kept fp32)
+_GLM_LAYER = {**{k: v for k, v in _MOE_LAYER.items() if k != "ffn_norm"},
+              "post_attention_norm": "post_attention_layernorm", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.up_proj",
+              "ffn_down": "mlp.down_proj", "ffn_gate_shexp": "mlp.shared_experts.gate_proj",
+              "ffn_up_shexp": "mlp.shared_experts.up_proj", "ffn_down_shexp": "mlp.shared_experts.down_proj",
+              "exp_probs_b": "mlp.gate.e_score_correction"}
 _MOE_TOP = {"token_embd.weight": "model.embed_tokens.weight", "output_norm.weight": "model.norm.weight",
             "output.weight": "lm_head.weight"}
 
 
-def import_moe(first: Path, cfg: dict, out: Path, cb=None) -> dict:
-    """Write the weights of a qwen3moe GGUF to `out` with HF names; experts split per expert, gate | up rows
-    concatenated into gate_up_proj. Blocks are kept as they are (no re-quantization)."""
+def import_moe(first: Path, cfg: dict, out: Path, cb=None, arch: str = "qwen3moe") -> dict:
+    """Write the weights of a qwen3moe / glm4moe GGUF to `out` with HF names; experts split per expert, gate | up
+    rows concatenated into gate_up_proj. Blocks are kept as they are (no re-quantization). glm4moe: the MTP layers
+    after num_hidden_layers are not written (skipped)."""
     files = split_files(first)
     T = _Tensors(files)
-    L, E = cfg["num_hidden_layers"], cfg.get("num_experts") or cfg.get("num_local_experts")
+    L, E = cfg["num_hidden_layers"], cfg.get("num_experts") or cfg.get("num_local_experts") or cfg.get("n_routed_experts")
+    names = _GLM_LAYER if arch == "glm4moe" else _MOE_LAYER
     w = _Writer(out)
     done = set()
 
+    def src(gn: str, e=None) -> list:
+        return [str(T.t[gn][0].path), gn, e]
+
     def put(gn: str, hn: str) -> None:
+        hn = hn.replace("e_score_correction.bias", "e_score_correction_bias")      # exp_probs_b.bias
+        f32 = hn.endswith("e_score_correction_bias")
+        if ZEROCOPY:
+            tn = T.type(gn)
+            w.ref(hn, tn, [src(gn)], list(T.t[gn][1].shape), "float32" if f32 else None)
+            done.add(gn)
+            return
         tn, a = T.array(gn)
-        w.add(hn, tn, a, list(T.t[gn][1].shape), "bf16" if tn in ("f32", "f16") else None)
+        w.add(hn, tn, a, list(T.t[gn][1].shape), "bf16" if tn in ("f32", "f16") and not f32 else None)
         done.add(gn)
 
     for gn, hn in _MOE_TOP.items():
@@ -350,10 +392,25 @@ def import_moe(first: Path, cfg: dict, out: Path, cb=None) -> dict:
             put(gn, hn)
     for i in range(L):
         b, p = f"blk.{i}.", f"model.layers.{i}."
-        for g, h in _MOE_LAYER.items():
+        for g, h in names.items():
             for suf in ("weight", "bias"):
                 if T.has(f"{b}{g}.{suf}"):
                     put(f"{b}{g}.{suf}", f"{p}{h}.{suf}")
+        if not T.has(b + "ffn_gate_exps.weight"):        # GLM-4-MoE: dense layer
+            if cb: cb(i + 1, L, f"layer {i}")
+            continue
+        if ZEROCOPY:
+            gs, ds = T.t[b + "ffn_gate_exps.weight"][1].shape, T.t[b + "ffn_down_exps.weight"][1].shape
+            tg, tu, td = (T.type(b + f"ffn_{x}_exps.weight") for x in ("gate", "up", "down"))
+            if tg != tu:
+                raise ValueError(f"layer {i}: expert gate / up in different types ({tg}, {tu})")
+            for e in range(E):
+                w.ref(f"{p}mlp.experts.{e}.gate_up_proj.weight", tg,
+                      [src(b + "ffn_gate_exps.weight", e), src(b + "ffn_up_exps.weight", e)], [2 * gs[1], gs[2]])
+                w.ref(f"{p}mlp.experts.{e}.down_proj.weight", td, [src(b + "ffn_down_exps.weight", e)], [ds[1], ds[2]])
+            done |= {b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight", b + "ffn_down_exps.weight"}
+            if cb: cb(i + 1, L, f"layer {i}")
+            continue
         tg, ag = T.array(b + "ffn_gate_exps.weight")
         tu, au = T.array(b + "ffn_up_exps.weight")
         td, ad = T.array(b + "ffn_down_exps.weight")

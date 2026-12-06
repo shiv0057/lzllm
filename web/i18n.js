@@ -126,7 +126,7 @@
       usage_cli_0: 'TUI 起動（既定）、モデル一覧（エンジン不要で約 10 ms）、GPU・利用可能 VRAM 確認',
       usage_cli_prep: 'モデル取得・ローカル登録・無損失圧縮（<code>speed</code> / <code>balanced [--budget-gb]</code> / <code>capacity</code> / <code>none</code>・<code>--name</code>）',
       usage_cli_export: '元 safetensors のバイト完全再構築・SHA-256 検証、安全なモデル削除',
-      usage_cli_gguf: 'llama.cpp の GGUF（llama 系（Mistral を含む）・Qwen2 / Qwen3 / Qwen3-MoE・Gemma 3・Qwen3.5-MoE・Qwen4-MoE、Q2_K〜Q6_K / Q8_0 / IQ4_XS）を登録し、そのまま実行（無損失圧縮の対象外）',
+      usage_cli_gguf: 'llama.cpp の GGUF（llama 系（Mistral を含む）・Qwen2 / Qwen3 / Qwen3-MoE・Gemma 3・Qwen3.5-MoE・Qwen4-MoE・GLM-4-MoE、Q2_K〜Q6_K / Q8_0 / Q5_1 / IQ4_XS / IQ4_NL）を登録し、そのまま実行（無損失圧縮の対象外）',
       usage_cli_1: 'GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行',
       usage_cli_2: 'Prefill / Decode（256 トークン連続）の実測ベンチマーク',
       usage_cli_api: 'OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム対応）。<code>openai</code> SDK や Open WebUI から利用可能',
@@ -185,7 +185,7 @@
       models_lim_1: '<strong>GPU 要件：</strong>AMD ROCm 7.2（gfx1100 / gfx1201 検証済）、または NVIDIA Ampere（sm_80）以降の BF16 対応 GPU',
       models_lim_2: '<strong>追加アーキテクチャ：</strong>Gemma 3 / OLMo-2 / Granite / SmolLM3 は融合 ops 未適用のため既存 4 系統より低速。Granite・SmolLM3・Mixtral・Gemma 3 (4B+) は小型モデルでの検証のみ',
       models_lim_3: '<strong>未対応・備考：</strong><code>llama3</code> / <code>yarn</code> / Gemma 3 linear 以外の RoPE スケーリング（dynamic、LongRoPE 等）は未実装。Embedding 層は幅が 256 の倍数なら <code>ZN4-RS</code> で圧縮（それ以外は非圧縮）',
-      models_lim_4: '<strong>GGUF（llama.cpp）：</strong>llama 系（Mistral を含む）・Qwen2 / Qwen3 / Qwen3-MoE・Gemma 3・Qwen3.5-MoE・Qwen4-MoE の Q2_K〜Q8_0 / IQ4_XS を <code>lzllm import-gguf</code> で登録し、量子化済みのまま実行（無損失圧縮の対象外）。Llama 3.3 70B Q4_K_M が R9700 + RX 7900 XTX の VRAM に収まり 8.2 Tok/s、Qwen4-35B-A3B Q4_K_M は R9700 で 13.8 Tok/s',
+      models_lim_4: '<strong>GGUF（llama.cpp、付属機能）：</strong>本体は BF16 の無損失圧縮で、GGUF は互換のための付属機能（既存の対応を保守し、拡張はしない）。llama 系（Mistral を含む）・Qwen2 / Qwen3 / Qwen3-MoE・Gemma 3・Qwen3.5-MoE・Qwen4-MoE・GLM-4-MoE の Q2_K〜Q8_0 / IQ4_XS / IQ4_NL を <code>lzllm import-gguf</code> で登録し、量子化済みのまま実行（無損失圧縮の対象外）。Llama 3.3 70B Q4_K_M が R9700 + RX 7900 XTX の VRAM に収まり 8.2 Tok/s、Qwen4-35B-A3B Q4_K_M は R9700 で 13.8 Tok/s、GLM-4.5-Air（106B）Q2_K は 2 枚で 16.6 Tok/s',
     },
 
     en: {
@@ -306,7 +306,7 @@ Mount Fuji is approximately 3,776 meters tall...
       usage_cli_0: 'Launch TUI (default), list models (~10 ms, no engine needed), inspect GPUs &amp; usable VRAM',
       usage_cli_prep: 'Download, register local models, or compress (<code>speed</code> / <code>balanced [--budget-gb]</code> / <code>capacity</code> / <code>none</code>, <code>--name</code>)',
       usage_cli_export: 'Rebuild original safetensors byte-for-byte with SHA-256 check, or safely remove models',
-      usage_cli_gguf: 'Register a llama.cpp GGUF file (llama family incl. Mistral, Qwen2 / Qwen3 / Qwen3-MoE, Gemma 3, Qwen3.5-MoE, Qwen4-MoE; Q2_K–Q6_K / Q8_0 / IQ4_XS) and run it as is (not losslessly compressed)',
+      usage_cli_gguf: 'Register a llama.cpp GGUF file (llama family incl. Mistral, Qwen2 / Qwen3 / Qwen3-MoE, Gemma 3, Qwen3.5-MoE, Qwen4-MoE, GLM-4-MoE; Q2_K–Q6_K / Q8_0 / Q5_1 / IQ4_XS / IQ4_NL) and run it as is (not losslessly compressed)',
       usage_cli_1: 'Inspect GPU/offload placement, or run chat / one-shot prompt',
       usage_cli_2: 'Benchmark prefill &amp; continuous 256-token decode throughput',
       usage_cli_api: 'OpenAI-compatible HTTP API (<code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/models</code>, streaming) for the <code>openai</code> SDK, Open WebUI and more',
@@ -365,7 +365,7 @@ Mount Fuji is approximately 3,776 meters tall...
       models_lim_1: '<strong>GPU Requirements:</strong> AMD ROCm 7.2 (verified on gfx1100 / gfx1201) or NVIDIA Ampere (sm_80+) with BF16 support',
       models_lim_2: '<strong>Added Architectures:</strong> Gemma 3, OLMo-2, Granite, and SmolLM3 do not yet use fused RMSNorm/RoPE ops. Granite, SmolLM3, Mixtral, and Gemma 3 (4B+) are verified on synthetic models only so far',
       models_lim_3: '<strong>Not Yet Supported:</strong> RoPE scaling beyond <code>llama3</code>, <code>yarn</code> &amp; Gemma 3 linear (e.g., dynamic, LongRoPE). Embedding layers are compressed with <code>ZN4-RS</code> when their width is a multiple of 256 (otherwise kept uncompressed)',
-      models_lim_4: '<strong>GGUF (llama.cpp):</strong> Llama-family (incl. Mistral), Qwen2 / Qwen3 / Qwen3-MoE, Gemma 3, Qwen3.5-MoE and Qwen4-MoE Q2_K–Q8_0 / IQ4_XS files register with <code>lzllm import-gguf</code> and run quantized as is (not losslessly compressed). Llama 3.3 70B Q4_K_M fits in R9700 + RX 7900 XTX VRAM at 8.2 Tok/s; Qwen4-35B-A3B Q4_K_M runs at 13.8 Tok/s on R9700',
+      models_lim_4: '<strong>GGUF (llama.cpp, auxiliary):</strong> lzllm's core is lossless BF16 compression; GGUF is an auxiliary compatibility feature (maintained, not extended). Llama-family (incl. Mistral), Qwen2 / Qwen3 / Qwen3-MoE, Gemma 3, Qwen3.5-MoE, Qwen4-MoE and GLM-4-MoE Q2_K–Q8_0 / IQ4_XS / IQ4_NL files register with <code>lzllm import-gguf</code> and run quantized as is (not losslessly compressed). Llama 3.3 70B Q4_K_M fits in R9700 + RX 7900 XTX VRAM at 8.2 Tok/s; Qwen4-35B-A3B Q4_K_M runs at 13.8 Tok/s on R9700; GLM-4.5-Air (106B) Q2_K at 16.6 Tok/s on both GPUs',
     },
   };
 

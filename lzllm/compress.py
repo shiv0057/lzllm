@@ -184,6 +184,8 @@ def _iter_tensors(src: Path):
     is_moe = moe.is_moe(cfg)
     gemma_mm = (cfg.get("architectures") or ["?"])[0] == "Gemma3ForConditionalGeneration"
     ex_re = re.compile(r"(.*\.mlp\.experts)\.(\d+)\.(\w+)\.weight$")
+    mtp_re = re.compile(r"model\.layers\.(\d+)\.")
+    n_main = cfg.get("num_hidden_layers", 1 << 30) if cfg.get("num_nextn_predict_layers") else 1 << 30
     pending: dict = {}
     out = []
     for p in sorted(src.glob("*.safetensors")):
@@ -194,6 +196,9 @@ def _iter_tensors(src: Path):
         for k in f.keys():
             if is_moe:
                 name = moe.source_rename(k)
+                lm = mtp_re.match(name)
+                if lm and int(lm.group(1)) >= n_main:       # GLM-4-MoE MTP layer (not run): kept for export only
+                    out.append((DROPPED + k, _Src(f, k), p)); continue
                 m = ex_re.match(name)
                 role = m and moe.EXPERT_ROLE.get(m.group(3))
                 if role == "down":

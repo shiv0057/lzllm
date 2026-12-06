@@ -33,12 +33,12 @@
 | 種別 | 対応アーキテクチャ | 実モデル検証済み |
 | :--- | :--- | :--- |
 | **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
-| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral / gpt-oss（MXFP4 の experts はそのまま、[spec](spec/SPEC_38_gpt_oss.md)） | gpt-oss-20b、Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
-| **GGUF**（llama.cpp、そのまま実行） | Llama 系（Mistral を含む）、Qwen2 / Qwen3 / Qwen3-MoE（[spec](spec/SPEC_34_gguf_qwen3.md)）、Gemma 3、Qwen3.5-MoE（[spec](spec/SPEC_36_gguf_gemma3_qwen35.md)）、Qwen4-MoE（`qwen4exp`） · `Q2_K` / `Q3_K` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS`（`Q2_K`、`Q3_K_M`、`Q4_K_M`、`Q5_K_M`、`Q6_K`、`Q8_0`、`IQ4_XS` のファイル、[spec](spec/SPEC_35_gguf_lowbit.md)） | Llama-3.2-1B-Instruct `Q4_K_M`、Llama-3.3-70B-Instruct `Q4_K_M`、Qwen4-35B-A3B `Q4_K_M`（ggml-org）、Mistral-7B-Instruct-v0.3 / Gemma 3 12B it / Qwen3.5-35B-A3B `Q4_K_M`（bartowski） |
+| **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral / gpt-oss（MXFP4 の experts はそのまま、[spec](spec/SPEC_38_gpt_oss.md)）/ GLM-4-MoE（[spec](spec/SPEC_39_glm4_moe.md)） | gpt-oss-20b、Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
+| **GGUF**（付属機能：llama.cpp のファイルをそのまま実行、無損失圧縮の対象外） | Llama 系（Mistral を含む）、Qwen2 / Qwen3 / Qwen3-MoE（[spec](spec/SPEC_34_gguf_qwen3.md)）、Gemma 3、Qwen3.5-MoE（[spec](spec/SPEC_36_gguf_gemma3_qwen35.md)）、Qwen4-MoE（`qwen4exp`）、GLM-4-MoE（`glm4moe`、[spec](spec/SPEC_39_glm4_moe.md)） · `Q2_K` / `Q3_K` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q5_1` / `IQ4_XS` / `IQ4_NL`（`Q2_K`、`Q3_K_M`、`Q4_K_M`、`Q5_K_M`、`Q6_K`、`Q8_0`、`IQ4_XS` のファイル、[spec](spec/SPEC_35_gguf_lowbit.md)） | Llama-3.2-1B-Instruct `Q4_K_M`、Llama-3.3-70B-Instruct `Q4_K_M`、Qwen4-35B-A3B `Q4_K_M`（ggml-org）、Mistral-7B-Instruct-v0.3 / Gemma 3 12B it / Qwen3.5-35B-A3B `Q4_K_M`、GLM-4.5-Air `Q2_K`（bartowski） |
 
-> GGUF の重みはすでに（非可逆に）量子化されています。`lzllm import-gguf` はファイルをコピーせずに登録し、ブロックはそのまま（ゼロコピーで）ロードしてカーネルの中で展開します。無損失の保証（`export --check`、BF16 チェックポイントとのビット一致）は対象外です。`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では、同じ `.gguf` を読み込んだ `transformers` と隠れ状態・logits がビット単位で一致します（[spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)）。Qwen4-MoE の GGUF（分割ファイルは 1 つ目を指定、`--hf Qwen/Qwen4-35B-A3B`）は取り込み時に HF の並びへ戻して書き出し（約 20 GiB、n-gram の表は `.gguf` から読む）、llama.cpp の変換を通した `tests/test_gguf_qwen4.py` で確認（[spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)）。
+> **GGUF は互換のための付属機能です。** lzllm の目的は BF16 の重みの無損失圧縮（ZN4-RS / EH v2）で、GGUF の対応は動く状態を保ちますが、新しい量子化形式やアーキテクチャは追加しません（[計画](spec/SPEC_32_model_roadmap.md)）。GGUF の重みはすでに（非可逆に）量子化されています。`lzllm import-gguf` はファイルをコピーせずに登録し、ブロックはそのまま（ゼロコピーで）ロードしてカーネルの中で展開します。無損失の保証（`export --check`、BF16 チェックポイントとのビット一致）は対象外です。`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では、同じ `.gguf` を読み込んだ `transformers` と隠れ状態・logits がビット単位で一致します（[spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)）。Qwen4-MoE の GGUF（分割ファイルは 1 つ目を指定、`--hf Qwen/Qwen4-35B-A3B`）は取り込み時に HF の並びへ戻して書き出し（約 20 GiB、n-gram の表は `.gguf` から読む）、llama.cpp の変換を通した `tests/test_gguf_qwen4.py` で確認（[spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)）。
 >
-> Granite 3.x・SmolLM3・Mixtral・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3`、`yarn`（[spec](spec/SPEC_33_yarn_rope.md)）、Gemma 3 の `linear` に対応しています。OpenAI 互換 API は `lzllm api` と TUI で使えます。
+> Granite 3.x・SmolLM3・Mixtral・GLM-4-MoE・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3`、`yarn`（[spec](spec/SPEC_33_yarn_rope.md)）、Gemma 3 の `linear` に対応しています。OpenAI 互換 API は `lzllm api` と TUI で使えます。
 
 ---
 
@@ -114,6 +114,7 @@ cd rust && cargo build --release && cd ..
 | `LZLLM_EH_COMPACT` | `1` | 圧縮時：`0` にすると `EH v2` のレーン長を `int16` で書く（以前のレイアウト、A/B 用）。どちらのレイアウトも読める |
 | `LZLLM_NGRAM_REF` | `0` | Qwen4-MoE の圧縮時に `1` にすると、n-gram の表（約 41 GB）をコピーせず元のチェックポイントを参照する（元のファイルを消せなくなる） |
 | `LZLLM_KQ_GROUPED` | `1` | `0` にすると GGUF の k-quant の MoE の experts を decode で 1 つずつ計算する（grouped GEMV を使わない） |
+| `LZLLM_GGUF_ZEROCOPY` | `1` | Qwen3-MoE / GLM-4-MoE の GGUF の取り込みで、重みを書き直さず manifest から .gguf を直接参照する（ディスクを追加で使わない）。`0` で従来どおり `weights-*.safetensors` に並べ直す（[spec](spec/SPEC_39_glm4_moe.md)） |
 | `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 の prefill の DeltaNet で、下三角の求解を逆行列（倍々法）で行う。`auto` は gfx12（R9700 など、rocBLAS の trsm が遅い）だけ、`0` で常に trsm、`1` で全 GPU（[spec](spec/SPEC_37_deltanet_inverse.md)） |
 | `LZLLM_KQ_MM` | `1` | `0` にすると GGUF の k-quant の融合 GEMM（prefill）を使わない（decode は GEMV、`LZLLM_FUSED_MAX_M` を超える M は伸長 + GEMM） |
 
@@ -264,7 +265,7 @@ R9700 + RX 7900 XTX での測定: GEMV の `ZN4-RS` は 599 / 712 GB/s、PCIe �
 
 ---
 
-### 4. GGUF モデル（llama.cpp の k-quant をそのまま実行）
+### 4. GGUF モデル（付属機能：llama.cpp の k-quant をそのまま実行、無損失圧縮の対象外）
 
 | モデル（条件） | GPU | 形式 | 重み (GiB) | ロード (s) | Decode (Tok/s) | Prefill (Tok/s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |

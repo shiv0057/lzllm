@@ -9,6 +9,7 @@ Project guide and rules for AI coding agents working in the `lzllm` repository.
 **Non-negotiable invariants:**
 - **Zero weight loss:** Decompressed `ZN4-RS` and `EH v2` tensors must match original BF16 checkpoints bit-for-bit, and `lzllm export --check` must reproduce original safetensors files with matching SHA-256 digests.
 - **HF parity path:** With `LZLLM_FUSED_MAX_M=0` and `LZLLM_FUSED_OPS=0`, hidden states and prefill logits must match Hugging Face `transformers` bit-for-bit on the same GPU architecture.
+- **Lossless first:** The project's purpose is lossless BF16 compression. GGUF (llama.cpp quantized files) is an auxiliary compatibility feature: keep it working, but do not add new GGUF quantization types or architectures; support new models through HF BF16 checkpoints + `compress` (spec/SPEC_32_model_roadmap.md §0).
 - **Zero-copy format:** On-disk safetensors layout (`models/<name>/`) matches VRAM layout (`layout: "t16"` for tiled ZN4-RS); do not introduce load-time re-encoding.
 
 ## 2. Repository Map

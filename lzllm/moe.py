@@ -36,11 +36,32 @@ def source_rename(name: str) -> str:
 EXPERT_ROLE = {"gate_proj": "gate", "w1": "gate", "up_proj": "up", "w3": "up", "down_proj": "down", "w2": "down"}
 
 
+def route_glm(h: torch.Tensor, router: torch.Tensor, bias: torch.Tensor, c: Config):
+    """HF Glm4MoeTopkRouter: fp32 logits, sigmoid, choice by sigmoid + correction bias within the best
+    `topk_group` groups (group score: sum of its 2 best), weights = sigmoid of the chosen, normalised, *
+    routed_scaling_factor; fp32 weights."""
+    scores = F.linear(h.float(), router).sigmoid()
+    choice = scores + bias
+    T, E = choice.shape
+    if c.n_group > 1:
+        gs = choice.view(T, c.n_group, E // c.n_group).topk(2, dim=-1)[0].sum(-1)
+        gi = torch.topk(gs, k=c.topk_group, dim=-1, sorted=False)[1]
+        gm = torch.zeros_like(gs).scatter_(1, gi, 1)
+        keep = gm.unsqueeze(-1).expand(-1, c.n_group, E // c.n_group).reshape(T, E)
+        choice = choice.masked_fill(~keep.bool(), float("-inf"))
+    top_i = torch.topk(choice, k=c.top_k, dim=-1, sorted=False)[1]
+    top_v = scores.gather(1, top_i)
+    if c.norm_topk:
+        top_v = top_v / (top_v.sum(-1, keepdim=True) + 1e-20)
+    return top_v * c.routed_scale, top_i
+
+
 class LayerMoE(Layer):
     def __init__(self, cfg: Config, w: dict, index: int, experts: list[tuple[QLinear, QLinear]],
                  device: torch.device, host_experts: bool):
         super().__init__(cfg, w, fused=False, index=index)
         self.experts, self.device, self.host_experts = experts, device, host_experts
+        self.index = index
         self.stacked = None
 
     def _expert(self, e: int):
@@ -53,6 +74,12 @@ class LayerMoE(Layer):
         c = self.cfg
         if c.gptoss:
             return self.mlp_gptoss(h, w)
+        if c.glm:
+            if self.index < c.first_dense:
+                return super().mlp(h, w)
+            top_v, top_i = route_glm(h, w["router"], w["router_b"], c)
+            out = routed_experts(self, h, top_v, top_i, c.inter, c.hidden)
+            return out + super().mlp(h, w)              # shared expert (gate / up / down)
         top_v, top_i = route(h, w["router"], c.top_k, norm=c.norm_topk, keep_f32=c.route_f32)
         return routed_experts(self, h, top_v, top_i, c.inter, c.hidden)
 
@@ -166,15 +193,24 @@ class EngineMoE(Engine):
             host = dev == "host"
             run = plan.compute_host if host else dev
             w = {k: linear(pre + LAYER_KEYS[k], run) for k in ATTN}
+            moe_layer = not (cfg.glm and i < cfg.first_dense)
+            if cfg.glm:             # dense MLP (first layers) or the shared expert, as Layer.mlp's gate / up / down
+                mp = "mlp." if not moe_layer else "mlp.shared_experts."
+                w.update({k: linear(pre + mp + k + "_proj", run) for k in ("gate", "up", "down")})
             w.update({k: raw(pre + s, run) for k, s in NORM_KEYS.items() if pre + s in T})
             if cfg.gptoss:
                 w["router"] = raw(pre + "mlp.router.weight", run)
                 w["router_b"] = raw(pre + "mlp.router.bias", run)
                 w["sinks"] = raw(pre + "self_attn.sinks", run)
+            elif cfg.glm:
+                if moe_layer:       # HF keeps the router and its correction bias in fp32
+                    w["router"] = files.parts(pre + "mlp.gate.weight")["w"].to(run).float()
+                    w["router_b"] = files.parts(pre + "mlp.gate.e_score_correction_bias")["w"].to(run).float()
             else:
                 w["router"] = raw(pre + "mlp.gate.weight", run)
-            names = [(expert_name(i, e, "gate_up_proj"), expert_name(i, e, "down_proj")) for e in range(cfg.experts)]
-            stack = GROUPED and not host and can_stack(T, names)
+            names = [(expert_name(i, e, "gate_up_proj"), expert_name(i, e, "down_proj"))
+                     for e in range(cfg.experts if moe_layer else 0)]
+            stack = GROUPED and not host and bool(names) and can_stack(T, names)
             ex = [(linear(g[:-7], "cpu" if host or stack else run), linear(d[:-7], "cpu" if host or stack else run))
                   for g, d in names]
             ex_bias = None
