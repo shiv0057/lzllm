@@ -7,6 +7,10 @@ model loads by copying file bytes to the GPU; the kernels unpack the blocks (spe
   q5_k  176 B / 256: d, dmin, scales[12], qh[32], qs[128]
   q6_k  210 B / 256: ql[128], qh[64], scales i8[16], d f16
   q8_0   34 B /  32: d f16, qs i8[32]          (8 blocks form one 256-element step here)
+  q2_k    84 B / 256: scales[16] (scale 4 bits | min 4 bits), qs[64] (2 bits), d f16, dmin f16
+  q3_k   110 B / 256: hmask[32], qs[64] (2 low bits), scales[12] (16 x 6-bit, offset 32), d f16
+  iq4_xs 136 B / 256: d f16, scales_h u16, scales_l[4] (8 x 6-bit, offset 32), qs[128] (4-bit indices into
+                      the IQ4_NL table)
 
 Element e (0..255) of a 256-step, as ggml's dequantize_row_*:
   q4_k / q5_k  j = e/32, c = e/64, l = e%32: q = nibble (j%2) of qs[32c + l] (+ 16 * bit j of qh[l]);
@@ -14,6 +18,10 @@ Element e (0..255) of a 256-step, as ggml's dequantize_row_*:
   q6_k         h = e/128, quad = e%128/32: q = (ql[64h + 32(quad%2) + l] >> 4(quad/2)) & 15
                | ((qh[32h + l] >> 2 quad) & 3) << 4, minus 32;  w = d * sc[8h + 2 quad + l/16] * q
   q8_0         w = d[e/32] * qs[e]
+  q2_k / q3_k  h = e/128, j = e%128/32, s = e%32/16, l = e%16: q = (qs[32h + 16s + l] >> 2j) & 3, scale
+               index 8h + 2j + s; q2_k w = d * (sc & 15) * q - dmin * (sc >> 4); q3_k w = d * (sc - 32) *
+               (q - 4 * !(hmask[16s + l] >> 4h + j & 1))
+  iq4_xs       b = e/32, l = e%32: idx = nibble (l/16) of qs[16b + l%16]; w = d * (ls_b - 32) * kvalues[idx]
 Products are formed in fp32 like ggml (llama.cpp's GPU path also quantizes the activations to 8 bits;
 here they stay BF16 / fp32, so results agree to rounding, not bit for bit).
 
@@ -39,8 +47,9 @@ import torch
 import triton
 import triton.language as tl
 
-FMT_ID = {"q4_k": 0, "q5_k": 1, "q6_k": 2, "q8_0": 3}
-ROW_BYTES = {"q4_k": (256, 144), "q5_k": (256, 176), "q6_k": (256, 210), "q8_0": (32, 34)}   # elements, bytes per block
+FMT_ID = {"q4_k": 0, "q5_k": 1, "q6_k": 2, "q8_0": 3, "q2_k": 4, "q3_k": 5, "iq4_xs": 6}
+ROW_BYTES = {"q4_k": (256, 144), "q5_k": (256, 176), "q6_k": (256, 210), "q8_0": (32, 34), "q2_k": (256, 84),
+             "q3_k": (256, 110), "iq4_xs": (256, 136)}   # elements, bytes per block
 MM_ENABLED = os.environ.get("LZLLM_KQ_MM", "1") != "0"
 
 # arch -> fmt -> [(max M, route)], first match wins; past the last row: decode + GEMM
@@ -127,12 +136,53 @@ def _deq(B, r, kb, RB, e, FMT: tl.constexpr, PERM: tl.constexpr):
         sc = tl.load(base + 192 + h * 8 + quad * 2 + l // 16).to(tl.int8, bitcast=True).to(tl.float32)
         d = _f16(base, 208)
         w = (d * sc) * q.to(tl.float32)
-    else:
+    elif FMT == 3:
         base = B + r * RB + (kb * 8 + j) * 34
         d = _f16(base, 0)
         q = tl.load(base + 2 + l).to(tl.int8, bitcast=True).to(tl.float32)
         w = d * q
+    elif FMT == 4 or FMT == 5:
+        h = e // 128
+        jj = (e % 128) // 32
+        s = (e % 32) // 16
+        ll = e % 16
+        si = h * 8 + jj * 2 + s
+        if FMT == 4:
+            base = B + r * RB + kb * 84
+            sc = tl.load(base + si)
+            qb = tl.load(base + 16 + h * 32 + s * 16 + ll)
+            q = ((qb >> (2 * jj).to(tl.uint8)) & 3).to(tl.float32)
+            w = (_f16(base, 80) * (sc & 15).to(tl.float32)) * q - _f16(base, 82) * (sc >> 4).to(tl.float32)
+        else:
+            base = B + r * RB + kb * 110
+            lo = (tl.load(base + 96 + si % 8) >> (4 * (si // 8)).to(tl.uint8)) & 15
+            hi = (tl.load(base + 104 + si % 4) >> (2 * (si // 4)).to(tl.uint8)) & 3
+            sc = (lo | (hi << 4)).to(tl.int32) - 32
+            qb = tl.load(base + 32 + h * 32 + s * 16 + ll)
+            hm = tl.load(base + s * 16 + ll)
+            q = ((qb >> (2 * jj).to(tl.uint8)) & 3).to(tl.int32) - tl.where(((hm >> (h * 4 + jj).to(tl.uint8)) & 1) == 1, 0, 4)
+            w = (_f16(base, 108) * sc.to(tl.float32)) * q.to(tl.float32)
+    else:
+        base = B + r * RB + kb * 136
+        sh = tl.load(base + 2).to(tl.int32) | (tl.load(base + 3).to(tl.int32) << 8)
+        ls = ((tl.load(base + 4 + j // 2) >> (4 * (j % 2)).to(tl.uint8)) & 15).to(tl.int32) | (((sh >> (2 * j)) & 3) << 4)
+        qb = tl.load(base + 8 + j * 16 + l % 16)
+        idx = tl.where(l < 16, qb & 15, qb >> 4).to(tl.int32)
+        w = (_f16(base, 0) * (ls - 32).to(tl.float32)) * _iq4nl(idx)
     return w
+
+
+@triton.jit
+def _iq4nl(i):
+    """ggml kvalues_iq4nl[i] (fp32), a 4-level select tree."""
+    b0 = (i & 1) == 1
+    b1 = (i & 2) == 2
+    b2 = (i & 4) == 4
+    a0 = tl.where(b1, tl.where(b0, -65.0, -83.0), tl.where(b0, -104.0, -127.0))
+    a1 = tl.where(b1, tl.where(b0, -10.0, -22.0), tl.where(b0, -35.0, -49.0))
+    a2 = tl.where(b1, tl.where(b0, 38.0, 25.0), tl.where(b0, 13.0, 1.0))
+    a3 = tl.where(b1, tl.where(b0, 113.0, 89.0), tl.where(b0, 69.0, 53.0))
+    return tl.where(i >= 8, tl.where(b2, a3, a2), tl.where(b2, a1, a0))
 
 
 @triton.jit

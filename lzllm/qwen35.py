@@ -87,6 +87,7 @@ class Config35:
     tie: bool
     gate_act: str = "silu"      # DeltaNet output gate (Qwen4: config output_gate_type)
     rope_scaling: dict | None = None    # YaRN (spec/SPEC_33_yarn_rope.md); None: default RoPE
+    out_vtiled: bool = False    # out_proj's input columns in llama.cpp's tiled V-head order (GGUF, SPEC_36)
 
     @staticmethod
     def from_hf(c: dict) -> "Config35":
@@ -110,6 +111,7 @@ class Config35:
                         eps=t.get("rms_norm_eps", 1e-6), vocab=t["vocab_size"],
                         max_pos=t.get("max_position_embeddings", 32768),
                         rope_scaling=rp if rp.get("rope_type") == "yarn" else None,
+                        out_vtiled=bool(t.get("lzllm_out_proj_vtiled", False)),
                         tie=bool(c.get("tie_word_embeddings", t.get("tie_word_embeddings", False))))
 
     @property
@@ -288,8 +290,8 @@ class Layer35:
         b = w["b"](h)
         a = w["a"](h)
         if T == 1 and dn_kernel.supported(c, h, w["conv"]) and st[0].is_contiguous():
-            return w["out"](dn_kernel.step(c, w, qkv.reshape(1, -1).contiguous(), z.reshape(1, -1).contiguous(),
-                                           a.contiguous(), b.contiguous(), st))
+            return self._out(dn_kernel.step(c, w, qkv.reshape(1, -1).contiguous(), z.reshape(1, -1).contiguous(),
+                                            a.contiguous(), b.contiguous(), st))
         xin = torch.cat([st[0], qkv], -1)
         st[0] = xin[:, -(c.conv_k - 1):].contiguous()
         y = F.silu(F.conv1d(xin[None].to(w["conv"].dtype), w["conv"], None, groups=c.conv_dim)[0])
@@ -313,7 +315,15 @@ class Layer35:
             out, st[1] = delta_rule_chunk(q, k, v, g, beta, st[1])
         out = out.transpose(0, 1).to(h.dtype)                  # [T, Hv, dv]
         out = gated_rms_norm(out.reshape(-1, c.lv_dim), z.reshape(-1, c.lv_dim), w["norm"], c.eps, c.gate_act)
-        return w["out"](out.reshape(T, -1))
+        return self._out(out.reshape(T, -1))
+
+    def _out(self, y):
+        """out_proj of the [T, Hv * dv] DeltaNet output (V heads grouped by K head)."""
+        c = self.cfg
+        if c.out_vtiled:            # weights with tiled input columns: [g, j, d] -> [j, g, d]
+            T = y.shape[0]
+            y = y.view(T, c.lk_heads, c.lv_heads // c.lk_heads, c.lv_dim).transpose(1, 2).reshape(T, -1)
+        return self.w["out"](y)
 
     # ---- MoE
     def _expert(self, e: int):
@@ -541,6 +551,16 @@ def _expert_view(fmt: str, st: dict, e: int, n: int, k: int, rowbase: bool | Non
     return QLinear(fmt, (n, k), parts)
 
 
+def can_stack(T: dict, names: list[tuple[str, str]]) -> bool:
+    """Experts can be stacked for the grouped decode GEMV: one ZN4 / EH format for all, or GGUF k-quants with
+    one format per projection (gate_up and down may differ, e.g. Q4_K / Q6_K in Q4_K_M files)."""
+    gu = {T[g]["fmt"] for g, _ in names}
+    dn = {T[d]["fmt"] for _, d in names}
+    if len(gu | dn) == 1 and gu <= {"zn4", "eh"}:
+        return True
+    return kquant.GROUPED_ENABLED and len(gu) == 1 and len(dn) == 1 and gu | dn <= set(kquant.FMT_ID)
+
+
 def _stack_experts(ex: list[tuple[QLinear, QLinear]], dev: str):
     """Stack every expert's gate_up / down (ZN4 or EH, on the CPU) into one matrix each (`zn4.concat` /
     `eh.concat`, exact) and move them to `dev`. Returns (module, gate_up parts, down parts) for the grouped
@@ -550,7 +570,7 @@ def _stack_experts(ex: list[tuple[QLinear, QLinear]], dev: str):
     if fmt in kquant.FMT_ID:                # GGUF k-quant blocks: plain row concatenation
         for which in (0, 1):
             qs = [pair[which] for pair in ex]
-            n, k = qs[0].n, qs[0].k
+            n, k, fmt = qs[0].n, qs[0].k, qs[0].fmt     # gate_up and down may differ in format
             st = kquant.concat([{**q.parts, "_fmt": fmt} for q in qs])
             st["blk"] = st["blk"].to(dev)
             views.append([QLinear(fmt, (n, k), {"blk": st["blk"][e * n:(e + 1) * n]}) for e in range(len(qs))])
@@ -656,9 +676,7 @@ class Engine35(Engine):
             w.update({k: raw(pre + s, run, k in KEEP_DTYPE) for k, s in DENSE_RAW.items() if pre + s in T})
             w.update(self._extra(i, pre, run, linear, raw))
             names = [(expert_name(i, e, "gate_up_proj"), expert_name(i, e, "down_proj")) for e in range(cfg.experts)]
-            fmts = {T[n]["fmt"] for pair in names for n in pair}
-            stack = GROUPED and not host and len(fmts) == 1 and (fmts <= {"zn4", "eh"} or (fmts <= set(kquant.FMT_ID)
-                                                                     and kquant.GROUPED_ENABLED))
+            stack = GROUPED and not host and can_stack(T, names)
             ex = [(linear(g, "cpu" if host or stack else run), linear(d, "cpu" if host or stack else run))
                   for g, d in names]
             stacked = None

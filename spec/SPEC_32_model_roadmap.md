@@ -46,4 +46,5 @@
 | :-- | :-- | :-- |
 | 2 YaRN | 完了（小さいモデルで HF と bit 一致） | SPEC_33_yarn_rope.md |
 | 1 GGUF: Qwen2 / Qwen3 / Qwen3-MoE | 完了（Qwen3-30B-A3B Q4_K_M で確認） | SPEC_34_gguf_qwen3.md |
-| 1 GGUF: IQ4_XS / Q3_K / Q2_K、Qwen3.5 / Mistral / Gemma 3 | 未着手 | |
+| 1 GGUF: Q2_K / Q3_K / IQ4_XS | 完了（Qwen3-30B-A3B IQ4_XS / Q2_K で確認） | SPEC_35_gguf_lowbit.md |
+| 1 GGUF: Mistral / Gemma 3 / Qwen3.5-MoE | 完了（Mistral 7B、Gemma 3 12B、Qwen3.5-35B-A3B の Q4_K_M で応答を確認） | SPEC_36_gguf_gemma3_qwen35.md |

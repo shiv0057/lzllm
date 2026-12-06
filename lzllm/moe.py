@@ -17,7 +17,7 @@ from .engine import Engine, _bf16
 from .model import LAYER_KEYS, MOE, NORM_KEYS, Config, Layer, Rope, rms_norm
 from .placement import Plan
 from .qlinear import QLinear, Scratch, load_embedding
-from .qwen35 import (GROUPED, _Files, _pin_into, _stack_experts, expert_name, route, routed_experts,
+from .qwen35 import (GROUPED, _Files, can_stack, _pin_into, _stack_experts, expert_name, route, routed_experts,
                      scratch_numel)
 from .store import CompressedModel
 
@@ -109,9 +109,7 @@ class EngineMoE(Engine):
             w.update({k: raw(pre + s, run) for k, s in NORM_KEYS.items() if pre + s in T})
             w["router"] = raw(pre + "mlp.gate.weight", run)
             names = [(expert_name(i, e, "gate_up_proj"), expert_name(i, e, "down_proj")) for e in range(cfg.experts)]
-            fmts = {T[n]["fmt"] for pair in names for n in pair}
-            stack = GROUPED and not host and len(fmts) == 1 and (fmts <= {"zn4", "eh"} or (fmts <= set(kquant.FMT_ID)
-                                                                     and kquant.GROUPED_ENABLED))
+            stack = GROUPED and not host and can_stack(T, names)
             ex = [(linear(g[:-7], "cpu" if host or stack else run), linear(d[:-7], "cpu" if host or stack else run))
                   for g, d in names]
             stacked = None

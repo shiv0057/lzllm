@@ -23,6 +23,7 @@ permutations of whole blocks within a row are exact). The model directory gets s
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -80,7 +81,7 @@ class _Tensors:
         if tn == "bf16":
             return tn, raw.view(np.uint16).reshape(ti.shape)
         if tn not in KQUANT:
-            raise ValueError(f"{n}: GGUF type {tn} not supported (Q8_0, Q4_K, Q5_K, Q6_K, F32, F16, BF16)")
+            raise ValueError(f"{n}: GGUF type {tn} not supported (Q8_0, Q2_K..Q6_K, IQ4_XS, F32, F16, BF16)")
         _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
         k = ti.shape[-1]
         if k % 256:
@@ -148,12 +149,14 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
     dk, dv = t["linear_key_head_dim"], t["linear_value_head_dim"]
     r = vh // kh
     E = t["num_experts"]
-    hc_low = t.get("hc_lowrank", T.meta.get("qwen4exp.hyper_connection.low_rank"))
-    n_iq = t["indexer_n_heads"] * t["indexer_head_dim"]
+    arch = T.meta.get("general.architecture")
+    hc_low = t.get("hc_lowrank", T.meta.get(f"{arch}.hyper_connection.low_rank"))
     ltypes = t.get("layer_types") or ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(L)]
-    if T.meta.get("general.architecture") != "qwen4exp":
-        raise ValueError(f"not a Qwen4 GGUF ({T.meta.get('general.architecture')})")
-    if T.meta.get("qwen4exp.block_count") != L or T.meta.get("qwen4exp.embedding_length") != H:
+    if arch not in ("qwen4exp", "qwen35moe"):
+        raise ValueError(f"not a Qwen4 / Qwen3.5-MoE GGUF ({arch})")
+    # block_count also counts the MTP (NextN) layers, which are not imported
+    if T.meta.get(f"{arch}.block_count") - (T.meta.get(f"{arch}.nextn_predict_layers") or 0) != L \
+            or T.meta.get(f"{arch}.embedding_length") != H:
         raise ValueError("config.json does not match the GGUF file (layers / hidden size)")
     w = _Writer(out)
 
@@ -173,6 +176,14 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
         _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
         return bs, bb
 
+    # ssm_out's input columns are V channels in tiled order. Whole quantization blocks are moved back to grouped
+    # order when a block lies inside one V head; when a block spans heads (Q4_K: 256 > dv = 128) the weights are
+    # kept as they are and the engine reorders the activations instead (config `lzllm_out_proj_vtiled`)
+    # (LZLLM_GGUF_OUT_TILED=1 forces the second way, to test it on any file)
+    out_tiled = r > 1 and os.environ.get("LZLLM_GGUF_OUT_TILED") == "1" or r > 1 and any(
+        T.type(f"blk.{i}.ssm_out.weight") in KQUANT
+        and dv % next(v for v in TYPES.values() if v[0] == T.type(f"blk.{i}.ssm_out.weight"))[1]
+        for i in range(L) if ltypes[i] == "linear_attention")
     total = 3 + L
     step = 0
 
@@ -182,14 +193,23 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
         if cb: cb(step, total, msg)
 
     plain("token_embd.weight", "model.embed_tokens.weight")
-    plain("output.weight", "lm_head.weight")
-    norm("output_hc_norm.weight", "model.hyper_connection_mixer.hc_norm.weight")
-    plain("output_hc_down.weight", "model.hyper_connection_mixer.input_mix_weight_down.weight")
-    plain("output_hc_up.weight", "model.hyper_connection_mixer.input_mix_weight_up.weight")
+    if T.has("output.weight"):
+        plain("output.weight", "lm_head.weight")
+    if T.has("output_norm.weight"):
+        norm("output_norm.weight", "model.norm.weight")
+    if T.has("output_hc_norm.weight"):
+        norm("output_hc_norm.weight", "model.hyper_connection_mixer.hc_norm.weight")
+        plain("output_hc_down.weight", "model.hyper_connection_mixer.input_mix_weight_down.weight")
+        plain("output_hc_up.weight", "model.hyper_connection_mixer.input_mix_weight_up.weight")
     report("embeddings, lm_head, mixer")
     for i in range(L):
         b, p = f"blk.{i}.", f"model.layers.{i}."
+        for gn, hn in (("attn_norm", "input_layernorm"), ("post_attention_norm", "post_attention_layernorm")):
+            if T.has(b + gn + ".weight"):                  # Qwen3.5 (Qwen4 has hyper-connections instead)
+                norm(b + gn + ".weight", p + hn + ".weight")
         for blk, hf in (("hc_attn", "attn_hyper_connection"), ("hc_ffn", "mlp_hyper_connection")):
+            if not T.has(b + blk + "_norm.weight"):
+                continue
             norm(b + blk + "_norm.weight", p + hf + ".hc_norm.weight")
             plain(b + blk + "_up.weight", p + hf + ".input_mix_weight_up.weight")
             tn, a, sh = rows(b + blk + "_down_inject.weight")
@@ -197,19 +217,30 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
             w.add(p + hf + ".block_inject_weight.weight", tn, a[hc_low:], [sh[0] - hc_low, sh[1]], "bf16" if tn == "f32" else None)
         if ltypes[i] == "linear_attention":
             q = p + "linear_attn."
-            tn, a, sh = rows(b + "attn_qkv_gate.weight")
             qk, nv = 2 * kh * dk, vh * dv
-            qkv = np.concatenate([a[:qk], _vgroup(a[qk:qk + nv], kh, r, dv)])
-            w.add(q + "in_proj_qkv.weight", tn, qkv, [qk + nv, sh[1]], "bf16" if tn == "f32" else None)
-            w.add(q + "in_proj_z.weight", tn, _vgroup(a[qk + nv:], kh, r, dv), [nv, sh[1]], "bf16" if tn == "f32" else None)
-            tn, a, sh = rows(b + "ssm_beta_alpha.weight")
-            w.add(q + "in_proj_b.weight", tn, _vgroup(a[:vh], kh, r, 1), [vh, sh[1]], "bf16" if tn == "f32" else None)
-            w.add(q + "in_proj_a.weight", tn, _vgroup(a[vh:], kh, r, 1), [vh, sh[1]], "bf16" if tn == "f32" else None)
+            bf = lambda tn: "bf16" if tn == "f32" else None      # noqa: E731
+            if T.has(b + "attn_qkv_gate.weight"):              # Qwen4: [qkv | z]
+                tn, a, sh = rows(b + "attn_qkv_gate.weight")
+                (tq, aq), (tz, az) = (tn, a[:qk + nv]), (tn, a[qk + nv:])
+            else:                                               # Qwen3.5-MoE: separate (types may differ)
+                tq, aq, sh = rows(b + "attn_qkv.weight")
+                tz, az, _ = rows(b + "attn_gate.weight")
+            w.add(q + "in_proj_qkv.weight", tq, np.concatenate([aq[:qk], _vgroup(aq[qk:], kh, r, dv)]),
+                  [qk + nv, sh[1]], bf(tq))
+            w.add(q + "in_proj_z.weight", tz, _vgroup(az, kh, r, dv), [nv, sh[1]], bf(tz))
+            if T.has(b + "ssm_beta_alpha.weight"):              # Qwen4: [b | a]
+                tn, a, sh = rows(b + "ssm_beta_alpha.weight")
+                (tb, ab), (ta, aa) = (tn, a[:vh]), (tn, a[vh:])
+            else:
+                tb, ab, sh = rows(b + "ssm_beta.weight")
+                ta, aa, _ = rows(b + "ssm_alpha.weight")
+            w.add(q + "in_proj_b.weight", tb, _vgroup(ab, kh, r, 1), [vh, sh[1]], bf(tb))
+            w.add(q + "in_proj_a.weight", ta, _vgroup(aa, kh, r, 1), [vh, sh[1]], bf(ta))
             tn, a, sh = rows(b + "ssm_out.weight")          # [H, vh*dv]: input columns in tiled order
-            if tn in KQUANT:
+            if out_tiled:                                   # kept; the engine feeds it tiled inputs
+                pass
+            elif tn in KQUANT:
                 _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
-                if dv % bs:
-                    raise ValueError(f"ssm_out: {tn} blocks of {bs} do not align with V heads of {dv}")
                 a = _vgroup(a, kh, r, dv // bs * bb, axis=1)
             else:
                 a = _vgroup(a, kh, r, dv, axis=1)
@@ -229,14 +260,15 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
                 plain(b + gn + ".weight", q + hn + ".weight")
             norm(b + "attn_q_norm.weight", q + "q_norm.weight")
             norm(b + "attn_k_norm.weight", q + "k_norm.weight")
-            tq, aq, sq = rows(b + "indexer.q_proj.weight")
-            tk, ak, sk = rows(b + "indexer.k_proj.weight")
-            if tq != tk:
-                raise ValueError(f"layer {i}: indexer q / k in different types ({tq}, {tk})")
-            w.add(q + "indexer.index_qk_proj.weight", tq, np.concatenate([aq, ak]), [sq[0] + sk[0], sq[1]],
-                  "bf16" if tq == "f32" else None)
-            norm(b + "indexer.q_norm.weight", q + "indexer.q_layernorm.weight")
-            norm(b + "indexer.k_norm.weight", q + "indexer.k_layernorm.weight")
+            if T.has(b + "indexer.q_proj.weight"):          # Qwen4 only
+                tq, aq, sq = rows(b + "indexer.q_proj.weight")
+                tk, ak, sk = rows(b + "indexer.k_proj.weight")
+                if tq != tk:
+                    raise ValueError(f"layer {i}: indexer q / k in different types ({tq}, {tk})")
+                w.add(q + "indexer.index_qk_proj.weight", tq, np.concatenate([aq, ak]), [sq[0] + sk[0], sq[1]],
+                      "bf16" if tq == "f32" else None)
+                norm(b + "indexer.q_norm.weight", q + "indexer.q_layernorm.weight")
+                norm(b + "indexer.k_norm.weight", q + "indexer.k_layernorm.weight")
         # MoE
         m = p + "mlp."
         plain(b + "ffn_gate_inp.weight", m + "gate.weight")
@@ -244,14 +276,20 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
         w.add(m + "shared_expert_gate.weight", "f32", a.reshape(1, -1), [1, a.shape[-1]], "bf16")
         for gn, hn in (("ffn_gate_shexp", "gate_proj"), ("ffn_up_shexp", "up_proj"), ("ffn_down_shexp", "down_proj")):
             plain(b + gn + ".weight", m + "shared_expert." + hn + ".weight")
-        tg, ag, sg = rows(b + "ffn_gate_exps.weight")        # [E, I, H]
-        tu, au, _ = rows(b + "ffn_up_exps.weight")
         td, ad, sd = rows(b + "ffn_down_exps.weight")        # [E, H, I]
-        if tg != tu:
-            raise ValueError(f"layer {i}: expert gate / up in different types ({tg}, {tu})")
+        if T.has(b + "ffn_gate_up_exps.weight"):              # already merged [E, 2I, H]
+            tg, agu, sgu = rows(b + "ffn_gate_up_exps.weight")
+            gu = lambda e: agu[e]                               # noqa: E731
+            gshape = [sgu[1], sgu[2]]
+        else:
+            tg, ag, sg = rows(b + "ffn_gate_exps.weight")    # [E, I, H]
+            tu, au, _ = rows(b + "ffn_up_exps.weight")
+            if tg != tu:
+                raise ValueError(f"layer {i}: expert gate / up in different types ({tg}, {tu})")
+            gu = lambda e: np.concatenate([ag[e], au[e]])     # noqa: E731
+            gshape = [2 * sg[1], sg[2]]
         for e in range(E):
-            w.add(f"{m}experts.{e}.gate_up_proj.weight", tg, np.concatenate([ag[e], au[e]]), [2 * sg[1], sg[2]],
-                  "bf16" if tg == "f32" else None)
+            w.add(f"{m}experts.{e}.gate_up_proj.weight", tg, gu(e), gshape, "bf16" if tg == "f32" else None)
             w.add(f"{m}experts.{e}.down_proj.weight", td, ad[e], [sd[1], sd[2]], "bf16" if td == "f32" else None)
         # PLE
         if T.has(b + "ple_key.weight"):
@@ -267,6 +305,10 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
                   "bf16" if tn == "f32" else None)
         report(f"layer {i}")
     w.flush()
+    if not T.has("per_layer_token_embd.weight"):       # Qwen3.5: no n-gram table
+        T.close()
+        report("done")
+        return {"tensors": w.tensors, "gguf_files": [str(f) for f in files], "out_proj_vtiled": out_tiled}
     # the n-gram table stays in the .gguf file
     g, ti = T.t["per_layer_token_embd.weight"]
     if ti.type_name not in ("iq4_nl", "q8_0", "f32", "f16", "bf16"):
@@ -278,7 +320,7 @@ def import_qwen4(first: Path, cfg: dict, out: Path, cb=None) -> dict:
            "sizes": T.meta.get(pre + "head_vocab_sizes")}
     T.close()
     report("done")
-    return {"tensors": w.tensors, "ple_gguf": ple, "gguf_files": [str(f) for f in files]}
+    return {"tensors": w.tensors, "ple_gguf": ple, "gguf_files": [str(f) for f in files], "out_proj_vtiled": out_tiled}
 
 
 # ---------------------------------------------------------------------- Qwen3-MoE (spec/SPEC_34_gguf_qwen3.md)

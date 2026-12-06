@@ -28,13 +28,13 @@ import torch
 
 # ggml types: (name, block size in elements, bytes per block)
 TYPES = {0: ("f32", 1, 4), 1: ("f16", 1, 2), 8: ("q8_0", 32, 34), 12: ("q4_k", 256, 144), 13: ("q5_k", 256, 176),
-         14: ("q6_k", 256, 210),
+         14: ("q6_k", 256, 210), 10: ("q2_k", 256, 84), 11: ("q3_k", 256, 110), 23: ("iq4_xs", 256, 136),
          30: ("bf16", 1, 2)}
 TYPE_NAMES = {2: "q4_0", 3: "q4_1", 6: "q5_0", 7: "q5_1", 9: "q8_1", 10: "q2_k", 11: "q3_k", 15: "q8_k",
               16: "iq2_xxs", 17: "iq2_xs", 18: "iq3_xxs", 19: "iq1_s", 20: "iq4_nl", 21: "iq3_s", 22: "iq2_s",
               23: "iq4_xs", 29: "iq1_m"}
 
-KQUANT = ("q8_0", "q4_k", "q5_k", "q6_k")
+KQUANT = ("q8_0", "q4_k", "q5_k", "q6_k", "q2_k", "q3_k", "iq4_xs")
 _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
 
@@ -131,14 +131,23 @@ _LAYER = {"attn_q_norm": "self_attn.q_norm", "attn_k_norm": "self_attn.k_norm", 
 _TOP = {"token_embd": "model.embed_tokens", "output_norm": "model.norm", "output": "lm_head"}
 
 
-def hf_name(name: str) -> str | None:
+# Gemma 3: four norms per layer (llama.cpp's ffn_norm is the pre-feed-forward norm there)
+_LAYER_ARCH = {"gemma3": {**_LAYER, "ffn_norm": "pre_feedforward_layernorm",
+                          "post_attention_norm": "post_attention_layernorm",
+                          "post_ffw_norm": "post_feedforward_layernorm"}}
+# llama.cpp's converter stored these norms as 1 + w (Gemma3RMSNorm scales by 1 + w); the import subtracts it
+NORM_SHIFT = {"gemma3": 1.0}
+
+
+def hf_name(name: str, arch: str = "llama") -> str | None:
     """GGUF tensor name -> HF name (None: not used, e.g. rope_freqs, which config.json's rope_scaling covers)."""
     stem, _, suffix = name.rpartition(".")
     if stem in _TOP:
         return f"{_TOP[stem]}.{suffix}"
     p = stem.split(".")
-    if len(p) == 3 and p[0] == "blk" and p[2] in _LAYER:
-        return f"model.layers.{p[1]}.{_LAYER[p[2]]}.{suffix}"
+    layer = _LAYER_ARCH.get(arch, _LAYER)
+    if len(p) == 3 and p[0] == "blk" and p[2] in layer:
+        return f"model.layers.{p[1]}.{layer[p[2]]}.{suffix}"
     return None
 
 
@@ -175,7 +184,7 @@ def parts_from_raw(tn: str, raw: np.ndarray, shape: tuple, permute: int = 0) -> 
         t = torch.from_numpy(np.array(a))
         return {"w": t.view(torch.bfloat16) if tn == "bf16" else t}
     if tn not in KQUANT:
-        raise ValueError(f"GGUF type {tn} not supported (supported: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K)")
+        raise ValueError(f"GGUF type {tn} not supported (supported: F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS)")
     n, k = shape
     _, bs, bb = next(v for v in TYPES.values() if v[0] == tn)
     if k % 256:
@@ -195,6 +204,7 @@ def part_bytes(ti: TensorInfo) -> int:
 
 # ---------------------------------------------------------------------- import
 def _check_config(g: GGUF, cfg: dict) -> list[str]:
+    cfg = cfg.get("text_config", cfg)
     arch = g.meta.get("general.architecture")
     m = lambda k: g.meta.get(f"{arch}.{k}")       # noqa: E731
     want = {"block_count": cfg.get("num_hidden_layers"), "embedding_length": cfg.get("hidden_size"),
@@ -221,16 +231,22 @@ def _hf_files(hf: str | Path, files: list[str]) -> Path:
     return tmp
 
 
-def _import_qwen4(file: Path, hf: str | Path, name: str | None, cb=None) -> Path:
-    """Qwen4-MoE (llama.cpp "qwen4exp"): weights re-laid out to HF order (gguf_qwen4.py, SPEC_31)."""
+QWEN_LINEAR = {"qwen4exp": ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"),
+               "qwen35moe": ("Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM")}
+
+
+def _import_qwen4(file: Path, hf: str | Path, name: str | None, cb=None, arch: str = "qwen4exp") -> Path:
+    """Qwen4-MoE (llama.cpp "qwen4exp", SPEC_31) and Qwen3.5-MoE ("qwen35moe", SPEC_36): weights re-laid out to
+    HF order (gguf_qwen4.py)."""
     import shutil
     from .gguf_qwen4 import import_qwen4
     from .store import META_FILES, models_dir
     compat = [f"tokenizer-compat/{f}" for f in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")]
-    src = _hf_files(hf, ["config.json", "generation_config.json", *compat])
+    src = _hf_files(hf, ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+                         "chat_template.jinja", *compat])
     cfg = json.loads((src / "config.json").read_text())
-    if (cfg.get("architectures") or [""])[0] not in ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"):
-        raise ValueError(f"config.json architecture {cfg.get('architectures')} does not match a Qwen4 GGUF")
+    if (cfg.get("architectures") or [""])[0] not in QWEN_LINEAR[arch]:
+        raise ValueError(f"config.json architecture {cfg.get('architectures')} does not match a {arch} GGUF")
     name = name or file.name.split("-0000")[0].removesuffix(".gguf")
     out = models_dir() / name
     if out.exists() and any(out.iterdir()):
@@ -238,6 +254,8 @@ def _import_qwen4(file: Path, hf: str | Path, name: str | None, cb=None) -> Path
     out.mkdir(parents=True, exist_ok=True)
     try:
         man = import_qwen4(file, cfg, out, cb)
+        if man.pop("out_proj_vtiled"):
+            cfg.get("text_config", cfg)["lzllm_out_proj_vtiled"] = True
         for d in (src, src / "tokenizer-compat"):        # the root tokenizer of Qwen4 is tiktoken (remote code)
             for f in META_FILES:
                 if (d / f).exists() and f != "config.json":
@@ -250,7 +268,7 @@ def _import_qwen4(file: Path, hf: str | Path, name: str | None, cb=None) -> Path
             count[t["fmt"]] = count.get(t["fmt"], 0) + 1
         size = sum(Path(f).stat().st_size for f in man["gguf_files"])
         stored = sum(t["nbytes"] for t in man["tensors"].values())
-        man.update({"format_version": 1, "source": str(hf), "policy": "gguf", "gguf_arch": "qwen4exp",
+        man.update({"format_version": 1, "source": str(hf), "policy": "gguf", "gguf_arch": arch,
                     "stats": {"count": count, "ratio": 0, "gguf_bytes": size, "stored_bytes": stored}})
         (out / "manifest.json").write_text(json.dumps(man, indent=1))
     except BaseException:
@@ -260,7 +278,8 @@ def _import_qwen4(file: Path, hf: str | Path, name: str | None, cb=None) -> Path
 
 
 HF_ARCH = {"llama": ("LlamaForCausalLM", "MistralForCausalLM"), "qwen2": ("Qwen2ForCausalLM",),
-           "qwen3": ("Qwen3ForCausalLM",), "qwen3moe": ("Qwen3MoeForCausalLM",)}
+           "qwen3": ("Qwen3ForCausalLM",), "qwen3moe": ("Qwen3MoeForCausalLM",),
+           "gemma3": ("Gemma3ForCausalLM", "Gemma3ForConditionalGeneration")}
 
 
 def _import_moe(file: Path, hf: str | Path, name: str | None, cb=None) -> Path:
@@ -316,16 +335,16 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=No
     file = Path(file).resolve()
     g = GGUF(file)
     arch = g.meta.get("general.architecture")
-    if arch == "qwen4exp":
+    if arch in QWEN_LINEAR:
         g.close()
-        return _import_qwen4(file, hf, name, cb)
+        return _import_qwen4(file, hf, name, cb, arch)
     if arch == "qwen3moe":
         g.close()
         return _import_moe(file, hf, name, cb)
     if arch not in HF_ARCH:
-        raise ValueError(f"GGUF architecture {arch!r} not supported ({', '.join([*HF_ARCH, 'qwen4exp'])})")
+        raise ValueError(f"GGUF architecture {arch!r} not supported ({', '.join([*HF_ARCH, *QWEN_LINEAR])})")
     files = ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
-             "special_tokens_map.json"]
+             "special_tokens_map.json", "tokenizer.model", "chat_template.jinja"]
     src = Path(hf).expanduser()
     if not src.is_dir():
         from huggingface_hub import hf_hub_download
@@ -344,10 +363,11 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=No
     bad = _check_config(g, cfg)
     if bad:
         raise ValueError("config.json does not match the GGUF file: " + "; ".join(bad))
-    heads, kvh = cfg["num_attention_heads"], cfg.get("num_key_value_heads", cfg["num_attention_heads"])
+    tc = cfg.get("text_config", cfg)
+    heads, kvh = tc["num_attention_heads"], tc.get("num_key_value_heads", tc["num_attention_heads"])
     tensors, count, skipped = {}, {}, []
     for gn, ti in g.tensors.items():
-        hn = hf_name(gn)
+        hn = hf_name(gn, arch)
         if hn is None:
             skipped.append(gn); continue
         tn = ti.type_name
@@ -357,9 +377,13 @@ def import_gguf(file: str | Path, hf: str | Path, name: str | None = None, cb=No
         perm = 0 if arch != "llama" else heads if hn.endswith("q_proj.weight") else kvh if hn.endswith("k_proj.weight") else 0
         tensors[hn] = {"fmt": fmt, "shape": list(ti.shape), "gguf": gn, "gguf_type": tn, "permute": perm,
                        "nbytes": part_bytes(ti)}
+        if arch in NORM_SHIFT and hn.endswith("norm.weight"):
+            tensors[hn]["shift"] = -NORM_SHIFT[arch]
         count[tn] = count.get(tn, 0) + 1
     if "lm_head.weight" in tensors:
         cfg["tie_word_embeddings"] = False
+    if tensors["model.embed_tokens.weight"]["shape"][0] != tc["vocab_size"]:   # Gemma 3: the converter drops
+        tc["vocab_size"] = tensors["model.embed_tokens.weight"]["shape"][0]   # the unused (OOV) rows
     name = name or file.stem
     out = models_dir() / name
     out.mkdir(parents=True, exist_ok=True)
@@ -384,4 +408,7 @@ def load_parts(manifest: dict, name: str) -> dict[str, torch.Tensor]:
     f = manifest["gguf"]
     g = _open.get(f) or _open.setdefault(f, GGUF(f))
     meta = manifest["tensors"][name]
-    return parts_of(g, meta["gguf"], meta.get("permute", 0))
+    parts = parts_of(g, meta["gguf"], meta.get("permute", 0))
+    if meta.get("shift"):
+        parts["w"] = (parts["w"].float() + meta["shift"]).to(parts["w"].dtype)
+    return parts

@@ -4,7 +4,7 @@ reference dequantization (the `gguf` Python package, gguf.quants.dequantize), on
   PYTHONPATH=<dir with the gguf package> python tests/test_kquant.py [--gpu 0]
 
 Random block bytes are valid blocks (the f16 scales are set to small finite values). Checked per type
-(Q4_K, Q5_K, Q6_K, Q8_0): decode (whole matrix -> BF16) equals the reference rounded to BF16, rows (gather)
+(Q4_K, Q5_K, Q6_K, Q8_0, Q2_K, Q3_K, IQ4_XS): decode (whole matrix -> BF16) equals the reference rounded to BF16, rows (gather)
 equals the same rows, the GEMV and the fused GEMM match x @ W_ref^T (fp32) to BF16-output tolerance, and
 permuted Q / K rows (as llama.cpp's converter stores them) come out in HF row order.
 """
@@ -33,8 +33,10 @@ def check(ok, what):
 
 
 rng = np.random.default_rng(0)
-QTYPE = {"q4_k": QT.Q4_K, "q5_k": QT.Q5_K, "q6_k": QT.Q6_K, "q8_0": QT.Q8_0}
-F16_FIELDS = {"q4_k": [0, 2], "q5_k": [0, 2], "q6_k": [208], "q8_0": [0]}       # byte offsets of f16 scales
+QTYPE = {"q4_k": QT.Q4_K, "q5_k": QT.Q5_K, "q6_k": QT.Q6_K, "q8_0": QT.Q8_0, "q2_k": QT.Q2_K, "q3_k": QT.Q3_K,
+         "iq4_xs": QT.IQ4_XS}
+F16_FIELDS = {"q4_k": [0, 2], "q5_k": [0, 2], "q6_k": [208], "q8_0": [0], "q2_k": [80, 82], "q3_k": [108],
+              "iq4_xs": [0]}       # byte offsets of f16 scales
 
 
 def random_blocks(tn, n, k):
@@ -45,7 +47,7 @@ def random_blocks(tn, n, k):
     return raw.reshape(-1)
 
 
-for tn in ("q4_k", "q5_k", "q6_k", "q8_0"):
+for tn in ("q4_k", "q5_k", "q6_k", "q8_0", "q2_k", "q3_k", "iq4_xs"):
     n, k = 96, 1024
     raw = random_blocks(tn, n, k)
     ref = torch.from_numpy(gq.dequantize(raw, QTYPE[tn]).reshape(n, k).astype(np.float32))

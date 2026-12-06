@@ -384,7 +384,7 @@
                 </tr>
                 <tr>
                   <td><code>lzllm import-gguf &lt;file.gguf&gt; --hf &lt;repo|dir&gt; [--name N]</code></td>
-                  <td data-i18n-html="usage_cli_gguf">llama.cpp の GGUF（llama 系・Qwen2 / Qwen3 / Qwen3-MoE・Qwen4-MoE、Q4_K / Q5_K / Q6_K / Q8_0）を登録し、そのまま実行（無損失圧縮の対象外）</td>
+                  <td data-i18n-html="usage_cli_gguf">llama.cpp の GGUF（llama 系（Mistral を含む）・Qwen2 / Qwen3 / Qwen3-MoE・Gemma 3・Qwen3.5-MoE・Qwen4-MoE、Q2_K〜Q6_K / Q8_0 / IQ4_XS）を登録し、そのまま実行（無損失圧縮の対象外）</td>
                 </tr>
                 <tr>
                   <td><code>lzllm plan &lt;model&gt;</code> / <code>lzllm run &lt;model&gt; [--prompt "..."] [--seed N] [--template-var k=v]</code></td>
@@ -836,7 +836,7 @@
               <li data-i18n-html="models_lim_1"><strong>GPU 要件：</strong>AMD ROCm 7.2（gfx1100 / gfx1201 検証済）、または NVIDIA Ampere（sm_80）以降の BF16 対応 GPU</li>
               <li data-i18n-html="models_lim_2"><strong>追加アーキテクチャ：</strong>Gemma 3 / OLMo-2 / Granite / SmolLM3 は融合 ops 未適用のため既存 4 系統より低速。Granite・SmolLM3・Mixtral・Gemma 3 (4B+) は小型モデルでの検証のみ</li>
               <li data-i18n-html="models_lim_3"><strong>未対応・備考：</strong><code>llama3</code> / <code>yarn</code> / Gemma 3 linear 以外の RoPE スケーリング（dynamic、LongRoPE 等）は未実装。Embedding 層は幅が 256 の倍数なら <code>ZN4-RS</code> で圧縮（それ以外は非圧縮）</li>
-              <li data-i18n-html="models_lim_4"><strong>GGUF（llama.cpp）：</strong>llama 系・Qwen2 / Qwen3 / Qwen3-MoE・Qwen4-MoE の Q4_K_M / Q5_K_M / Q6_K / Q8_0 を <code>lzllm import-gguf</code> で登録し、量子化済みのまま実行（無損失圧縮の対象外）。Llama 3.3 70B Q4_K_M が R9700 + RX 7900 XTX の VRAM に収まり 8.2 Tok/s、Qwen4-35B-A3B Q4_K_M は R9700 で 13.8 Tok/s</li>
+              <li data-i18n-html="models_lim_4"><strong>GGUF（llama.cpp）：</strong>llama 系（Mistral を含む）・Qwen2 / Qwen3 / Qwen3-MoE・Gemma 3・Qwen3.5-MoE・Qwen4-MoE の Q2_K〜Q8_0 / IQ4_XS を <code>lzllm import-gguf</code> で登録し、量子化済みのまま実行（無損失圧縮の対象外）。Llama 3.3 70B Q4_K_M が R9700 + RX 7900 XTX の VRAM に収まり 8.2 Tok/s、Qwen4-35B-A3B Q4_K_M は R9700 で 13.8 Tok/s</li>
             </ul>
           </div>
         </div>
