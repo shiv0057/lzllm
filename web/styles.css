@@ -129,7 +129,29 @@ code {
 .nav-right {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 14px;
+}
+
+.github-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 8px;
+  background: var(--mantle);
+  border: 1px solid var(--surface0);
+  color: var(--subtext1);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.github-link:hover {
+  color: var(--text);
+  background: var(--elevated);
+  border-color: var(--surface2);
 }
 
 .lang-switch {
