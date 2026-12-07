@@ -174,25 +174,40 @@ def encode(w: torch.Tensor, rb: torch.Tensor | None = None) -> dict[str, torch.T
     return out
 
 
+
 @triton.jit
-def _eh_kernel(SM, BITS, RS, SL, LIM, OFF, SYM, RB, SB, X, Y, OUT, N, K, M, GI, XS,
+def _slot(P, o):
+    """P shifted by o bytes (o: int64, a multiple of P's element size): expert slots (grouped_gemv slot=)."""
+    es: tl.constexpr = P.dtype.element_ty.primitive_bitwidth // 8
+    return P + o // es
+
+@triton.jit
+def _eh_kernel(SM, BITS, RS, SL, LIM, OFF, SYM, RB, SB, X, Y, OUT, N, K, M, GI, XS, SS,
                MP: tl.constexpr, BN: tl.constexpr, MODE: tl.constexpr, ROWBASE: tl.constexpr,
                G: tl.constexpr = 4, LM: tl.constexpr = 12, GROUPED: tl.constexpr = False,
-               COMPACT: tl.constexpr = False):
+               COMPACT: tl.constexpr = False, SLOTTED: tl.constexpr = False):
     """MODE 0: decode to OUT.  MODE 1: vector GEMV/GEMM.  MODE 2: tl.dot.
 
     GROUPED (MODE 1, M = 1): G matrices of N rows stacked by `concat` (tables LIM [G, 16], OFF [G, 16],
     SYM [G, 256]); program (i, j) computes rows i*BN.. of matrix GI[j] with input X + j*XS into Y[j, :N],
-    exactly as the plain launch computes them."""
+    exactly as the plain launch computes them. SLOTTED: the matrices are expert slots SS bytes apart
+    (hostexperts.py: every part of matrix e at its base + e * SS, each one encoded on its own), so
+    every pointer moves by GI[j] * SS and the row index stays local."""
     LN: tl.constexpr = 32
     if GROUPED:
         j = tl.program_id(1)
         e = tl.load(GI + j).to(tl.int32)
         rl = tl.program_id(0) * BN + tl.arange(0, BN)
-        rn = e * N + rl
-        LIM = LIM + e * 16
-        OFF = OFF + e * 16
-        SYM = SYM + e * 256
+        if SLOTTED:
+            o = e.to(tl.int64) * SS
+            SM, BITS, RS, SL = _slot(SM, o), _slot(BITS, o), _slot(RS, o), _slot(SL, o)
+            LIM, OFF, SYM, RB, SB = _slot(LIM, o), _slot(OFF, o), _slot(SYM, o), _slot(RB, o), _slot(SB, o)
+            rn = rl
+        else:
+            rn = e * N + rl
+            LIM = LIM + e * 16
+            OFF = OFF + e * 16
+            SYM = SYM + e * 256
         X = X + j * XS
         Y = Y + j * N
     else:
@@ -280,7 +295,7 @@ def matmul(x: torch.Tensor, p: dict, n: int, k: int, out: torch.Tensor | None = 
         cb, _, warps = tuning.get("eh.dot", x.device)
         bn, mode, mp = _bn(n, max(cb, 16)), 2, 16
     with torch.cuda.device(x.device):   # Triton launches on the *current* device
-        _eh_kernel[(n // bn,)](*_args(p), x, y, y, n, k, m, x, 0, MP=mp, BN=bn, MODE=mode, ROWBASE=_rowbase(p),
+        _eh_kernel[(n // bn,)](*_args(p), x, y, y, n, k, m, x, 0, 0, MP=mp, BN=bn, MODE=mode, ROWBASE=_rowbase(p),
                                  COMPACT=_compact(p), num_warps=warps)
     return y
 
@@ -290,7 +305,7 @@ def decode(p: dict, n: int, k: int, out: torch.Tensor) -> torch.Tensor:
     cb, _, warps = tuning.get("eh.dec", out.device)
     bn = _bn(n, cb)
     with torch.cuda.device(out.device):   # Triton launches on the *current* device
-        _eh_kernel[(n // bn,)](*_args(p), out, out, out, n, k, 1, out, 0, MP=1, BN=bn, MODE=0,
+        _eh_kernel[(n // bn,)](*_args(p), out, out, out, n, k, 1, out, 0, 0, MP=1, BN=bn, MODE=0,
                                ROWBASE=_rowbase(p), COMPACT=_compact(p), num_warps=warps)
     return out
 
@@ -313,16 +328,19 @@ def concat(ps: list[dict]) -> dict:
             "_rowbase": any(_rowbase(p) for p in ps), **({"sbase": cat("sbase")} if _compact(ps[0]) else {})}
 
 
-def grouped_gemv(x: torch.Tensor, p: dict, gi: torch.Tensor, n: int, k: int, out: torch.Tensor | None = None) -> torch.Tensor:
+def grouped_gemv(x: torch.Tensor, p: dict, gi: torch.Tensor, n: int, k: int, out: torch.Tensor | None = None,
+                 slot: int = 0) -> torch.Tensor:
     """y[j] = x[j or 0] @ W_{gi[j]}^T for the matrices stacked by `concat` ([n, k] each); gi stays on the GPU.
     Bit-identical to matmul(x[j], W_{gi[j]}) (a tensor-wide-symbol matrix decodes the same with ROWBASE,
-    its rbase being all zero)."""
+    its rbase being all zero). slot > 0: p holds the parts of matrix 0 of expert slots `slot` bytes apart
+    (hostexperts.py; may be host memory the kernel reads over PCIe)."""
     g = gi.numel()
     y = out if out is not None else torch.empty(g, n, dtype=torch.bfloat16, device=x.device)
     cb, _, warps = tuning.get("eh.m1", x.device)
     bn = _bn(n, cb)
     xs = 0 if x.shape[0] == 1 else k
     with torch.cuda.device(x.device):
-        _eh_kernel[(n // bn, g)](*_args(p), x, y, y, n, k, 1, gi, xs, MP=1, BN=bn, MODE=1,
-                                 ROWBASE=bool(p["_rowbase"]), GROUPED=True, COMPACT=_compact(p), num_warps=warps)
+        _eh_kernel[(n // bn, g)](*_args(p), x, y, y, n, k, 1, gi, xs, slot, MP=1, BN=bn, MODE=1,
+                                 ROWBASE=bool(p["_rowbase"]), GROUPED=True, COMPACT=_compact(p),
+                                 SLOTTED=slot > 0, num_warps=warps)
     return y

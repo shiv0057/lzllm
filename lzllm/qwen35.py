@@ -32,6 +32,7 @@ from .gpu import GPUInfo
 import os
 
 from .kernels import eh, kquant, ops, zn4
+from . import hostexperts
 from .placement import WORKSPACE, Plan, head_decode_bytes
 from .qlinear import QLinear, Scratch, load_embedding
 from .kernels import deltanet as dn_kernel
@@ -291,6 +292,7 @@ class Layer35:
         self.kind = cfg.layer_types[i]
         self.host_experts = host_experts       # experts in pinned host memory: stage the picked ones per call
         self.stacked = None    # (zn4 | eh, gate_up parts, down parts): all experts stacked along N (grouped decode GEMV)
+        self.host = None       # hostexperts.HostExperts: offloaded experts in host slots (SPEC_40)
 
     # ---- token mixers
     def attention(self, h, pos0, kv, rope):
@@ -364,6 +366,8 @@ class Layer35:
 
     # ---- MoE
     def _expert(self, e: int):
+        if self.host is not None:
+            return self.host.expert(e, self.device)
         gu, dn = self.experts[e]
         if self.host_experts:
             gu, dn = gu.to(self.device, non_blocking=True), dn.to(self.device, non_blocking=True)
@@ -402,10 +406,16 @@ def route(h: torch.Tensor, router: torch.Tensor, top_k: int, norm: bool = True, 
 
 def routed_experts(self, h, top_v, top_i, inter: int, hidden: int):
     """sum_k top_v * expert_k(h), HF's eager expert loop order. `self` holds experts [(gate_up, down)],
-    stacked, host_experts and device (Layer35 / moe.LayerMoE)."""
+    stacked, host, host_experts and device (Layer35 / moe.LayerMoE)."""
     out = torch.zeros_like(h)
     T = h.shape[0]
-    if T == 1 and self.stacked is not None:
+    if T == 1 and self.host is not None:
+        # offloaded experts in host slots: the same grouped GEMV, reading them over PCIe or after one
+        # transfer per picked expert (hostexperts.py); bit-identical to the loop below
+        ids, perm = torch.sort(top_i[0])
+        y = self.host.grouped(h, *self.host.prepare(ids, self.device), ops.silu_mul)
+        out = ops.weighted_seq_sum(y, top_v[0, perm])
+    elif T == 1 and self.stacked is not None:
         # one launch for the gate_up GEMVs of the k picked experts, one for their down GEMVs, no host sync.
         # Bit-identical to the loop below: ascending expert id, same kernels, bf16 sums in the same order.
         ids, perm = torch.sort(top_i[0])
@@ -632,7 +642,7 @@ def _pin_into(qs: list[QLinear]) -> None:
     ALIGN = 256
     sizes = [(t.numel() * t.element_size() + ALIGN - 1) // ALIGN * ALIGN
              for q in qs for k, t in q.parts.items() if not k.startswith("_")]
-    buf = torch.empty(sum(sizes), dtype=torch.uint8).pin_memory()
+    buf = gpu.pinned(sum(sizes))
     off = 0
     for q in qs:
         for k, t in list(q.parts.items()):
@@ -719,13 +729,16 @@ class Engine35(Engine):
             stack = GROUPED and not host and can_stack(T, names)
             ex = [(linear(g, "cpu" if host or stack else run), linear(d, "cpu" if host or stack else run))
                   for g, d in names]
-            stacked = None
-            if host:
+            stacked = he = None
+            if host and hostexperts.eligible(ex):
+                he, ex = hostexperts.HostExperts(ex), []
+            elif host:
                 _pin_into([q for pair in ex for q in pair])
             elif stack:
                 stacked, ex = _stack_experts(ex, run)
             self.layers.append(self.LAYER(cfg, i, w, ex, torch.device(run), host))
             self.layers[-1].stacked = stacked
+            self.layers[-1].host = he
             self.layer_dev.append(torch.device(run))
             self.state.append(self._new_state(i, run))
             files.close()
@@ -738,6 +751,7 @@ class Engine35(Engine):
         self.state_len = 0              # tokens absorbed by the linear-attention states
         self.use_graphs = False
         self.host_layers = [i for i, d in enumerate(plan.layers) if d == "host"]
+        self.host_mode = hostexperts.choose(self.layers, ops.silu_mul)
         self._reset_state()
         report("ready")
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from . import gpu
+from . import gpu, hostexperts
 from .kernels import kquant, ops
 from .engine import Engine, _bf16
 from .model import LAYER_KEYS, MOE, NORM_KEYS, Config, Layer, Rope, rms_norm, rms_norm_f32w
@@ -63,8 +63,11 @@ class LayerMoE(Layer):
         self.experts, self.device, self.host_experts = experts, device, host_experts
         self.index = index
         self.stacked = None
+        self.host = None       # hostexperts.HostExperts: offloaded experts in host slots (SPEC_40)
 
     def _expert(self, e: int):
+        if self.host is not None:
+            return self.host.expert(e, self.device)
         gu, dn = self.experts[e]
         if self.host_experts:
             gu, dn = gu.to(self.device, non_blocking=True), dn.to(self.device, non_blocking=True)
@@ -92,19 +95,26 @@ class LayerMoE(Layer):
         logits = F.linear(h, w["router"], w["router_b"])
         top_v, top_i = torch.topk(logits, c.top_k, dim=-1)
         scores = F.softmax(top_v, dim=1, dtype=top_v.dtype)
-        I = self.experts[0][0].n // 2
+        I = (self.host.n[0] if self.host is not None else self.experts[0][0].n) // 2
         from .qlinear import FUSED_MAX_M
-        if h.shape[0] == 1 and self.stacked is not None and FUSED_MAX_M != 0:
+        if h.shape[0] == 1 and (self.stacked is not None or self.host is not None) and FUSED_MAX_M != 0:
             # decode: one grouped GEMV for the k gate_up, one for the k down (ascending expert id, no host sync);
             # the same kernels, bias adds and combine order as the loop below
             ids, perm = torch.sort(top_i[0])
-            mod, gu_st, dn_st = self.stacked
+            if self.host is not None:           # offloaded: slotted grouped GEMV (hostexperts.py)
+                gp, dp, gi, slot = self.host.prepare(ids, self.device)
+                m0, m1 = (hostexperts._MOD[f] for f in self.host.fmt)
+                gg = lambda which, x, n, k: (m0 if which == 0 else m1).grouped_gemv(x, gp if which == 0 else dp,
+                                                                                    gi, n, k, slot=slot)
+            else:
+                mod, gu_st, dn_st = self.stacked
+                gg = lambda which, x, n, k: mod.grouped_gemv(x, gu_st if which == 0 else dn_st, ids, n, k)
             bg, bd = self.ex_bias_st
-            y = mod.grouped_gemv(h, gu_st, ids, 2 * I, c.hidden) + bg[ids]
+            y = gg(0, h, 2 * I, c.hidden) + bg[ids]
             gate = y[:, :I].clamp(max=c.swiglu_limit)
             up = y[:, I:].clamp(min=-c.swiglu_limit, max=c.swiglu_limit)
             z = (up + 1) * (gate * torch.sigmoid(gate * c.swiglu_alpha))
-            y = mod.grouped_gemv(z, dn_st, ids, c.hidden, I) + bd[ids]
+            y = gg(1, z, c.hidden, I) + bd[ids]
             return ops.weighted_seq_sum(y, scores[0, perm])
         out = torch.zeros_like(h)
         if h.shape[0] == 1:
@@ -218,13 +228,16 @@ class EngineMoE(Engine):
                 ex_bias = [(g.bias.to(run), d.bias.to(run)) for g, d in ex]
                 for g, d in ex:
                     g.bias = d.bias = None
-            stacked = None
-            if host:
+            stacked = he = None
+            if host and hostexperts.eligible(ex):
+                he, ex = hostexperts.HostExperts(ex), []
+            elif host:
                 _pin_into([q for pair in ex for q in pair])
             elif stack:
                 stacked, ex = _stack_experts(ex, run)
             self.layers.append(LayerMoE(cfg, w, i, ex, torch.device(run), host))
             self.layers[-1].stacked = stacked
+            self.layers[-1].host = he
             self.layers[-1].ex_bias = ex_bias
             if ex_bias is not None:
                 self.layers[-1].ex_bias_st = (torch.stack([b for b, _ in ex_bias]), torch.stack([b for _, b in ex_bias]))
@@ -241,6 +254,7 @@ class EngineMoE(Engine):
         self.use_graphs = False
         self.stager = None
         self.host_layers = [i for i, d in enumerate(plan.layers) if d == "host"]
+        self.host_mode = hostexperts.choose(self.layers, ops.silu_mul)
         report("ready")
 
     @torch.inference_mode()

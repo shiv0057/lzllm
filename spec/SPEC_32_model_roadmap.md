@@ -58,3 +58,4 @@ lzllm の目的は、BF16 の重みを可逆圧縮（ZN4-RS / EH v2）したま�
 | 1 GGUF: Mistral / Gemma 3 / Qwen3.5-MoE | 完了（Mistral 7B、Gemma 3 12B、Qwen3.5-35B-A3B の Q4_K_M で応答を確認） | SPEC_36_gguf_gemma3_qwen35.md |
 | GLM-4-MoE（HF・GGUF） | HF 形式は小さいモデルで HF と bit 一致。GLM-4.5-Air は BF16 で約 206 GiB のため、このマシンでは GGUF（付属機能）の Q2_K でのみ実モデルを確認 | SPEC_39_glm4_moe.md |
 | gpt-oss | 20B 完了（小さいモデルで HF と bit 一致、実モデルで応答と bench を確認）。120B は未確認 | SPEC_38_gpt_oss.md |
+| 1 圧縮した expert のホスト退避 | 完了（スロット形式の grouped GEMV、ゼロコピー / 一括コピーを GPU ごとに自動選択、ピン留めの確保を過不足なしに。Qwen4-35B-A3B の 8 層退避で decode 12 Tok/s ≈ 全部 VRAM） | SPEC_40_host_expert_offload.md |

@@ -166,8 +166,8 @@ class Engine:
             if name + ".bias" in T:
                 bias = _bf16(self.cm.load_parts(name + ".bias", run_dev if dev == "host" else load_dev)["w"])
             q = QLinear(meta["fmt"], tuple(meta["shape"]), parts, bias)
-            if pin:
-                q.parts = {k: (v.pin_memory() if isinstance(v, torch.Tensor) else v) for k, v in q.parts.items()}
+            if pin:         # exact-size page-locked copies (pin_memory() rounds up to a power of two)
+                q.parts = {k: (gpu.pin(v) if isinstance(v, torch.Tensor) else v) for k, v in q.parts.items()}
             return q
 
         def load_raw(name: str, dev: str) -> torch.Tensor:
@@ -213,7 +213,7 @@ class Engine:
                 q = QLinear.merge(qs)
                 del qs
                 if host:
-                    q.parts = {k: (v.pin_memory() if isinstance(v, torch.Tensor) else v) for k, v in q.parts.items()}
+                    q.parts = {k: (gpu.pin(v) if isinstance(v, torch.Tensor) else v) for k, v in q.parts.items()}
                     if q.bias is not None:
                         q.bias = q.bias.to(run_dev)
                     w[gname] = q

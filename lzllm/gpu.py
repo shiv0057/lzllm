@@ -105,3 +105,43 @@ def list_gpus() -> list[GPUInfo]:
         out.append(GPUInfo(i, p.name, arch, total, max(0, min(cap, total - used_by_others) - torch.cuda.memory_reserved(i)),
                            ok, note, pci))
     return out
+
+
+class _PinnedMap(__import__("mmap").mmap):
+    """Anonymous mapping registered with the GPU runtime (page-locked, mapped into the device address
+    space); unregistered when the last tensor over it is gone (torch.frombuffer holds a reference)."""
+    registered = False
+
+    def __del__(self):
+        if self.registered:
+            import ctypes
+            torch.cuda.cudart().cudaHostUnregister(ctypes.addressof(ctypes.c_char.from_buffer(self)))
+            self.registered = False
+
+
+def pinned(nbytes: int) -> torch.Tensor:
+    """Page-locked host buffer of exactly `nbytes` (uint8, zero-filled) that GPU kernels can also read
+    directly (zero-copy). torch's pin_memory() rounds every allocation up to a power of two (1.14 GiB ->
+    2 GiB), which doubled the host memory of offloaded models (spec/SPEC_40_host_expert_offload.md §2).
+    Falls back to pin_memory() if registration fails."""
+    import ctypes
+    import mmap
+    n = max(int(nbytes), 1)
+    try:
+        m = _PinnedMap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        ptr = ctypes.addressof(ctypes.c_char.from_buffer(m))
+        rt = torch.cuda.cudart()
+        if rt.cudaHostRegister(ptr, n, 3) != rt.cudaError.success:        # portable | mapped
+            raise RuntimeError("cudaHostRegister failed")
+        m.registered = True
+        return torch.frombuffer(m, dtype=torch.uint8, count=n)
+    except Exception:
+        return torch.zeros(n, dtype=torch.uint8).pin_memory()
+
+
+def pin(t: torch.Tensor) -> torch.Tensor:
+    """Copy of host tensor t in an exact-size page-locked buffer (see pinned)."""
+    nb = t.numel() * t.element_size()
+    out = pinned(nb).view(t.dtype)[: t.numel()].view(t.shape) if nb else t.pin_memory()
+    out.copy_(t)
+    return out

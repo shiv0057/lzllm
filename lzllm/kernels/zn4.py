@@ -66,10 +66,18 @@ def estimate_nbytes(hist_rows: torch.Tensor, k: int) -> int:
     return n * k + n * k // 2 + n + 4 * (n + 1) + 3 * esc
 
 
+
 @triton.jit
-def _zn4_kernel(SM, NB, RP, EC, EE, RB, X, Y, OUT, N, K, M, B0r, GI, XS,
+def _slot(P, o):
+    """P shifted by o bytes (o: int64, a multiple of P's element size): expert slots (grouped_gemv slot=)."""
+    es: tl.constexpr = P.dtype.element_ty.primitive_bitwidth // 8
+    return P + o // es
+
+@triton.jit
+def _zn4_kernel(SM, NB, RP, EC, EE, RB, X, Y, OUT, N, K, M, B0r, GI, XS, SS,
                 MP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, EB: tl.constexpr, MODE: tl.constexpr,
-                TILED: tl.constexpr, PREFETCH: tl.constexpr = True, GROUPED: tl.constexpr = False):
+                TILED: tl.constexpr, PREFETCH: tl.constexpr = True, GROUPED: tl.constexpr = False,
+                SLOTTED: tl.constexpr = False):
     """MODE 0: decode to OUT (bf16 [N, K]).  MODE 1: vector GEMV/GEMM.  MODE 2: tl.dot.
 
     TILED: sm / nib stored as [N/16][K/256][16][256 | 128] tiles (each 16x256 block contiguous),
@@ -77,11 +85,17 @@ def _zn4_kernel(SM, NB, RP, EC, EE, RB, X, Y, OUT, N, K, M, B0r, GI, XS,
 
     GROUPED (MODE 1, M = 1): the parts are G matrices of N rows each stacked along N (`concat`); program
     (i, j) computes rows i*BN.. of matrix GI[j] with input X + j*XS into Y[j, :N]. Every row is computed
-    exactly as in the plain launch (same loop, same reduction order), only the row index is shifted."""
+    exactly as in the plain launch (same loop, same reduction order), only the row index is shifted.
+    SLOTTED: expert slots SS bytes apart (hostexperts.py), every pointer moves by GI[j] * SS, rows stay local."""
     if GROUPED:
         j = tl.program_id(1)
         rl = tl.program_id(0) * BN + tl.arange(0, BN)
-        rn = tl.load(GI + j).to(tl.int32) * N + rl
+        if SLOTTED:
+            o = tl.load(GI + j).to(tl.int64) * SS
+            SM, NB, RP, EC, EE, RB = _slot(SM, o), _slot(NB, o), _slot(RP, o), _slot(EC, o), _slot(EE, o), _slot(RB, o)
+            rn = rl
+        else:
+            rn = tl.load(GI + j).to(tl.int32) * N + rl
         X = X + j * XS
         Y = Y + j * N
     else:
@@ -329,25 +343,27 @@ def matmul(x: torch.Tensor, p: dict[str, torch.Tensor], n: int, k: int, out: tor
         cb, ck, warps = tuning.get("zn4.dot", x.device)
         bn, bk, mode, mp = _bn(n, max(cb, 16)), _bk(k, ck), 2, 16
     with torch.cuda.device(x.device):   # Triton launches on the *current* device
-        _zn4_kernel[(n // bn,)](*_args(p), x, y, y, n, k, m, B0, x, 0, MP=mp, BN=bn, BK=bk, EB=16, MODE=mode,
+        _zn4_kernel[(n // bn,)](*_args(p), x, y, y, n, k, m, B0, x, 0, 0, MP=mp, BN=bn, BK=bk, EB=16, MODE=mode,
                                  TILED=bool(p.get("_tiled")), PREFETCH=PREFETCH, num_warps=warps)
     return y
 
 
 def grouped_gemv(x: torch.Tensor, p: dict[str, torch.Tensor], gi: torch.Tensor, n: int, k: int,
-                 out: torch.Tensor | None = None) -> torch.Tensor:
+                 out: torch.Tensor | None = None, slot: int = 0) -> torch.Tensor:
     """y[j] = x[j or 0] @ W_{gi[j]}^T for the matrices W_0, W_1, .. ([n, k] each) stacked in p (`concat`).
 
     x: [1, k] (same input for every j) or [G, k]; gi: int tensor [G] on the GPU (read by the kernel, so the
-    caller never synchronises). Bit-identical to matmul(x[j], W_{gi[j]}) for each j."""
+    caller never synchronises). Bit-identical to matmul(x[j], W_{gi[j]}) for each j. slot > 0: p holds the parts
+    of matrix 0 of expert slots `slot` bytes apart (hostexperts.py; may be host memory read over PCIe)."""
     g = gi.numel()
     y = out if out is not None else torch.empty(g, n, dtype=torch.bfloat16, device=x.device)
     cb, ck, warps = tuning.get("zn4.m1", x.device)
     bn, bk = _bn(n, cb), _bk(k, ck)
     xs = 0 if x.shape[0] == 1 else k
     with torch.cuda.device(x.device):
-        _zn4_kernel[(n // bn, g)](*_args(p), x, y, y, n, k, 1, B0, gi, xs, MP=1, BN=bn, BK=bk, EB=16, MODE=1,
-                                  TILED=bool(p.get("_tiled")), PREFETCH=PREFETCH, GROUPED=True, num_warps=warps)
+        _zn4_kernel[(n // bn, g)](*_args(p), x, y, y, n, k, 1, B0, gi, xs, slot, MP=1, BN=bn, BK=bk, EB=16, MODE=1,
+                                  TILED=bool(p.get("_tiled")), PREFETCH=PREFETCH, GROUPED=True,
+                                  SLOTTED=slot > 0, num_warps=warps)
     return y
 
 
@@ -356,7 +372,7 @@ def decode(p: dict[str, torch.Tensor], n: int, k: int, out: torch.Tensor) -> tor
     cb, ck, warps = tuning.get("zn4.dec", out.device)
     bn = _bn(n, cb)
     with torch.cuda.device(out.device):   # Triton launches on the *current* device
-        _zn4_kernel[(n // bn,)](*_args(p), out, out, out, n, k, 1, B0, out, 0, MP=1, BN=bn, BK=_bk(k, ck), EB=16, MODE=0,
+        _zn4_kernel[(n // bn,)](*_args(p), out, out, out, n, k, 1, B0, out, 0, 0, MP=1, BN=bn, BK=_bk(k, ck), EB=16, MODE=0,
                                 TILED=bool(p.get("_tiled")), PREFETCH=PREFETCH, num_warps=warps)
     return out
 
