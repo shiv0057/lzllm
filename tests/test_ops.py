@@ -117,6 +117,36 @@ for gi in range(torch.cuda.device_count()):
         rs = ((sd.float() - ref).abs().max() / ref.abs().max()).item()
         assert rel < max(2e-2, 2 * rs), (rel, rs)
         print(f"cuda:{gi} decode attn H{H}/KV{KV} hd{hd} T={T} L={L} W={W}: max rel {rel:.1e} (sdpa {rs:.1e})")
+    # batched decode (spec/SPEC_48 §3.1): rows at their own positions / KV slots of caches [slots, KV, ctx, hd];
+    # qkv_rope bit-identical to one row at a time, decode attention to each sequence alone when the split is the
+    # same (lengths <= SPLIT_MIN, or all equal), else within the fp32 attention's rounding
+    S_, ctx_ = 5, 3000
+    for H, KV, hd, W, sinks_, pos in ((32, 8, 128, None, None, [4, 100, 250, 7]), (32, 8, 128, None, None, [2999, 17, 1200]),
+                                      (32, 8, 128, None, None, [900, 900, 900]), (64, 8, 64, 128, True, [5, 700, 2000]),
+                                      (8, 1, 256, 512, None, [300, 2500, 9])):
+        B = len(pos)
+        slots = [4, 0, 2, 3][:B]
+        cb = dataclasses.replace(cfg, heads=H, kv_heads=KV, head_dim=hd)
+        rp = Rope(cb, ctx_, d)
+        K1, V1 = bf(S_, KV, ctx_, hd), bf(S_, KV, ctx_, hd)
+        K2, V2 = K1.clone(), V1.clone()
+        qkv = bf(B, (H + 2 * KV) * hd)
+        qn, kn = bf(hd, sc=0.1) + 1, bf(hd, sc=0.1) + 1
+        bt = ops.Batch(pos, slots)
+        qb = ops.qkv_rope(qkv, cb, qn, kn, rp.cos, rp.sin, bt, K1, V1)
+        q1 = torch.cat([ops.qkv_rope(qkv[b:b + 1], cb, qn, kn, rp.cos, rp.sin, pos[b], K2[slots[b]], V2[slots[b]])
+                        for b in range(B)], 1)
+        assert torch.equal(qb, q1) and torch.equal(K1, K2) and torch.equal(V1, V2), "qkv_rope batch"
+        sk = bf(H, sc=2.0) if sinks_ else None
+        ob = ops.decode_attention(qb, K1, V1, bt, hd ** -0.5, W, sk)
+        o1 = torch.cat([ops.decode_attention(qb[:, b:b + 1].contiguous(), K1[slots[b]], V1[slots[b]], pos[b], hd ** -0.5, W, sk)
+                        for b in range(B)])
+        spans = [min(p + 1, W) if W else p + 1 for p in pos]
+        same = max(spans) <= ops.SPLIT_MIN or len(set(spans)) == 1
+        rel = ((ob.float() - o1.float()).abs().max() / o1.float().abs().max()).item()
+        assert (torch.equal(ob, o1) if same else rel < 2e-2), (same, rel)
+        print(f"cuda:{gi} batched decode H{H}/KV{KV} hd{hd} W={W} pos={pos}: qkv_rope bit-identical, attention "
+              f"{'bit-identical' if torch.equal(ob, o1) else f'max rel {rel:.1e}'}")
     E, I, ids = 32, 2880, torch.tensor([1, 4, 9, 30], device=d)
     y, bg = bf(4, 2 * I, sc=4.0), bf(E, 2 * I, sc=0.5)
     yb = y + bg[ids]

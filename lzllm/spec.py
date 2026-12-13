@@ -111,8 +111,10 @@ def probs(logits: torch.Tensor, temperature: float, top_k: int, top_p: float) ->
     return torch.zeros_like(lg).scatter_(-1, i, pr)
 
 
-def verify(logits: torch.Tensor, draft: list[int], temperature: float, top_k: int, top_p: float) -> tuple[int, int]:
-    """logits [k + 1, V] of a verification forward, draft [k] -> (accepted count a, the token after them)."""
+def verify(logits: torch.Tensor, draft: list[int], temperature: float, top_k: int, top_p: float,
+           gen: torch.Generator | None = None) -> tuple[int, int]:
+    """logits [k + 1, V] of a verification forward, draft [k] -> (accepted count a, the token after them).
+    gen: the request's random generator (None: torch's global one)."""
     k = len(draft)
     if temperature <= 0:
         g = logits.argmax(-1).tolist()
@@ -123,13 +125,13 @@ def verify(logits: torch.Tensor, draft: list[int], temperature: float, top_k: in
     P = probs(logits, temperature, top_k, top_p)
     d = torch.tensor(draft, dtype=torch.long, device=P.device)
     rows = torch.arange(k, device=P.device)
-    acc = torch.rand(k, device=P.device) < P[rows, d]
+    acc = torch.rand(k, device=P.device, generator=gen) < P[rows, d]
     R = P[:k].clone()
     R[rows, d] = 0.0
     s = R.sum(-1, keepdim=True)
     R = torch.where(s > 0, R / s.clamp_min(1e-30), P[:k])      # all mass on the draft: never rejected
-    r = torch.multinomial(R, 1)[:, 0]
-    f = torch.multinomial(P[k:], 1)[:, 0]
+    r = torch.multinomial(R, 1, generator=gen)[:, 0]
+    f = torch.multinomial(P[k:], 1, generator=gen)[:, 0]
     out = torch.cat([acc.long(), r, f]).tolist()
     a = next((i for i in range(k) if not out[i]), k)
     return a, (out[k + a] if a < k else out[2 * k])

@@ -4,9 +4,11 @@
 mod api;
 mod chat;
 mod engine;
+mod grammar;
 mod gpustat;
 mod store;
 mod table;
+mod tools;
 mod tui;
 
 use std::io::{BufRead, Write};
@@ -44,6 +46,9 @@ struct LoadOpts {
     gpus: Option<Vec<u32>>,
     #[arg(long, default_value_t = 8192)]
     ctx: u32,
+    /// KV slots: requests generated at once, each with its own cached conversation (1..16 or auto)
+    #[arg(long, default_value = "1", value_parser = parse_seqs)]
+    seqs: Value,
     #[arg(long)]
     no_offload: bool,
 }
@@ -189,6 +194,10 @@ enum Cmd {
         gpus: Option<Vec<u32>>,
         #[arg(long, default_value_t = 8192)]
         ctx: u32,
+        /// KV slots: requests generated at once (batched), each keeping its conversation's KV; 1..16 or auto
+        /// (the most, up to 4, that fit without moving more to host memory)
+        #[arg(long, default_value = "auto", value_parser = parse_seqs)]
+        seqs: Value,
         /// require `Authorization: Bearer <key>` (default: $LZLLM_API_KEY, else no key)
         #[arg(long)]
         api_key: Option<String>,
@@ -208,8 +217,23 @@ fn parse_kv(s: &str) -> Result<(String, Value), String> {
     Ok((k.to_string(), serde_json::from_str(v).unwrap_or(Value::String(v.to_string()))))
 }
 
+/// `--seqs`: a number of KV slots 1..16, or "auto" (the most, up to 4, that keep the one-slot placement).
+pub fn seqs_arg(s: &str) -> Result<Value> {
+    if s == "auto" {
+        return Ok(json!("auto"));
+    }
+    match s.parse::<u32>() {
+        Ok(n) if (1..=16).contains(&n) => Ok(json!(n)),
+        _ => bail!("--seqs: 1..16 or auto"),
+    }
+}
+
+fn parse_seqs(s: &str) -> Result<Value, String> {
+    seqs_arg(s).map_err(|e| e.to_string())
+}
+
 fn load_args(o: &LoadOpts) -> Value {
-    json!({"model": o.model, "gpus": o.gpus, "ctx": o.ctx, "offload": !o.no_offload})
+    json!({"model": o.model, "gpus": o.gpus, "ctx": o.ctx, "offload": !o.no_offload, "seqs": o.seqs})
 }
 
 fn print_plan(p: &Value) {
@@ -576,7 +600,8 @@ fn main() -> Result<()> {
             let o = cli.tui.clone();
             let off = o.no_api || std::env::var("LZLLM_TUI_API").is_ok_and(|v| v == "0");
             let api_key = o.api_key.or_else(|| std::env::var("LZLLM_API_KEY").ok()).filter(|k| !k.is_empty());
-            let api = (!off).then(|| api::Opts { host: o.api_host, port: o.api_port, model: None, gpus: None, ctx: 8192, api_key });
+            let api = (!off).then(|| api::Opts { host: o.api_host, port: o.api_port, model: None, gpus: None, ctx: 8192,
+                                                 seqs: json!(1), api_key });
             tui::run(cli.socket.clone(), api)?
         }
         Cmd::List => cmd_list(),
@@ -602,9 +627,9 @@ fn main() -> Result<()> {
             cmd_run(&eng()?, &load, prompt, params, system, template_vars.into_iter().collect())?;
         }
         Cmd::Bench(o) => cmd_bench(&eng()?, &o)?,
-        Cmd::Api { model, host, port, gpus, ctx, api_key } => {
+        Cmd::Api { model, host, port, gpus, ctx, seqs, api_key } => {
             let api_key = api_key.or_else(|| std::env::var("LZLLM_API_KEY").ok()).filter(|k| !k.is_empty());
-            api::run(eng()?, api::Opts { host, port, model, gpus, ctx, api_key })?;
+            api::run(eng()?, api::Opts { host, port, model, gpus, ctx, seqs, api_key })?;
         }
         Cmd::Pull { repo } => {
             let r = eng()?.run("pull", json!({"repo": repo}), progress)?;

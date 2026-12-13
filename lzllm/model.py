@@ -482,12 +482,12 @@ class Layer:
         local = self.window is not None
         cos, sin = (rope.cos_l, rope.sin_l) if local else (rope.cos, rope.sin)
         q = ops.qkv_rope(qkv, c, g["q_norm"], g["k_norm"], cos, sin, pos0, kc, vc, f32w=True)
-        L = pos0 + T
-        kk, vv = kc[None, :, :L], vc[None, :, :L]
         W = self.window
-        if ops.decode_attention_ok(c.heads, c.kv_heads, T):        # spec/SPEC_44_decode_attention.md
+        if ops.decode_attention_ok(c.heads, c.kv_heads, T, pos0):  # spec/SPEC_44_decode_attention.md
             o = ops.decode_attention(q, kc, vc, pos0, c.attn_scale, W)
         else:
+            L = pos0 + T
+            kk, vv = kc[None, :, :L], vc[None, :, :L]
             if (T == 1 or pos0 == 0) and (W is None or L < W):
                 o = F.scaled_dot_product_attention(q[None], kk, vv, is_causal=T > 1, enable_gqa=True, scale=c.attn_scale)
             else:
@@ -555,7 +555,7 @@ class Layer:
         h = ops.rmsnorm(x, w["in_norm"], c.eps, f32w=True)
         qkv = w["qkv"](h) if "qkv" in w else torch.cat([w["q"](h), w["k"](h), w["v"](h)], -1)
         q = ops.qkv_rope(qkv, c, None, None, rope.cos, rope.sin, pos0, kc, vc)
-        if ops.decode_attention_ok(c.heads, c.kv_heads, T):        # softmax in fp32 (spec/SPEC_44 §2.3)
+        if ops.decode_attention_ok(c.heads, c.kv_heads, T, pos0):  # softmax in fp32 (spec/SPEC_44 §2.3)
             o = ops.decode_attention(q, kc, vc, pos0, c.attn_scale or c.head_dim ** -0.5, self.window, w["sinks"])
         elif T == 1:
             L = pos0 + 1
@@ -575,10 +575,10 @@ class Layer:
         h = ops.rmsnorm(x, w["in_norm"], c.eps)
         qkv = w["qkv"](h) if "qkv" in w else torch.cat([w["q"](h), w["k"](h), w["v"](h)], -1)
         q = ops.qkv_rope(qkv, c, w.get("q_norm"), w.get("k_norm"), rope.cos, rope.sin, pos0, kc, vc)
-        L = pos0 + T
-        if ops.decode_attention_ok(c.heads, c.kv_heads, T):        # spec/SPEC_44_decode_attention.md
+        if ops.decode_attention_ok(c.heads, c.kv_heads, T, pos0):  # spec/SPEC_44_decode_attention.md
             o = ops.decode_attention(q, kc, vc, pos0, c.attn_scale)
         else:
+            L = pos0 + T
             if T == 1:
                 o = F.scaled_dot_product_attention(q[None], kc[None, :, :L], vc[None, :, :L], enable_gqa=True)
             elif pos0 == 0:

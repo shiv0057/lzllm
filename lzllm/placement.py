@@ -38,6 +38,7 @@ class Plan:
     fits: bool = True
     message: str = ""
     compute_host2: str | None = None      # second GPU for offloaded layers (odd layer index), or None
+    seqs: int = 1                         # KV slots, each ctx long (spec/SPEC_48_batched_decode.md §2)
 
     def host_dev(self, i: int) -> str:
         """GPU that executes offloaded layer i (and holds its KV)."""
@@ -105,20 +106,44 @@ def head_decode_bytes(cm: CompressedModel, scratch_elems: int) -> int:
     return max(0, m["shape"][0] * m["shape"][1] - scratch_elems) * 2
 
 
-def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload: bool = True) -> Plan:
+MAX_SEQS = 16
+AUTO_SEQS = 4
+
+
+def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload: bool = True,
+              seqs: int | str = 1) -> Plan:
+    """seqs: KV slots (spec/SPEC_48 §2), or "auto": the most (up to AUTO_SEQS) that keep the placement of one
+    slot (no more bytes in host memory). Qwen3.5 / Qwen4 always have one."""
     from . import qwen35
     if qwen35.is_qwen35(cm.config):
         return qwen35.make_plan(cm, gpus, ctx, allow_offload)
+    if seqs == "auto":
+        one = make_plan(cm, gpus, ctx, allow_offload, 1)
+        for n in range(AUTO_SEQS, 1, -1):
+            p = make_plan(cm, gpus, ctx, allow_offload, n)
+            if p.fits and p.host_bytes <= one.host_bytes and p.layers.count("host") <= one.layers.count("host"):
+                return p
+        return one
+    seqs = int(seqs)
+    if not 1 <= seqs <= MAX_SEQS:
+        raise ValueError(f"seqs must be 1..{MAX_SEQS}")
+    p = _make_plan(cm, gpus, ctx, allow_offload, seqs)
+    p.seqs = seqs
+    return p
+
+
+def _make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload: bool, seqs: int) -> Plan:
+    from . import qwen35
     cfg = Config.from_hf(cm.config)
     if cfg.experts:             # Qwen3-MoE / Mixtral: experts can stay in host memory, as for Qwen3.5
-        return qwen35.make_plan(cm, gpus, ctx, allow_offload, cfg=cfg)
+        return qwen35.make_plan(cm, gpus, ctx, allow_offload, cfg=cfg, seqs=seqs)
     layer, embed, head, scratch = _sizes(cm, cfg)
     if OFFLOAD_DUAL is None:
         from . import hwprofile
         dual = hwprofile.offload_dual(hwprofile.load())
     else:
         dual = OFFLOAD_DUAL
-    kv = cfg.layer_kv_bytes(ctx)
+    kv = cfg.layer_kv_bytes(ctx) * seqs
     head_dec = head_decode_bytes(cm, scratch // 2)
     if not gpus:
         return Plan(ctx, [], [], "", "", None, fits=False, message="no GPU selected")

@@ -3,7 +3,7 @@ the in-process engine, KV prefix reuse, cancel (running and queued), concurrent 
 bench, shutdown.
 
   python tests/test_serve.py [model] [gpu]"""
-import sys, tempfile, threading, time
+import os, sys, tempfile, threading, time
 from pathlib import Path
 
 from lzllm.client import EngineClient, EngineError
@@ -115,6 +115,49 @@ with EngineClient.spawn(sock) as c:
           "bench at positions", ", ".join(f"@{a['pos']} {a['decode_tps']:.1f} tok/s" for a in b["at"]))
     check(expect_error(lambda: c.call("bench", token_ids=(ids * 20)[:200], steps=64, at=[ctx + 1]), "must be in"),
           "bench past ctx is refused")
+    # KV slots + batched decode (spec/SPEC_48): three requests at once, alternating conversations, a cancel
+    c.call("load", model=MODEL, gpus=[GPU], ctx=4096, seqs=3)
+    st = c.call("status")
+    check(st["seqs"] == 3 and st["batch"] == (os.environ.get("LZLLM_BATCH", "1") != "0"), "load with 3 KV slots",
+          f"batched decode {st['batch']}")
+    qs = [c.call("chat_template", model=MODEL, messages=[{"role": "user", "content": q}])["token_ids"]
+          for q in ("富士山の高さは？", "Name three colours.", "What is 17 * 3?")]
+    solo = []
+    for q in qs:
+        c.call("reset")
+        solo.append([ev["t"] for ev in c.stream("generate", token_ids=q, max_new_tokens=24, temperature=0,
+                                                speculative=False) if ev["ev"] == "token"])
+    c.call("reset")
+    rids = [c.send("generate", token_ids=q, max_new_tokens=24, temperature=0, speculative=False) for q in qs]
+    time.sleep(0.05)
+    st_mid = c.call("status")
+    got = [[ev["t"] for ev in c.events(r) if ev["ev"] == "token"] for r in rids]
+    agree = [next((j for j in range(min(len(a), len(b))) if a[j] != b[j]), min(len(a), len(b))) for a, b in zip(got, solo)]
+    check(all(len(g) == len(s) for g, s in zip(got, solo)) and min(agree) >= 8, "three requests at once",
+          f"tokens {[len(g) for g in got]}, agree with solo runs for {agree}, running {st_mid['running']}")
+    d1 = c.call("generate", token_ids=qs[0] + solo[0][:4], max_new_tokens=4, temperature=0)
+    d2 = c.call("generate", token_ids=qs[1] + solo[1][:4], max_new_tokens=4, temperature=0)
+    d3 = c.call("generate", token_ids=qs[0] + solo[0][:6], max_new_tokens=4, temperature=0)
+    check(d1["cached_tokens"] >= len(qs[0]) and d2["cached_tokens"] >= len(qs[1]) and d3["cached_tokens"] >= len(qs[0]),
+          "alternating conversations keep their KV", f"cached {d1['cached_tokens']}, {d2['cached_tokens']}, "
+          f"{d3['cached_tokens']}")
+    ra = c.send("generate", token_ids=qs[0], max_new_tokens=2000, temperature=0.8, seed=3)
+    rb = c.send("generate", token_ids=qs[1], max_new_tokens=30, temperature=0)
+    n, da = 0, None
+    for ev in c.events(ra):
+        if ev["ev"] == "token":
+            n += 1
+            if n == 3:
+                c.cancel(ra)
+        else:
+            da = ev
+    db = list(c.events(rb))[-1]
+    check(da["reason"] == "cancel" and db["reason"] in ("eos", "length") and db["new_tokens"] > 0,
+          "cancelling one request leaves the other running", f"{da['reason']} / {db['reason']} {db['new_tokens']} tok")
+    s1 = [ev["t"] for ev in c.stream("generate", token_ids=qs[2], max_new_tokens=12, temperature=0.9, seed=7) if ev["ev"] == "token"]
+    list(c.stream("generate", token_ids=qs[0], max_new_tokens=30, temperature=0.9))    # draws from the global RNG
+    s2 = [ev["t"] for ev in c.stream("generate", token_ids=qs[2], max_new_tokens=12, temperature=0.9, seed=7) if ev["ev"] == "token"]
+    check(s1 == s2 and len(s1) > 0, "a seeded request has its own random generator")
     c.call("unload")
     check(c.call("status")["model"] is None, "unload")
     proc = c.proc

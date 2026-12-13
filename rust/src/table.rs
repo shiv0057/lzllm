@@ -158,7 +158,9 @@ pub fn plan_table(pl: &Value) -> Table {
     for r in pl["rows"].as_array().into_iter().flatten() {
         t.rows.push((0..3).map(|i| p(r[i].as_str().unwrap_or(""))).collect());
     }
-    t.footer.push(p(format!("ctx {}   weights {}   KV {}", pl["ctx"], gib(pl["weights_bytes"].as_u64().unwrap_or(0)),
+    let seqs = pl["seqs"].as_u64().unwrap_or(1);
+    let slots = if seqs > 1 { format!(" ({seqs} slots)") } else { String::new() };
+    t.footer.push(p(format!("ctx {}   weights {}   KV {}{slots}", pl["ctx"], gib(pl["weights_bytes"].as_u64().unwrap_or(0)),
                             gib(pl["kv_bytes"].as_u64().unwrap_or(0)))));
     t.footer.push((format!("-> {}", pl["message"].as_str().unwrap_or("")), if pl["fits"] == true { Tone::Good } else { Tone::Bad }));
     t

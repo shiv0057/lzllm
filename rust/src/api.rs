@@ -22,6 +22,8 @@ pub struct Opts {
     pub model: Option<String>,
     pub gpus: Option<Vec<u32>>,
     pub ctx: u32,
+    /// KV slots of a model this API loads (1..16 or "auto"; spec/SPEC_48)
+    pub seqs: Value,
     pub api_key: Option<String>,
 }
 
@@ -203,7 +205,8 @@ impl Api {
         }
         let chat = Arc::new(Chat::open(&m.path)?);
         eprintln!("lzllm api: loading {}", m.name);
-        let args = json!({"model": m.name, "gpus": self.opts.gpus, "ctx": self.opts.ctx, "offload": true});
+        let args = json!({"model": m.name, "gpus": self.opts.gpus, "ctx": self.opts.ctx, "offload": true,
+                          "seqs": self.opts.seqs});
         let done = self.eng.call("load", args)?;
         eprintln!("lzllm api: loaded {} ({:.1}s)", m.name, done["seconds"].as_f64().unwrap_or(0.0));
         *w = Some(Loaded { name: m.name, chat, ctx: done["ctx"].as_u64().unwrap_or(self.opts.ctx as u64) });
@@ -376,20 +379,119 @@ fn logprobs_json(chat: &Chat, lps: &[Lp], chat_mode: bool) -> Value {
     }
 }
 
+/// What a chat request asks of tools (spec/SPEC_49 §2): parse the output for tool calls; `prefix` is generation
+/// text forced before the model's own (tool_choice required / named, Hermes format only).
+struct ToolReq {
+    prefix: String,
+}
+
+/// One finished choice.
+struct Gen {
+    text: String,
+    n_out: usize,
+    reason: &'static str,
+    lps: Vec<Lp>,
+    calls: Vec<crate::tools::Call>,
+}
+
+/// Messages for the chat template: role, content text, and the tool fields (assistant tool_calls with their
+/// arguments as objects, tool_call_id, name).
+fn template_messages(msgs: &[Value]) -> Result<Vec<Value>, ApiErr> {
+    let mut out = vec![];
+    for m in msgs {
+        let role = m["role"].as_str().ok_or_else(|| bad("every message needs a role"))?;
+        let role = if role == "developer" { "system" } else { role };
+        let mut o = json!({"role": role, "content": content_text(&m["content"])?});
+        if let Some(tc) = m["tool_calls"].as_array().filter(|a| !a.is_empty()) {
+            o["tool_calls"] = tc.iter().map(|c| {
+                let mut c = c.clone();
+                if let Some(v) = c["function"]["arguments"].as_str().and_then(|a| serde_json::from_str::<Value>(a).ok()) {
+                    c["function"]["arguments"] = v;
+                }
+                c
+            }).collect();
+        }
+        for k in ["tool_call_id", "name"] {
+            if let Some(v) = m.get(k).filter(|v| !v.is_null()) {
+                o[k] = v.clone();
+            }
+        }
+        out.push(o);
+    }
+    Ok(out)
+}
+
+/// `tools` (or the older `functions`) and `tool_choice` -> the tools for the template and what to parse.
+fn tool_request(b: &Value, chat: &Chat) -> Result<(Option<Value>, Option<ToolReq>), ApiErr> {
+    let tools: Vec<Value> = match (&b["tools"], &b["functions"]) {
+        (Value::Array(a), _) if !a.is_empty() => a.clone(),
+        (_, Value::Array(f)) if !f.is_empty() => f.iter().map(|f| json!({"type": "function", "function": f})).collect(),
+        (Value::Null | Value::Array(_), _) => vec![],
+        _ => return Err(bad("tools must be an array")),
+    };
+    for t in &tools {
+        if t["function"]["name"].as_str().is_none_or(|n| n.is_empty()) {
+            return Err(bad("every tool needs function.name"));
+        }
+    }
+    if tools.is_empty() {
+        return Ok((None, None));
+    }
+    let hermes = chat.template_has("<tool_call>");
+    let choice = if b["tool_choice"].is_null() { &b["function_call"] } else { &b["tool_choice"] };
+    let prefix = match choice {
+        Value::Null => String::new(),
+        Value::String(s) if s == "auto" => String::new(),
+        Value::String(s) if s == "none" => return Ok((None, None)),
+        Value::String(s) if s == "required" => if hermes { "<tool_call>\n".into() } else { String::new() },
+        Value::Object(_) => {
+            let name = choice["function"]["name"].as_str().or(choice["name"].as_str())
+                .ok_or_else(|| bad("tool_choice: {\"type\": \"function\", \"function\": {\"name\": ...}}"))?;
+            if !tools.iter().any(|t| t["function"]["name"] == name) {
+                return Err(bad(format!("tool_choice names '{name}', which is not in tools")));
+            }
+            if hermes { format!("<tool_call>\n{{\"name\": {}, \"arguments\": ", json!(name)) } else { String::new() }
+        }
+        _ => return Err(bad("tool_choice must be auto, none, required or a function")),
+    };
+    Ok((Some(Value::Array(tools)), Some(ToolReq { prefix })))
+}
+
+/// `response_format` -> the grammar the output must follow (spec/SPEC_50), None for text.
+fn response_format(b: &Value) -> Result<Option<Arc<crate::grammar::Grammar>>, ApiErr> {
+    use crate::grammar::Grammar;
+    let rf = &b["response_format"];
+    if rf.is_null() {
+        return Ok(None);
+    }
+    match rf["type"].as_str() {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(Arc::new(Grammar::json_object()))),
+        Some("json_schema") => {
+            let s = &rf["json_schema"]["schema"];
+            if !s.is_object() {
+                return Err(bad("response_format.json_schema.schema (an object) is required"));
+            }
+            Ok(Some(Arc::new(Grammar::from_schema(s))))
+        }
+        _ => Err(bad("response_format.type must be text, json_object or json_schema")),
+    }
+}
+
 impl Api {
     /// Answers `req` itself; returns the number of generated tokens.
     fn completion(&self, body: Result<Value, ApiErr>, chat_mode: bool, req: Request) -> Result<usize, ApiErr> {
-        let r = (|| -> Result<(Value, Arc<Chat>, String, Vec<u32>, std::sync::RwLockReadGuard<'_, Option<Loaded>>), ApiErr> {
+        let r = (|| -> Result<(Value, Arc<Chat>, String, Vec<u32>, Option<ToolReq>, std::sync::RwLockReadGuard<'_, Option<Loaded>>), ApiErr> {
             let b = body?;
-            for (k, why) in [("tools", "tool calling"), ("functions", "function calling")] {
-                if b.get(k).is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())) {
-                    return Err(bad(format!("{why} is not supported")));
-                }
-            }
-            if b["n"].as_u64().unwrap_or(1) != 1 {
-                return Err(bad("n > 1 is not supported"));
+            response_format(&b)?;
+            let n = b["n"].as_u64().unwrap_or(1);
+            if !b["n"].is_null() && !(1..=16).contains(&n) {
+                return Err(bad("n must be 1..16"));
             }
             logprobs_top(&b, chat_mode)?;
+            if !chat_mode && b.get("tools").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                return Err(bad("tools need /v1/chat/completions"));
+            }
             let name = match b["model"].as_str() {
                 Some(m) if !m.is_empty() => m.to_string(),
                 _ => match self.loaded.read().unwrap().as_ref() {
@@ -406,22 +508,27 @@ impl Api {
                 return Err(err(503, "server_error", "busy", "the model was switched by another request; retry"));
             }
             let chat = l.chat.clone();
+            let mut tools = None;
             let text = if chat_mode {
                 let msgs = b["messages"].as_array().ok_or_else(|| bad("messages (an array) is required"))?;
                 if msgs.is_empty() {
                     return Err(bad("messages must not be empty"));
                 }
-                let mut out = vec![];
-                for m in msgs {
-                    let role = m["role"].as_str().ok_or_else(|| bad("every message needs a role"))?;
-                    let role = if role == "developer" { "system" } else { role };
-                    out.push(json!({"role": role, "content": content_text(&m["content"])?}));
-                }
+                let out = template_messages(msgs)?;
                 let mut vars = Map::new();
                 if let Some(kw) = b["chat_template_kwargs"].as_object() {
                     vars.extend(kw.clone());
                 }
-                chat.render(&Value::Array(out), true, &vars).map_err(|e| bad(format!("chat template: {e:#}")))?
+                let (tv, tr) = tool_request(&b, &chat)?;
+                if let Some(tv) = tv {
+                    vars.insert("tools".into(), tv);
+                }
+                tools = tr;
+                let mut t = chat.render(&Value::Array(out), true, &vars).map_err(|e| bad(format!("chat template: {e:#}")))?;
+                if let Some(tr) = &tools {
+                    t.push_str(&tr.prefix);
+                }
+                t
             } else {
                 match &b["prompt"] {
                     Value::String(s) => s.clone(),
@@ -430,9 +537,9 @@ impl Api {
                 }
             };
             let ids = chat.encode(&text)?;
-            Ok((b, chat, name, ids, g))
+            Ok((b, chat, name, ids, tools, g))
         })();
-        let (b, chat, name, ids, guard) = match r {
+        let (b, chat, name, ids, tools, guard) = match r {
             Ok(x) => x,
             Err(e) => {
                 let _ = req.respond(error_response(&e));
@@ -456,42 +563,86 @@ impl Api {
                              "temperature": b["temperature"].as_f64().unwrap_or(1.0),
                              "top_p": b["top_p"].as_f64().unwrap_or(1.0)});
         if let Some(k) = b["top_k"].as_u64() { params["top_k"] = k.into(); } else { params["top_k"] = 0.into(); }
-        if let Some(s) = b["seed"].as_u64() { params["seed"] = s.into(); }
+        let seed = b["seed"].as_u64();
         let lp_top = logprobs_top(&b, chat_mode).unwrap_or(None);
         if let Some(n) = lp_top { params["logprobs"] = n.into(); }
+        let grammar = response_format(&b).unwrap_or(None);
+        if grammar.is_some() {          // every token waits for the mask collect() sends (spec/SPEC_50 §1)
+            params["mask"] = true.into();
+            params["speculative"] = false.into();
+        }
+        let gr = grammar.as_ref();
+        let n = b["n"].as_u64().unwrap_or(1) as usize;
         let stream = b["stream"] == true;
         let usage_in_stream = b["stream_options"]["include_usage"] == true;
         let (id, created) = (new_id(if chat_mode { "chatcmpl" } else { "cmpl" }), now());
         let object = if chat_mode { "chat.completion" } else { "text_completion" };
         let n_prompt = ids.len();
-
-        let (rid, rx) = self.eng.send("generate", params)?;
+        // one generate per choice: the daemon shares the prompt's KV and decodes them together (spec/SPEC_48)
+        let mut sent = vec![];
+        for k in 0..n {
+            let mut p = params.clone();
+            if let Some(s) = seed { p["seed"] = (s + k as u64).into(); }
+            match self.eng.send("generate", p) {
+                Ok(x) => sent.push(x),
+                Err(e) => {
+                    for (rid, _) in &sent { let _ = self.eng.cancel(*rid); }
+                    let e = ApiErr::from(e);
+                    let _ = req.respond(error_response(&e));
+                    return Err(e);
+                }
+            }
+        }
         let lp_json = |lps: &[Lp]| -> Value {
             if lp_top.is_none() { Value::Null } else { logprobs_json(&chat, lps, chat_mode) }
         };
+        let tp = tools.as_ref().map(|t| t.prefix.as_str());
         if !stream {
-            let (text, n_out, reason, lps) = self.collect(&chat, rid, &rx, &stops, |_, _| true)?;
+            let res: Vec<Result<Gen, ApiErr>> = std::thread::scope(|s| {
+                let hs: Vec<_> = sent.into_iter().map(|(rid, rx)| {
+                    let chat = &chat;
+                    let stops = &stops;
+                    s.spawn(move || self.collect(chat, rid, &rx, stops, tp, gr, |_, _| true))
+                }).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(err(500, "server_error", "engine_error", "panic")))).collect()
+            });
             drop(guard);
-            let choice = if chat_mode {
-                json!({"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason,
-                       "logprobs": lp_json(&lps)})
-            } else {
-                json!({"index": 0, "text": text, "finish_reason": reason, "logprobs": lp_json(&lps)})
-            };
-            let v = json!({"id": id, "object": object, "created": created, "model": name, "choices": [choice],
+            let mut choices = vec![];
+            let mut n_out = 0;
+            for (k, r) in res.into_iter().enumerate() {
+                let g = match r {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = req.respond(error_response(&e));
+                        return Err(e);
+                    }
+                };
+                n_out += g.n_out;
+                choices.push(if chat_mode {
+                    let mut msg = json!({"role": "assistant", "content": g.text});
+                    if !g.calls.is_empty() {
+                        msg["content"] = if g.text.is_empty() { Value::Null } else { json!(g.text) };
+                        msg["tool_calls"] = json!(crate::tools::to_json(&g.calls));
+                    }
+                    json!({"index": k, "message": msg, "finish_reason": g.reason, "logprobs": lp_json(&g.lps)})
+                } else {
+                    json!({"index": k, "text": g.text, "finish_reason": g.reason, "logprobs": lp_json(&g.lps)})
+                });
+            }
+            let v = json!({"id": id, "object": object, "created": created, "model": name, "choices": choices,
                            "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}});
             let _ = req.respond(json_response(200, &v));
             return Ok(n_out);
         }
 
-        // stream: server-sent events from a channel the generating loop below feeds
+        // stream: server-sent events from a channel the generating threads below feed
         let (tx, brx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
         let chunk_obj = if chat_mode { "chat.completion.chunk" } else { "text_completion" };
-        let event = |delta: Value, reason: Value, lp: Value| -> Vec<u8> {
+        let event = |k: usize, delta: Value, reason: Value, lp: Value| -> Vec<u8> {
             let choice = if chat_mode {
-                json!({"index": 0, "delta": delta, "finish_reason": reason, "logprobs": lp})
+                json!({"index": k, "delta": delta, "finish_reason": reason, "logprobs": lp})
             } else {
-                json!({"index": 0, "text": delta["content"].as_str().unwrap_or(""), "finish_reason": reason, "logprobs": lp})
+                json!({"index": k, "text": delta["content"].as_str().unwrap_or(""), "finish_reason": reason, "logprobs": lp})
             };
             let mut v = json!({"id": id, "object": chunk_obj, "created": created, "model": name, "choices": [choice]});
             if usage_in_stream {
@@ -503,28 +654,42 @@ impl Api {
                                                        header("Cache-Control", "no-cache")],
                                  ChannelReader { rx: brx, buf: vec![], pos: 0 }, None, None);
         let writer = std::thread::spawn(move || { let _ = req.respond(resp); });
-        let mut alive = true;
-        if chat_mode {
-            alive &= tx.send(event(json!({"role": "assistant", "content": ""}), Value::Null, Value::Null)).is_ok();
-        }
-        let res = self.collect(&chat, rid, &rx, &stops, |piece, lps| {
-            alive &= tx.send(event(json!({"content": piece}), Value::Null, lp_json(lps))).is_ok();
-            alive
+        let res: Vec<Result<Gen, ApiErr>> = std::thread::scope(|s| {
+            let hs: Vec<_> = sent.into_iter().enumerate().map(|(k, (rid, rx))| {
+                let (tx, chat, stops, event, lp_json) = (tx.clone(), &chat, &stops, &event, &lp_json);
+                s.spawn(move || {
+                    let mut alive = true;
+                    if chat_mode {
+                        alive &= tx.send(event(k, json!({"role": "assistant", "content": ""}), Value::Null, Value::Null)).is_ok();
+                    }
+                    let r = self.collect(chat, rid, &rx, stops, tp, gr, |piece, lps| {
+                        alive &= tx.send(event(k, json!({"content": piece}), Value::Null, lp_json(lps))).is_ok();
+                        alive
+                    });
+                    match &r {
+                        Ok(g) => {
+                            for (j, c) in crate::tools::to_json(&g.calls).into_iter().enumerate() {
+                                let mut c = c;
+                                c["index"] = j.into();
+                                let _ = tx.send(event(k, json!({"tool_calls": [c]}), Value::Null, Value::Null));
+                            }
+                            let _ = tx.send(event(k, json!({}), json!(g.reason), Value::Null));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(format!("data: {}\n\n", json!({"error": {"message": e.message, "type": e.kind, "code": e.code}})).into_bytes());
+                        }
+                    }
+                    r
+                })
+            }).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(err(500, "server_error", "engine_error", "panic")))).collect()
         });
         drop(guard);
-        let n_gen = res.as_ref().map(|r| r.1).unwrap_or(0);
-        match res {
-            Ok((_, n_out, reason, _)) => {
-                let _ = tx.send(event(json!({}), json!(reason), Value::Null));
-                if usage_in_stream {
-                    let u = json!({"id": id, "object": chunk_obj, "created": created, "model": name, "choices": [],
-                                   "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}});
-                    let _ = tx.send(format!("data: {}\n\n", u).into_bytes());
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(format!("data: {}\n\n", json!({"error": {"message": e.message, "type": e.kind, "code": e.code}})).into_bytes());
-            }
+        let n_gen: usize = res.iter().map(|r| r.as_ref().map(|g| g.n_out).unwrap_or(0)).sum();
+        if usage_in_stream && res.iter().all(|r| r.is_ok()) {
+            let u = json!({"id": id, "object": chunk_obj, "created": created, "model": name, "choices": [],
+                           "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen}});
+            let _ = tx.send(format!("data: {}\n\n", u).into_bytes());
         }
         let _ = tx.send(b"data: [DONE]\n\n".to_vec());
         drop(tx);
@@ -532,16 +697,33 @@ impl Api {
         Ok(n_gen)
     }
 
-    /// Runs a generation to its end: text (cut at a stop string), generated token count, finish_reason, and the
-    /// tokens' log-probabilities when they were asked for (those of tokens starting before the cut).
-    /// `emit` gets the text as it becomes final (held back while it could still be the start of a stop string)
-    /// with the log-probabilities of the tokens that start in it;
+    /// Runs a generation to its end: text (cut at a stop string), generated token count, finish_reason, the
+    /// tokens' log-probabilities when they were asked for (those of tokens starting before the cut), and the
+    /// tool calls when `tools` (the forced generation prefix) is given and the output has some (then text is the
+    /// content before them and finish_reason "tool_calls"; spec/SPEC_49 §2).
+    /// `emit` gets the text as it becomes final (held back while it could still be the start of a stop string or
+    /// of a tool call) with the log-probabilities of the tokens that start in it;
     /// it returns false when the client is gone, which cancels the generation.
-    fn collect(&self, chat: &Chat, rid: u64, rx: &Receiver<Value>, stops: &[String],
-               mut emit: impl FnMut(&str, &[Lp]) -> bool) -> Result<(String, usize, &'static str, Vec<Lp>), ApiErr> {
+    fn collect(&self, chat: &Chat, rid: u64, rx: &Receiver<Value>, stops: &[String], tools: Option<&str>,
+               grammar: Option<&Arc<crate::grammar::Grammar>>,
+               mut emit: impl FnMut(&str, &[Lp]) -> bool) -> Result<Gen, ApiErr> {
+        // constrained output (spec/SPEC_50): the mask of step k goes out once token k - 1 is known
+        let mut con = grammar.map(|g| crate::grammar::Constrainer::new(g.clone(), chat.vocab()));
+        let send_mask = |c: &mut crate::grammar::Constrainer, step: usize| -> Result<(), ApiErr> {
+            let m = c.mask();
+            self.eng.send("mask", json!({"target": rid, "step": step, "allow": crate::grammar::hex(&m), "eos": c.done()}))?;
+            Ok(())
+        };
+        if let Some(c) = con.as_mut() {
+            send_mask(c, 0)?;
+        }
         let mut det = Detok::new();
         let (mut text, mut sent, mut n_out) = (String::new(), 0usize, 0usize);
         let (mut lps, mut lp_sent): (Vec<Lp>, usize) = (vec![], 0);
+        // tools: the raw text (special tokens kept, after the forced prefix) and where each token starts in it
+        // and in text, to hold back exactly the tokens a tool call may start in
+        let mut raw = tools.unwrap_or("").to_string();
+        let mut offs: Vec<(usize, usize)> = vec![];
         let mut stopped = false;
         let mut cancelled = false;
         let done = loop {
@@ -549,16 +731,27 @@ impl Api {
             if ev["ev"] == "done" {
                 break ev;
             }
+            if ev["ev"] == "error" {
+                return Err(err(500, "server_error", "engine_error", ev["error"].as_str().unwrap_or("engine error").to_string()));
+            }
             let Some(t) = ev["t"].as_u64() else { continue };
             if stopped || cancelled {
                 continue;              // tokens already on their way after the cancel
             }
             n_out += 1;
+            if let Some(c) = con.as_mut() {
+                c.advance(&chat.token_bytes(t as u32));
+                send_mask(c, n_out)?;
+            }
             if let Some(lp) = ev["lp"].as_f64() {
                 let top = ev["top"].as_array().map(|a| a.iter().filter_map(|p| {
                     Some((p.get(0)?.as_u64()? as u32, p.get(1)?.as_f64()?))
                 }).collect()).unwrap_or_default();
                 lps.push(Lp { t: t as u32, lp, top, off: text.len() });
+            }
+            if tools.is_some() {
+                offs.push((raw.len(), text.len()));
+                raw.push_str(&chat.token_text(t as u32));
             }
             text.push_str(&det.push(chat, t as u32)?);
             if let Some(cut) = find_stop(&text, stops) {
@@ -566,7 +759,13 @@ impl Api {
                 stopped = true;
                 self.eng.cancel(rid)?;
             }
-            let upto = if stopped { text.len() } else { text.len() - held_back(&text, stops) };
+            let mut upto = if stopped { text.len() } else { text.len() - held_back(&text, stops) };
+            if tools.is_some() {
+                if let Some(r) = crate::tools::hold_from(&raw) {
+                    let i = offs.iter().rposition(|&(rs, _)| rs <= r).unwrap_or(0);
+                    upto = upto.min(offs.get(i).map_or(0, |o| o.1));
+                }
+            }
             if upto > sent {
                 let j = lp_sent + lps[lp_sent..].iter().take_while(|l| l.off < upto).count();
                 if !emit(&text[sent..upto], &lps[lp_sent..j]) {
@@ -584,18 +783,39 @@ impl Api {
                 stopped = true;
             }
         }
+        let mut calls = vec![];
+        if tools.is_some() && !stopped {
+            if let Some((content, cs)) = crate::tools::parse(&raw) {
+                calls = cs;
+                text = content.unwrap_or_default();
+                if !text.starts_with(&text_sent(&text, sent)) {
+                    sent = text.len();      // the streamed part and the parsed content disagree: send no more
+                }
+                lps.retain(|l| l.off < text.len());
+            }
+        }
         if stopped {
             lps.retain(|l| l.off < text.len());
         }
-        if (text.len() > sent || lps.len() > lp_sent) && !cancelled {
-            emit(&text[sent.min(text.len())..], &lps[lp_sent.min(lps.len())..]);
+        let (s0, l0) = (sent.min(text.len()), lp_sent.min(lps.len()));
+        if (text.len() > s0 || lps.len() > l0) && !cancelled {
+            emit(&text[s0..], &lps[l0..]);
         }
-        let reason = if stopped { "stop" } else {
+        let reason = if !calls.is_empty() { "tool_calls" } else if stopped { "stop" } else {
             match done["reason"].as_str() {
                 Some("length" | "ctx") => "length",
                 _ => "stop",
             }
         };
-        Ok((text, n_out, reason, lps))
+        Ok(Gen { text, n_out, reason, lps, calls })
     }
+}
+
+/// The first `sent` bytes of `text`, or all of it when shorter (the content already streamed).
+fn text_sent(text: &str, sent: usize) -> String {
+    let mut k = sent.min(text.len());
+    while !text.is_char_boundary(k) {
+        k -= 1;
+    }
+    text[..k].to_string()
 }

@@ -118,6 +118,7 @@ cd rust && cargo build --release && cd ..
 | `LZLLM_GGUF_ZEROCOPY` | `1` | Qwen3-MoE / GLM-4-MoE の GGUF の取り込みで、重みを書き直さず manifest から .gguf を直接参照する（ディスクを追加で使わない）。`0` で従来どおり `weights-*.safetensors` に並べ直す（[spec](spec/SPEC_39_glm4_moe.md)） |
 | `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 の prefill の DeltaNet で、下三角の求解を逆行列（倍々法）で行う。`auto` は gfx12（R9700 など、rocBLAS の trsm が遅い）だけ、`0` で常に trsm、`1` で全 GPU（[spec](spec/SPEC_37_deltanet_inverse.md)） |
 | `LZLLM_SPEC` | `1` | `0` にすると n-gram の下書きによる先読みを使わない（`LZLLM_SPEC_K`: 1 回に確かめる下書きの上限、既定 `7`。[spec](spec/SPEC_46_speculative_decoding.md)） |
+| `LZLLM_BATCH` | `1` | `0` にすると同時に来たリクエストを 1 回の forward でまとめて decode しない（KV スロットで会話ごとのキャッシュは残す。[spec](spec/SPEC_48_batched_decode.md)） |
 | `LZLLM_KQ_MM` | `1` | `0` にすると GGUF の k-quant の融合 GEMM（prefill）を使わない（decode は GEMV、`LZLLM_FUSED_MAX_M` を超える M は伸長 + GEMM） |
 
 ---
@@ -158,7 +159,7 @@ cd rust && cargo build --release && cd ..
 | `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | 無損失圧縮を実行（`balanced` で `--budget` を省くと、この PC の GPU に載るように自動で決める） |
 | `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証） |
 | `/rm <name>... [-y] [--force]` | 圧縮／ソースモデルを削除（消すものを表示して 1 回だけ確認。復元不能なソースは `--force` なしでは保護） |
-| `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | 配置計画の確認・指定順での GPU ロード（2 枚以上のオフロード時はデュアル PCIe 並列転送を自動適用）・アンロード |
+| `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--seqs 1] [--no-offload]` / `/unload` | 配置計画の確認・指定順での GPU ロード（2 枚以上のオフロード時はデュアル PCIe 並列転送を自動適用）・アンロード。`--seqs N`: API で同時に受けるリクエストの KV スロット数 |
 | `/set [key] [value]` / `/reset` / `/clear` / `/quit` | `temperature` / `max_tokens` / `top_p` / `top_k` / `seed` / `system` / `template.<var>` の設定、履歴消去、終了 |
 
 ### CLI サブコマンド一覧
@@ -191,10 +192,15 @@ lzllm api --model Qwen--Qwen3-8B-speed --port 8000         # OpenAI 互換の HT
 ### OpenAI 互換の API
 
 ```bash
-lzllm api --model Qwen--Qwen3-8B-speed [--port 8000] [--host 127.0.0.1] [--gpus 1,0] [--ctx 8192] [--api-key KEY]
+lzllm api --model Qwen--Qwen3-8B-speed [--port 8000] [--host 127.0.0.1] [--gpus 1,0] [--ctx 8192] [--seqs auto] [--api-key KEY]
 ```
 
-`GET /v1/models`、`POST /v1/chat/completions`（ストリームあり / なし、`usage`、`stop`、`seed`、`stream_options.include_usage`）、`POST /v1/completions`、`GET /health` に答えるので、`openai` SDK や Open WebUI、エディタの拡張から圧縮済みモデルを使えます（[spec](spec/SPEC_28_openai_api.md)）。リクエストの `model` が別の圧縮済みモデルなら、それを読み込み直します（同時に 1 つ）。`chat_template_kwargs` でテンプレートの変数（例: `{"enable_thinking": false}`）を渡せ、`top_k` も拡張として受け付けます。`logprobs`（chat は `logprobs` + `top_logprobs`、completions は `logprobs`、上位 20 まで、ストリームでも）は温度・top-p をかける前の対数確率です（[spec](spec/SPEC_47_logprobs.md)）。未対応（400 を返す）: tools / function calling、`n > 1`、画像。既定では `127.0.0.1` だけで待ち受けます。`--host 0.0.0.0` で外に出すときは `--api-key`（または `LZLLM_API_KEY`）を付けてください。
+`GET /v1/models`、`POST /v1/chat/completions`（ストリームあり / なし、`usage`、`stop`、`seed`、`stream_options.include_usage`）、`POST /v1/completions`、`GET /health` に答えるので、`openai` SDK や Open WebUI、エディタの拡張から圧縮済みモデルを使えます（[spec](spec/SPEC_28_openai_api.md)）。リクエストの `model` が別の圧縮済みモデルなら、それを読み込み直します（同時に 1 つ）。`chat_template_kwargs` でテンプレートの変数（例: `{"enable_thinking": false}`）を渡せ、`top_k` も拡張として受け付けます。`logprobs`（chat は `logprobs` + `top_logprobs`、completions は `logprobs`、上位 20 まで、ストリームでも）は温度・top-p をかける前の対数確率です（[spec](spec/SPEC_47_logprobs.md)）。画像は未対応（400）。既定では `127.0.0.1` だけで待ち受けます。`--host 0.0.0.0` で外に出すときは `--api-key`（または `LZLLM_API_KEY`）を付けてください。
+
+- **同時リクエスト** — モデルに `--seqs` 個の KV スロットを用意します（`auto`: ホストメモリへ追い出す量を増やさずに収まる 4 まで、`1`〜`16`）。リクエストはそれぞれスロットを取り、走っているものは 1 回の batched forward でまとめて decode するので、合計の速度はリクエスト数とともに伸びます（ベンチマーク §4）。スロットは会話の KV を保つので、交互に話す利用者が履歴を prefill し直すことはなく、別のスロットにあるプロンプトの先頭（共通の system プロンプト、`n > 1`）は計算し直さずにコピーします（[spec](spec/SPEC_48_batched_decode.md)）。batch の行は単独のリクエストと丸めが違うため、greedy や seed 付きの出力は同時に走る他のリクエストによって変わることがあります（分布は変わりません）。dense と MoE のモデルが対象。fused 経路のない Llama 系（OLMo-2・Granite・SmolLM3）は会話ごとの KV を保ちつつ batch せずに交代で進み、Qwen3.5 / Qwen4 はスロット 1 つです（線形 attention の状態が系列ごとのため）。
+- **`n` は 16 まで** — 選択肢ごとに 1 つ生成し（選択肢 k は `seed + k`）、プロンプトの KV を共有して batch します（[spec](spec/SPEC_49_api_tools_n.md)）。
+- **tools / function calling** — `tools`（または `functions`）をチャットテンプレートに渡し、出力を `tool_calls`（`finish_reason: "tool_calls"`、ストリームでは `delta.tool_calls`）に変換します。対応形式: Hermes / Qwen の `<tool_call>`、GLM、Mistral の `[TOOL_CALLS]`、gpt-oss の harmony、Llama 3.x の JSON。ツールの結果は `role: "tool"` のメッセージで返します。`tool_choice`: `auto`・`none`・`required`・関数名の指定（Hermes 形式では強制）（[spec](spec/SPEC_49_api_tools_n.md)）。
+- **構造化出力** — `response_format: {"type": "json_object"}` または `{"type": "json_schema", ...}` で、文法が許さない token をすべてマスクするので、出力は必ず JSON として読めます（オブジェクトのキーはスキーマの順、`required`、型、`enum` / `const`、`anyOf`、`$ref`。`pattern`・長さ・範囲の制約は見ません）。マスクは GPU が次の token を計算している間にフロントエンドで作るので、Qwen3-8B の decode はマスクなし 49.4 Tok/s に対し 49.0 Tok/s です（[spec](spec/SPEC_50_structured_output.md)）。
 
 TUI も起動と同時に同じ API を立ち上げます（`lzllm` で `127.0.0.1:8000`。`--api-port`、`--api-host`、`--api-key`、`--no-api` か `LZLLM_TUI_API=0` で変更・停止）。答えるのは `/load` で読み込んだモデルです（別のモデル名は 409、未読み込みは 503）。ステータスに `api` の行（URL、ready / no model、リクエスト数、最後のリクエスト、エラー）が出て、`/api` で実際に `GET /health` を送って確かめた結果を含む詳細を見られます（[spec](spec/SPEC_29_tui_api.md)）。
 
@@ -269,7 +275,24 @@ R9700 + RX 7900 XTX での測定: GEMV の `ZN4-RS` は 599 / 712 GB/s、PCIe �
 
 > 生成 384 token、温度 0（温度 0.7 は spec に記載: コードの書き換えで 2.74× / 4.50× など）。複数 token の forward は丸めが違うので、温度 0 の出力は上位が僅差の位置で先読みなしと分かれることがあります。
 
-### 4. 長文品質検証（WikiText-2 · 2,048 トークン）
+### 4. 同時リクエスト（batched decode）
+
+同時に走るリクエストはそれぞれ KV スロットを取り、1 回の forward でまとめて decode します。重みの読み出しは全員で 1 回（M = 2〜16 の fused GEMV）なので、合計のスループットはリクエスト数とともに伸びます（[spec](spec/SPEC_48_batched_decode.md)）。`tests/bench_batch.py`: N 個のリクエストをエンジンのデーモンへ同時に送り、それぞれ 256 token を greedy・先読みなしで生成。合計 = 生成した全 token / prefill を含む経過時間。
+
+| モデル | GPU | リクエスト数 | 合計 (Tok/s) | 倍率 |
+| :--- | :--- | ---: | ---: | ---: |
+| Qwen3-8B `ZN4-RS` | R9700 | 1 | 49.6 | 1.00× |
+| Qwen3-8B `ZN4-RS` | R9700 | 2 | 93.1 | 1.88× |
+| Qwen3-8B `ZN4-RS` | R9700 | 4 | 156.7 | 3.16× |
+| Qwen3-8B `ZN4-RS` | R9700 | 8 | **342.1** | 6.90× |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | 1 | 60.4 | 1.00× |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | 2 | 81.3 | 1.35× |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | 4 | 134.1 | 2.22× |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | 8 | **289.0** | 4.78× |
+
+> RX 7900 XTX（gfx1100）では 2〜8 行の fused GEMV がまだ 1 行の約 1.5 倍かかるため（spec/SPEC_45）、2〜4 リクエストでの伸びが小さくなります。
+
+### 5. 長文品質検証（WikiText-2 · 2,048 トークン）
 
 既定の融合カーネル実行時でも、パープレキシティ（PPL）および KL ダイバージェンスは「通常の BF16 推論で別 GPU に替えただけの差（HF-B）」と同水準であり、系統的な品質劣化はありません（`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では同一 GPU 上で HF とビット単位で完全一致します）。
 
@@ -286,7 +309,7 @@ R9700 + RX 7900 XTX での測定: GEMV の `ZN4-RS` は 599 / 712 GB/s、PCIe �
 
 ---
 
-### 5. GGUF モデル（付属機能：llama.cpp の k-quant をそのまま実行、無損失圧縮の対象外）
+### 6. GGUF モデル（付属機能：llama.cpp の k-quant をそのまま実行、無損失圧縮の対象外）
 
 | モデル（条件） | GPU | 形式 | 重み (GiB) | ロード (s) | Decode (Tok/s) | Prefill (Tok/s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |

@@ -35,6 +35,7 @@ use crate::api::{self, Api};
 use crate::chat::{Chat, Detok};
 use crate::engine::Engine;
 use crate::store::{self, gib};
+use crate::seqs_arg;
 use crate::gpustat;
 use crate::table;
 
@@ -52,8 +53,8 @@ const HELP: &[(&str, &str)] = &[
     ("/export <model> [--check] [--out DIR]", "rebuild the source checkpoint byte for byte (--check: verify only)"),
     ("/rm <name>... [--force] [-y]", "delete compressed / source models (a source only if restorable)"),
     ("/api", "OpenAI-compatible API started with the TUI: URL, health, requests (lzllm --api-port / --no-api)"),
-    ("/plan <model> [--gpus 1,0] [--ctx 8192] [--no-offload]", "placement only"),
-    ("/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]", ""),
+    ("/plan <model> [--gpus 1,0] [--ctx 8192] [--seqs 1] [--no-offload]", "placement only"),
+    ("/load <model> [--gpus 1,0] [--ctx 8192] [--seqs 1] [--no-offload]", "--seqs: KV slots (API requests at once)"),
     ("/unload", ""),
     ("/set [key] [value]", "temperature max_tokens top_p top_k seed system template.<var>"),
     ("/reset", "forget the conversation"),
@@ -700,7 +701,7 @@ impl App {
 
     fn load_args(&self, w: &[String]) -> Result<Value> {
         let mut model = None;
-        let (mut gpus, mut ctx, mut offload) = (Value::Null, 8192u64, true);
+        let (mut gpus, mut ctx, mut offload, mut seqs) = (Value::Null, 8192u64, true, json!(1));
         let mut it = w.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -711,14 +712,15 @@ impl App {
                 }
                 "--ctx" => ctx = it.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("--ctx needs a number"))?,
                 "--no-offload" => offload = false,
+                "--seqs" => seqs = seqs_arg(it.next().map(String::as_str).unwrap_or(""))?,
                 s if s.starts_with("--") => bail!("unknown option {s}"),
                 s if model.is_none() => model = Some(s.to_string()),
                 s => bail!("unexpected argument {s}"),
             }
         }
-        let model = model.ok_or_else(|| anyhow!("usage: /load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]"))?;
+        let model = model.ok_or_else(|| anyhow!("usage: /load <model> [--gpus 1,0] [--ctx 8192] [--seqs 1] [--no-offload]"))?;
         store::model(&model)?;
-        Ok(json!({"model": model, "gpus": gpus, "ctx": ctx, "offload": offload}))
+        Ok(json!({"model": model, "gpus": gpus, "ctx": ctx, "offload": offload, "seqs": seqs}))
     }
 
     fn command(&mut self, w: &[String]) -> Result<()> {
@@ -991,7 +993,7 @@ impl App {
                     "export" => vec!["--check".into(), "--out".into()],
                     "rm" => vec!["--force".into(), "--yes".into()],
                     "import-gguf" => vec!["--hf".into(), "--name".into()],
-                    "plan" | "load" => vec!["--gpus".into(), "--ctx".into(), "--no-offload".into()],
+                    "plan" | "load" => vec!["--gpus".into(), "--ctx".into(), "--seqs".into(), "--no-offload".into()],
                     _ => vec![],
                 }
             } else if last.starts_with("--") && !matches!(last, "--no-offload" | "--check" | "--force" | "--yes") {

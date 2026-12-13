@@ -496,9 +496,11 @@ def scratch_numel(cm: CompressedModel) -> int:
 STAGE_RESERVE = 256 << 20     # transient copies of host experts on the compute GPU
 
 
-def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload: bool = True, cfg=None) -> Plan:
+def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload: bool = True, cfg=None,
+              seqs: int = 1) -> Plan:
     """Layer-wise placement for MoE models (Config35, or model.Config of Qwen3-MoE / Mixtral): a layer that
-    does not fit keeps its dense part on the last GPU and its routed experts in pinned host memory."""
+    does not fit keeps its dense part on the last GPU and its routed experts in pinned host memory.
+    seqs: KV slots of a model.Config engine (spec/SPEC_48; Qwen3.5 / Qwen4 have one)."""
     if cfg is None:
         if is_qwen4(cm.config):
             from .qwen4 import Config4
@@ -516,7 +518,7 @@ def make_plan(cm: CompressedModel, gpus: list[GPUInfo], ctx: int, allow_offload:
     cap = {f"cuda:{g.index}": g.usable for g in gpus}
     scratch = scratch_numel(cm) * 2
     head += head_decode_bytes(cm, scratch // 2)       # LZLLM_FUSED_MAX_M=0 only
-    st = [cfg.layer_state_bytes(i, ctx) for i in range(cfg.layers)]
+    st = [cfg.layer_state_bytes(i, ctx) * seqs for i in range(cfg.layers)]
 
     def attempt(offload: bool) -> Plan:
         used = {d: WORKSPACE + scratch for d in devs}
@@ -680,6 +682,7 @@ class Engine35(Engine):
     """Engine for Qwen3.5-MoE (same public interface: prefill / step / generate_ids / reset).
     Qwen4-MoE (qwen4.Engine4) overrides CFG / LAYER and the _extra / _new_state / _load_tail hooks."""
     SPEC = False        # the linear-attention state does not roll back (speculative decoding: spec/SPEC_46 §1)
+    SLOTS = False       # one linear-attention state: one sequence at a time (spec/SPEC_48 §0)
 
     CFG = Config35
     LAYER = Layer35
@@ -809,6 +812,9 @@ class Engine35(Engine):
         self.state_len = pos0 + len(ids)
         x = zc_rms_norm(gpu.move(x[-1:], self.head_dev), self.final_norm, self.cfg.eps)
         return self.lm_head(x).float()[0]
+
+    def resume_at(self, n: int) -> int:
+        return n if n == self.state_len else 0      # the state cannot be rolled back: recompute the prefix
 
     def prefill(self, ids: list[int], pos0: int) -> torch.Tensor:
         if pos0 and pos0 != self.state_len:        # the state cannot be rolled back to pos0: recompute the prefix

@@ -211,7 +211,7 @@ class EngineMoE(Engine):
             self.lm_head = self.embed.to(plan.head).as_linear()
         self.layers: list[LayerMoE] = []
         self.layer_dev: list[torch.device] = []
-        self.kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.kv_all: list[tuple[torch.Tensor, torch.Tensor]] = []     # per layer K, V [slots, kv_heads, ctx, hd]
         from .engine import FUSED_OPS
         from .model import fusable
         fuse_qkv = FUSED_OPS and fusable(cfg)          # the layers take Layer.forward_fused / forward_gptoss_fused
@@ -265,15 +265,13 @@ class EngineMoE(Engine):
             if ex_bias is not None:
                 self.layers[-1].ex_bias_st = (torch.stack([b for b, _ in ex_bias]), torch.stack([b for _, b in ex_bias]))
             self.layer_dev.append(torch.device(run))
-            shape = (cfg.kv_heads, plan.ctx, cfg.head_dim)
-            self.kv.append((torch.zeros(shape, dtype=torch.bfloat16, device=run),
-                            torch.zeros(shape, dtype=torch.bfloat16, device=run)))
+            self.kv_all.append(self._kv_alloc(run))
             files.close()
             report(f"layer {i} -> {dev}")
         self.ropes = {d: Rope(cfg, plan.ctx, d) for d in set(self.layer_dev)}
         for d in set(self.layer_dev) | {self.head_dev}:
             Scratch.reserve(d, scratch_numel(cm))
-        self.tokens: list[int] = []
+        self._slots_init()
         self.use_graphs = False
         self.stager = None
         self.host_layers = [i for i, d in enumerate(plan.layers) if d == "host"]
@@ -292,14 +290,15 @@ class EngineMoE(Engine):
         return out
 
     @torch.inference_mode()
-    def forward(self, ids: list[int], pos0: int, last: int = 1) -> torch.Tensor:
+    def forward(self, ids: list[int], pos0: int, last: int = 1, kvs: list | None = None) -> torch.Tensor:
+        kvs = kvs if kvs is not None else self.kv
         idx = torch.tensor(ids, dtype=torch.long, device=self.embed.device)
         x = self.embed(idx)
         for i, layer in enumerate(self.layers):
             d = self.layer_dev[i]
             if x.device != d:
                 x = gpu.move(x, d)
-            x = layer.forward(x, pos0, self.kv[i], self.ropes[d])
+            x = layer.forward(x, pos0, kvs[i], self.ropes[d])
         norm = rms_norm_f32w if self.cfg.gptoss else rms_norm
         x = norm(gpu.move(x[-last:], self.head_dev), self.final_norm, self.cfg.eps)
         y = self.lm_head(x).float()

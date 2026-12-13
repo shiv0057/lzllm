@@ -3,9 +3,10 @@
     lzllm serve [--socket PATH] [--exit-with-stdin]
 
 The front end renders the chat template and tokenizes; the daemon only sees token ids. It owns the GPU
-work (load / generate / compress / estimate / bench), which runs one request at a time on a worker thread
-in arrival order; everything else (hello, status, list, gpus, plan, cancel, chat_template) is answered at
-once, also while a generation is streaming.
+work (load / generate / compress / estimate / bench), which runs on one worker thread in arrival order:
+generations share it (spec/SPEC_48_batched_decode.md: each takes a KV slot, and the running ones decode in one
+batched forward), any other GPU op waits until they are done and runs alone; everything else (hello, status,
+list, gpus, plan, cancel, chat_template) is answered at once, also while a generation is streaming.
 
 Transport: a Unix domain socket (default $LZLLM_HOME/engine.sock, mode 0600). Every message in both
 directions is a frame: a 4-byte big-endian length, then a MessagePack map.
@@ -19,18 +20,20 @@ Replies:   zero or more events, then exactly one final reply, all carrying the r
 
 Ops (arguments -> result of "done"):
     hello                                   -> protocol, version, backend, torch, triton, pid, home
-    status                                  -> model, path, ctx, layers, cached_tokens, running, queued
+    status                                  -> model, path, ctx, layers, cached_tokens (all slots), running,
+                                               queued, seqs, slots [cached tokens per KV slot], batch
     list                                    -> sources [{name, arch, size, path}], models [{name, policy, size,
                                                ratio, source, path}]
     gpus                                    -> gpus [{index, name, arch, total, usable, supported, note}], profile [lines]
     plan {model, gpus?, ctx?, offload?}     -> plan {fits, message, ctx, weights_bytes, kv_bytes, host_bytes,
                                                rows [[device, content, usage]], layers}
-    load {model, gpus?, ctx?, offload?, warmup?}   progress per tensor group
-                                            -> model, path, ctx, seconds, eos_token_ids, plan
+    load {model, gpus?, ctx?, offload?, warmup?, seqs?}   progress per tensor group; seqs: KV slots 1..16 or
+                                               "auto" (spec/SPEC_48 §2; default 1)
+                                            -> model, path, ctx, seqs, seconds, eos_token_ids, plan
     unload                                  -> {}
-    reset                                   -> {}   (forget the cached conversation / KV prefix)
+    reset                                   -> {}   (forget the cached conversations / KV prefixes of all slots)
     generate {token_ids, max_new_tokens?, temperature?, top_p?, top_k?, stop_token_ids?, seed?, speculative?,
-              logprobs?}                       token events (EOS and stop ids are not sent); logprobs = n (0..20):
+              logprobs?, mask?}                       token events (EOS and stop ids are not sent); logprobs = n (0..20):
                                                each token event also has lp (its raw log-probability) and
                                                top [[id, logprob] x n] (spec/SPEC_47_logprobs.md)
                                             -> prompt_tokens (newly prefilled), cached_tokens, new_tokens,
@@ -38,6 +41,9 @@ Ops (arguments -> result of "done"):
                                                reason (eos | stop | length | ctx | cancel),
                                                spec_drafted, spec_accepted (speculative decoding, spec/SPEC_46)
     cancel {target}                         -> {}   (stops / drops request `target` of this connection)
+    mask {target, step, allow, eos}         -> found   (constrained output, spec/SPEC_50: generate with mask: true
+                                               samples token `step` among the ids set in `allow`, a hex bitmask
+                                               (bit t = byte t / 8, bit t % 8), plus the EOS ids when eos)
     chat_template {model | path, messages, add_generation_prompt?, kwargs?}   (path: any dir with tokenizer files)
                                             -> token_ids, text   (reference rendering by transformers, for
                                                checking the front end's own template / tokenizer)
@@ -59,7 +65,8 @@ Ops (arguments -> result of "done"):
     shutdown                                -> {}, then the daemon exits
 
 A request that is still queued when it is cancelled (or its connection closes) is dropped: generate
-replies done with reason "cancel" and no tokens, other ops reply error "cancelled".
+replies done with reason "cancel" and no tokens, other ops reply error "cancelled". The generations of one
+request each are independent: seed (if given) seeds that request's own random generator.
 """
 from __future__ import annotations
 
@@ -132,6 +139,7 @@ class Conn:
         self.lock = threading.Lock()
         self.closed = False
         self.cancel: dict[int, threading.Event] = {}      # in-flight request id -> cancel flag
+        self.masks: dict[int, dict] = {}                  # constrained generate id -> {step: mask} (SPEC_50)
 
     def send(self, obj: dict) -> None:
         if self.closed:
@@ -162,6 +170,17 @@ class Conn:
 
 
 # ---------------------------------------------------------------------- server
+class _Gen:
+    """A generate request the scheduler runs: its connection, its engine.Seq, its KV slot."""
+
+    def __init__(self, conn: Conn, rid: int, req: dict, cancel: threading.Event, top: int | None):
+        self.conn, self.rid, self.req, self.cancel, self.top = conn, rid, req, cancel, top
+        self.lps: list = []
+        self.out: list[int] = []
+        self.seq = None
+        self.slot = None
+
+
 class Server:
     def __init__(self, path: Path):
         self.path = path
@@ -170,6 +189,8 @@ class Server:
         self.plan = None
         self.gpu_q: queue.Queue = queue.Queue()
         self.running: str | None = None
+        self.waiting: list = []         # GPU requests taken from gpu_q, not started yet (scheduler thread)
+        self.wake = threading.Event()   # a mask arrived (the scheduler may be waiting for one)
         self.stop = threading.Event()
         self._toks: dict[str, object] = {}
         threading.Thread(target=self._gpu_worker, daemon=True, name="gpu").start()
@@ -182,11 +203,13 @@ class Server:
                        "kind": "ProtocolError"})
             return
         fn = getattr(self, "op_" + op, None)
-        if fn is None:
+        if fn is None and op != "generate":
             conn.send({"id": rid, "ev": "error", "error": f"unknown op: {op}", "kind": "ProtocolError"})
             return
         if op in GPU_OPS:
             conn.cancel[rid] = threading.Event()
+            if op == "generate" and req.get("mask"):
+                conn.masks[rid] = {}
             self.gpu_q.put((conn, rid, op, req))
         else:
             # answered at once; chat_template may load a tokenizer (~1 s), so do not block the reader
@@ -209,28 +232,186 @@ class Server:
         finally:
             conn.cancel.pop(rid, None)
 
+    def _cancel_queued(self, conn: Conn, rid: int, op: str) -> None:
+        conn.cancel.pop(rid, None)
+        conn.masks.pop(rid, None)
+        if op == "generate":
+            conn.send({"id": rid, "ev": "done", "prompt_tokens": 0, "cached_tokens": 0, "new_tokens": 0,
+                       "prefill_s": 0.0, "decode_s": 0.0, "prefill_tps": 0.0, "decode_tps": 0.0,
+                       "reason": "cancel"})
+        else:
+            conn.send({"id": rid, "ev": "error", "error": "cancelled", "kind": "Cancelled"})
+
     def _gpu_worker(self) -> None:
+        """The scheduler (spec/SPEC_48 §4): requests in arrival order; a generate takes a free KV slot and is
+        prefilled one chunk per round, the running generations advance one step per round (batched when there
+        are several), any other GPU op waits for them and runs alone."""
+        active: list[_Gen] = []
+        filling: list = []              # [(_Gen, prefill iterator)]: at most one prefill at a time
         while True:
-            conn, rid, op, req = self.gpu_q.get()
-            cancel = conn.cancel.get(rid) or threading.Event()
-            if conn.closed or cancel.is_set():
-                conn.cancel.pop(rid, None)
-                if op == "generate":
-                    conn.send({"id": rid, "ev": "done", "prompt_tokens": 0, "cached_tokens": 0, "new_tokens": 0,
-                               "prefill_s": 0.0, "decode_s": 0.0, "prefill_tps": 0.0, "decode_tps": 0.0,
-                               "reason": "cancel"})
+            idle = not active and not filling
+            block = idle and not self.waiting
+            while True:
+                try:
+                    item = self.gpu_q.get(block=block)
+                except queue.Empty:
+                    break
+                self.waiting.append(item)
+                block = False
+            for item in list(self.waiting):         # dropped while queued
+                conn, rid, op, _ = item
+                c = conn.cancel.get(rid)
+                if conn.closed or c is None or c.is_set():
+                    self.waiting.remove(item)
+                    self._cancel_queued(conn, rid, op)
+            if self.waiting and not filling:
+                conn, rid, op, req = self.waiting[0]
+                if op != "generate":
+                    if not active:
+                        self.waiting.pop(0)
+                        self._exclusive(conn, rid, op, req)
+                        continue
                 else:
-                    conn.send({"id": rid, "ev": "error", "error": "cancelled", "kind": "Cancelled"})
-                continue
-            self.running = f"{op}#{conn.cid}.{rid}"
+                    busy = {g.seq.slot for g in active}
+                    if self.engine is None or len(busy) < self.engine.nslots:
+                        self.waiting.pop(0)
+                        g = self._gen_start(conn, rid, req, busy)
+                        if g is not None:
+                            filling.append((g, g.seq.prefill(g.slot)))
+            if filling and filling[0][0].cancel.is_set():       # cancelled while prefilling
+                g = filling.pop()[0]
+                g.seq.st.reason = "cancel"
+                self._gen_done(g)
+            if filling:
+                g, it = filling[0]
+                try:
+                    next(it)
+                except StopIteration:
+                    filling.clear()
+                    active.append(g)
+                except Exception as e:
+                    filling.clear()
+                    self._gen_fail(g, e)
+            if not self._round(active) and active and not filling:
+                self.wake.wait(0.005)       # every running generation waits for its next mask
+                self.wake.clear()
+            self.running = ", ".join(f"generate#{g.conn.cid}.{g.rid}" for g in active + [f[0] for f in filling]) or None
+
+    def _exclusive(self, conn: Conn, rid: int, op: str, req: dict) -> None:
+        self.running = f"{op}#{conn.cid}.{rid}"
+        try:
+            reply = self._run(conn, rid, op, req, conn.cancel.get(rid) or threading.Event())
+        finally:
+            self.running = None      # cleared before the reply: a status sent after it never sees it running
+        if op in ("estimate", "compress") or self.engine is None:
+            from .gpu import release
+            release()                # their VRAM is scratch: do not keep it reserved while idle
+        conn.send(reply)
+
+    # -------------------------------------------------------------- generations (scheduler thread)
+    def _gen_start(self, conn: Conn, rid: int, req: dict, busy: set[int]) -> "_Gen | None":
+        """Validates a generate request and claims its KV slot; None (error sent) if it is refused."""
+        import torch
+        from .engine import GenParams, GenStats, Seq
+        try:
+            if self.engine is None:
+                raise ValueError("no model loaded")
+            ids = [int(t) for t in req["token_ids"]]
+            if not ids:
+                raise ValueError("token_ids is empty")
+            d = GenParams()
+            p = GenParams(max_new_tokens=int(req.get("max_new_tokens", d.max_new_tokens)),
+                          temperature=float(req.get("temperature", d.temperature)),
+                          top_p=float(req.get("top_p", d.top_p)), top_k=int(req.get("top_k", d.top_k)))
+            gen = None
+            if req.get("seed") is not None:
+                gen = torch.Generator(device=self.engine.head_dev)
+                gen.manual_seed(int(req["seed"]))
+            top = req.get("logprobs")
+            top = None if top is None or top is False else min(max(int(top), 0), 20)
+            g = _Gen(conn, rid, req, conn.cancel.get(rid) or threading.Event(), top)
+            masks = conn.masks.setdefault(rid, {}) if req.get("mask") else None
+            g.seq = Seq(self.engine, ids, p, GenStats(), g.cancel.is_set,
+                        {int(x) for x in req.get("stop_token_ids") or []}, bool(req.get("speculative", True)),
+                        top, g.lps, gen, masks)
+            g.slot = self.engine.claim(g.seq.ids, busy)
+            return g
+        except Exception as e:
+            if isinstance(e, (ValueError, KeyError, TypeError)):
+                print(f"lzllm serve: generate: {type(e).__name__}: {e}", file=sys.stderr)
+            else:
+                traceback.print_exc()
+            conn.cancel.pop(rid, None)
+            conn.masks.pop(rid, None)
+            conn.send({"id": rid, "ev": "error", "error": str(e), "kind": type(e).__name__})
+            return None
+
+    def _gen_fail(self, g: "_Gen", e: Exception) -> None:
+        traceback.print_exc()
+        g.conn.cancel.pop(g.rid, None)
+        g.conn.masks.pop(g.rid, None)
+        g.conn.send({"id": g.rid, "ev": "error", "error": str(e), "kind": type(e).__name__})
+
+    def _gen_done(self, g: "_Gen") -> None:
+        st, ids = g.seq.st, g.seq.ids
+        if TRACE:   # LZLLM_SERVE_TRACE=1: what the front end sent and what came back, as text
+            tok = self.engine.tok
+            print(f"lzllm serve: generate {g.seq.p} slot {g.slot}\n  in : {tok.decode(ids)!r}\n  out: "
+                  f"{tok.decode(g.out)!r} ({st.reason})", file=sys.stderr, flush=True)
+        g.conn.cancel.pop(g.rid, None)
+        g.conn.masks.pop(g.rid, None)
+        g.conn.send({"id": g.rid, "ev": "done", "prompt_tokens": st.prompt_tokens,
+                     "cached_tokens": len(ids) - st.prompt_tokens, "new_tokens": st.new_tokens,
+                     "prefill_s": st.prefill_s, "decode_s": st.decode_s, "prefill_tps": st.prefill_tps,
+                     "decode_tps": st.decode_tps, "reason": st.reason, "spec_drafted": st.spec_drafted,
+                     "spec_accepted": st.spec_accepted})
+
+    def _round(self, active: list) -> bool:
+        """Send every running generation's pending tokens (finished ones reply done and leave), then advance the
+        ones whose next token is known one step: alone (speculative decoding) or in one batched forward. A
+        constrained generation (spec/SPEC_50) first samples once its mask is there. False: nothing advanced."""
+        for g in list(active):
+            sq = g.seq
             try:
-                reply = self._run(conn, rid, op, req, cancel)
-            finally:
-                self.running = None      # cleared before the reply: a status sent after it never sees it running
-            if op in ("estimate", "compress") or self.engine is None:
-                from .gpu import release
-                release()                # their VRAM is scratch: do not keep it reserved while idle
-            conn.send(reply)
+                if sq.pending is not None:
+                    if g.cancel.is_set():
+                        sq.st.reason = "cancel"
+                        sq._finish()
+                    else:
+                        sq.try_sample()
+                if not sq.done:
+                    for t in sq.emit():
+                        if g.top is None:
+                            g.conn.send({"id": g.rid, "ev": "token", "t": t})
+                        else:
+                            lp, tops = g.lps[-1]
+                            g.conn.send({"id": g.rid, "ev": "token", "t": t, "lp": lp, "top": [[i, v] for i, v in tops]})
+                        g.out.append(t)
+            except Exception as e:
+                active.remove(g)
+                self._gen_fail(g, e)
+                continue
+            if sq.done:
+                active.remove(g)
+                self._gen_done(g)
+        ready = [g for g in active if g.seq.out]
+        if not ready:
+            return False
+        eng = self.engine
+        try:
+            if len(ready) > 1 and eng.batch_ok():
+                rows = [g.seq.batch_input() for g in ready]
+                L = eng.forward_batch([r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows])
+                for b, g in enumerate(ready):
+                    g.seq.batch_output(L[b])
+            else:
+                for g in ready:             # one at a time (speculative decoding; or no batched decode)
+                    g.seq.advance()
+        except Exception as e:
+            for g in ready:
+                self._gen_fail(g, e)
+                active.remove(g)
+        return True
 
     # -------------------------------------------------------------- helpers
     def _model(self, name: str):
@@ -259,11 +440,13 @@ class Server:
         else:
             from .hwprofile import default_gpus
             gs = default_gpus(gs)
-        return m, make_plan(m, gs, int(req.get("ctx", 8192)), bool(req.get("offload", True)))
+        seqs = req.get("seqs", 1)
+        return m, make_plan(m, gs, int(req.get("ctx", 8192)), bool(req.get("offload", True)),
+                            "auto" if seqs == "auto" else int(seqs or 1))
 
     @staticmethod
     def _plan_dict(p) -> dict:
-        return {"fits": p.fits, "message": p.message, "ctx": p.ctx, "weights_bytes": p.weights_bytes,
+        return {"fits": p.fits, "message": p.message, "ctx": p.ctx, "seqs": p.seqs, "weights_bytes": p.weights_bytes,
                 "kv_bytes": p.kv_bytes, "host_bytes": p.host_bytes, "rows": [list(r) for r in p.summary()],
                 "layers": list(p.layers)}
 
@@ -285,9 +468,12 @@ class Server:
 
     def op_status(self, req, emit, cancel, conn):
         e = self.engine
+        slots = [len(e.slot_tokens(i)) for i in range(e.nslots)] if e else []
         return {"model": self.model.name if self.model else None, "path": str(self.model.path) if self.model else None,
                 "ctx": self.plan.ctx if self.plan else None, "layers": list(self.plan.layers) if self.plan else None,
-                "cached_tokens": len(e.tokens) if e else 0, "running": self.running, "queued": self.gpu_q.qsize()}
+                "cached_tokens": sum(slots), "running": self.running,
+                "queued": self.gpu_q.qsize() + len(self.waiting), "seqs": e.nslots if e else None, "slots": slots,
+                "batch": e.batch_ok() if e else False}
 
     def op_list(self, req, emit, cancel, conn):
         return {"sources": [{"name": s.name, "arch": s.arch, "size": s.size, "path": str(s.path)}
@@ -306,6 +492,14 @@ class Server:
 
     def op_plan(self, req, emit, cancel, conn):
         return {"plan": self._plan_dict(self._make_plan(req)[1])}
+
+    def op_mask(self, req, emit, cancel, conn):
+        """The allowed tokens of one step of a constrained generate of this connection (spec/SPEC_50 §1)."""
+        d = conn.masks.get(req.get("target"))
+        if d is not None:
+            d[int(req["step"])] = (str(req["allow"]), bool(req.get("eos")))
+            self.wake.set()
+        return {"found": d is not None}
 
     def op_cancel(self, req, emit, cancel, conn):
         ev = conn.cancel.get(req.get("target"))
@@ -392,7 +586,7 @@ class Server:
                 eng._spec_costs()        # speculative decoding: forwards of 2..8 tokens timed (spec/SPEC_46 §3)
             eng.reset()
         self.engine, self.model, self.plan = eng, m, plan
-        return {"model": m.name, "path": str(m.path), "ctx": plan.ctx, "seconds": time.time() - t0,
+        return {"model": m.name, "path": str(m.path), "ctx": plan.ctx, "seqs": eng.nslots, "seconds": time.time() - t0,
                 "eos_token_ids": sorted(eng.eos), "plan": self._plan_dict(plan)}
 
     def op_unload(self, req, emit, cancel, conn):
@@ -403,43 +597,6 @@ class Server:
         if self.engine:
             self.engine.reset()
         return {}
-
-    def op_generate(self, req, emit, cancel, conn):
-        import torch
-        from .engine import GenParams, GenStats
-        if self.engine is None:
-            raise ValueError("no model loaded")
-        ids = [int(t) for t in req["token_ids"]]
-        if not ids:
-            raise ValueError("token_ids is empty")
-        d = GenParams()
-        p = GenParams(max_new_tokens=int(req.get("max_new_tokens", d.max_new_tokens)),
-                      temperature=float(req.get("temperature", d.temperature)),
-                      top_p=float(req.get("top_p", d.top_p)), top_k=int(req.get("top_k", d.top_k)))
-        if req.get("seed") is not None:
-            torch.manual_seed(int(req["seed"]))
-        st = GenStats()
-        out = []
-        top = req.get("logprobs")
-        top = None if top is None or top is False else min(max(int(top), 0), 20)
-        lps: list = []
-        for t in self.engine.generate_ids(ids, p, st, stop=cancel.is_set,
-                                          stop_ids={int(x) for x in req.get("stop_token_ids") or []},
-                                          speculative=bool(req.get("speculative", True)), logprobs=top, lps=lps):
-            if top is None:
-                emit({"ev": "token", "t": t})
-            else:
-                lp, tops = lps[-1]
-                emit({"ev": "token", "t": t, "lp": lp, "top": [[i, v] for i, v in tops]})
-            out.append(t)
-        if TRACE:   # LZLLM_SERVE_TRACE=1: what the front end sent and what came back, as text
-            tok = self.engine.tok
-            print(f"lzllm serve: generate {p}\n  in : {tok.decode(ids)!r}\n  out: {tok.decode(out)!r} "
-                  f"({st.reason})", file=sys.stderr, flush=True)
-        return {"prompt_tokens": st.prompt_tokens, "cached_tokens": len(ids) - st.prompt_tokens,
-                "new_tokens": st.new_tokens, "prefill_s": st.prefill_s, "decode_s": st.decode_s,
-                "prefill_tps": st.prefill_tps, "decode_tps": st.decode_tps, "reason": st.reason,
-                "spec_drafted": st.spec_drafted, "spec_accepted": st.spec_accepted}
 
     def op_bench(self, req, emit, cancel, conn):
         from .engine import bench

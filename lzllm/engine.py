@@ -16,6 +16,7 @@ from .store import CompressedModel
 
 
 FUSED_OPS = __import__("os").environ.get("LZLLM_FUSED_OPS", "1") != "0"   # merged qkv/gateup + Triton norm/rope kernels
+BATCH = __import__("os").environ.get("LZLLM_BATCH", "1") != "0"       # batched decode over KV slots (SPEC_48)
 
 
 MERGE_GROUPS = {"qkv": ("q", "k", "v"), "gateup": ("gate", "up")}
@@ -135,6 +136,10 @@ def logprobs_of(rows: torch.Tensor, toks: list[int], top: int) -> list[tuple[flo
 class Engine:
     PREFILL_CHUNK = 1024
     SPEC = True         # speculative decoding possible: the KV cache rolls back by position (not Qwen3.5 / Qwen4)
+    SLOTS = True        # KV slots + batched decode (spec/SPEC_48); engines with recurrent state have one slot
+    slot = 0            # the slot self.kv / self.tokens refer to (use_slot)
+    nslots = 1
+    _clock = 0
 
     def __new__(cls, cm: CompressedModel, plan: Plan, cb=None):
         if cls is Engine:       # Qwen3.5-MoE (hybrid linear attention + MoE) has its own engine
@@ -203,7 +208,7 @@ class Engine:
         # layers
         self.layers: list[Layer] = []
         self.layer_dev: list[torch.device] = []
-        self.kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.kv_all: list[tuple[torch.Tensor, torch.Tensor]] = []     # per layer K, V [slots, kv_heads, ctx, hd]
         max_slot = 0
         for i, dev in enumerate(plan.layers):
             pre = f"model.layers.{i}."
@@ -248,9 +253,7 @@ class Engine:
                                              for q in w.values() if isinstance(q, QLinear)))
             self.layers.append(Layer(cfg, w, fused=FUSED_OPS, index=i))
             self.layer_dev.append(torch.device(run_dev))
-            shape = (cfg.kv_heads, plan.ctx, cfg.head_dim)
-            self.kv.append((torch.zeros(shape, dtype=torch.bfloat16, device=run_dev),
-                            torch.zeros(shape, dtype=torch.bfloat16, device=run_dev)))
+            self.kv_all.append(self._kv_alloc(run_dev))
             report(f"layer {i} -> {dev}")
         self.host_layers = [i for i, d in enumerate(plan.layers) if d == "host"]
         # one Stager per GPU that runs offloaded layers; layer i -> self.stager_of[i]
@@ -266,11 +269,11 @@ class Engine:
         max_numel = scratch_numel(cm)
         for d in set(self.layer_dev) | {self.head_dev}:
             Scratch.reserve(d, max_numel)
-        self.tokens: list[int] = []         # what the KV cache currently holds
+        self._slots_init()
         import os
         # HIP-graph decode is opt-in: on ROCm 7.2 / torch 2.14 replaying a large graph many times
         # corrupts the host heap (tests/repro_hipgraph_crash.py), even for plain torch ops
-        self.use_graphs = (not self.host_layers and "q" in self.layers[0].w and cfg.plain
+        self.use_graphs = (not self.host_layers and "q" in self.layers[0].w and cfg.plain and self.nslots == 1
                            and os.environ.get("LZLLM_GRAPHS", "0") == "1")
         if self.use_graphs:
             self._graph_setup()
@@ -291,11 +294,105 @@ class Engine:
             ids.update(e if isinstance(e, list) else [e] if e is not None else [])
         return ids
 
+    # ------------------------------------------------------------------ KV slots (spec/SPEC_48 §2)
+    def _kv_alloc(self, dev) -> tuple[torch.Tensor, torch.Tensor]:
+        n = max(1, getattr(self.plan, "seqs", 1)) if self.SLOTS else 1
+        shape = (n, self.cfg.kv_heads, self.plan.ctx, self.cfg.head_dim)
+        return (torch.zeros(shape, dtype=torch.bfloat16, device=dev),
+                torch.zeros(shape, dtype=torch.bfloat16, device=dev))
+
+    def _slots_init(self) -> None:
+        """Per-slot views K[s], V[s] ([kv_heads, ctx, hd], the layout every attention path expects), what each
+        slot's cache holds, and when each was last claimed."""
+        self.nslots = self.kv_all[0][0].shape[0] if self.kv_all else 1
+        self.slot_kv = [[(K[s], V[s]) for K, V in self.kv_all] for s in range(self.nslots)]
+        self._stoks = [[] for _ in range(self.nslots)]
+        self.slot_used = [0] * self.nslots
+        self._clock = 0
+        self.use_slot(0)
+
+    @property
+    def tokens(self) -> list[int]:
+        """What the current slot's KV cache holds."""
+        st = self.__dict__.get("_stoks")
+        if st is None:
+            st = self._stoks = [[]]
+        return st[self.slot]
+
+    @tokens.setter
+    def tokens(self, v: list[int]) -> None:
+        st = self.__dict__.get("_stoks")
+        if st is None:
+            st = self._stoks = [[]]
+        st[self.slot] = v
+
+    def use_slot(self, s: int) -> None:
+        """Make slot s current: forward / step / prefill / generate_ids use its KV cache and token list."""
+        self.slot = s
+        if "slot_kv" in self.__dict__:
+            self.kv = self.slot_kv[s]
+
+    def slot_tokens(self, s: int) -> list[int]:
+        return self._stoks[s] if "_stoks" in self.__dict__ else []
+
+    def batch_ok(self) -> bool:
+        """Several sequences can decode in one forward (spec/SPEC_48 §3.1)."""
+        from .kernels import ops
+        from .qlinear import FUSED_MAX_M
+        return (BATCH and self.SLOTS and self.nslots > 1 and FUSED_OPS and FUSED_MAX_M > 0 and ops.DECODE_ATTN
+                and all(getattr(l, "fused", False) for l in self.layers))
+
+    @staticmethod
+    def _common(a: list[int], b: list[int], lim: int) -> int:
+        n, m = 0, min(lim, len(a), len(b))
+        while n < m and a[n] == b[n]:
+            n += 1
+        return n
+
+    def claim(self, ids: list[int], busy: set[int]) -> int | None:
+        """A free slot for a request with prompt ids (spec/SPEC_48 §2): the longest common prefix, then the least
+        recently used. A longer prefix in another slot (even a busy one: its cached positions never change) is
+        copied in. None when every slot is busy."""
+        free = [s for s in range(self.nslots) if s not in busy]
+        if not free:
+            return None
+        lim = len(ids) - 1                  # the last prompt token always runs (its logits are needed)
+        com = [self._common(self.slot_tokens(s), ids, lim) for s in range(self.nslots)]
+        best = max(free, key=lambda s: (com[s], -self.slot_used[s]))
+        src = max(range(self.nslots), key=lambda s: com[s])
+        if com[src] > com[best]:
+            n = com[src]
+            for K, V in self.kv_all:
+                K[best, :, :n].copy_(K[src, :, :n])
+                V[best, :, :n].copy_(V[src, :, :n])
+            self._stoks[best] = list(ids[:n])
+        self._clock += 1
+        if "slot_used" in self.__dict__:
+            self.slot_used[best] = self._clock
+        return best
+
+    def reset(self) -> None:
+        """Forget every slot's cached tokens."""
+        if "_stoks" in self.__dict__:
+            self._stoks = [[] for _ in self._stoks]
+        else:
+            self.tokens = []
+
+    @torch.inference_mode()
+    def forward_batch(self, toks: list[int], slots: list[int], pos: list[int]) -> torch.Tensor:
+        """One decode step of several sequences in one forward: toks[b] at position pos[b] of slot slots[b]
+        -> float32 logits [B, V] (spec/SPEC_48 §3.1)."""
+        from .kernels.ops import Batch
+        y = self.forward(toks, Batch(pos, slots), last=len(toks), kvs=self.kv_all)
+        return y if y.dim() == 2 else y[None]
+
     # ------------------------------------------------------------------ forward
     @torch.inference_mode()
-    def forward(self, ids: list[int], pos0: int, last: int = 1) -> torch.Tensor:
+    def forward(self, ids: list[int], pos0: int, last: int = 1, kvs: list | None = None) -> torch.Tensor:
         """Run tokens ids at positions pos0.. ; returns float32 logits of the last token [V], or of the last
-        `last` tokens [last, V] (speculative decoding)."""
+        `last` tokens [last, V] (speculative decoding). kvs: per-layer caches (default: the current slot's;
+        forward_batch passes every slot with pos0 a kernels.ops.Batch)."""
+        kvs = kvs if kvs is not None else self.kv
         dev0 = self.layer_dev[0]
         idx = torch.tensor(ids, dtype=torch.long, device=self.embed.device)
         x = gpu.move(embed_scale(self.cfg, self.embed(idx)), dev0)
@@ -308,7 +405,7 @@ class Engine:
             st = self.stager_of.get(i)
             if st is not None:
                 slot, w = st.acquire(i, layer.w)
-                x = layer.forward(x, pos0, self.kv[i], self.ropes[d], w)
+                x = layer.forward(x, pos0, kvs[i], self.ropes[d], w)
                 st.release(slot)
                 # queue this GPU's next offloaded layer now, before x moves on (gpu.move may wait on the
                 # host); the other GPU's copy keeps streaming meanwhile
@@ -317,7 +414,7 @@ class Engine:
                     j = st.layers[nxt]
                     st.prefetch(j, self.layers[j].w)
             else:
-                x = layer.forward(x, pos0, self.kv[i], self.ropes[d])
+                x = layer.forward(x, pos0, kvs[i], self.ropes[d])
         x = gpu.move(x[-last:], self.head_dev)
         x = final_norm(self.cfg, x, self.final_norm)
         y = logits_out(self.cfg, self.lm_head(x)).float()
@@ -400,7 +497,7 @@ class Engine:
 
     # ------------------------------------------------------------------ generation
     @staticmethod
-    def sample(logits: torch.Tensor, p: GenParams) -> int:
+    def sample(logits: torch.Tensor, p: GenParams, gen: torch.Generator | None = None) -> int:
         if p.temperature <= 0:
             return int(logits.argmax())
         logits = logits / p.temperature
@@ -414,7 +511,19 @@ class Engine:
             keep = cum - probs < p.top_p
             probs = probs * keep
             probs = probs / probs.sum()
-        return int(i[torch.multinomial(probs, 1)])
+        return int(i[torch.multinomial(probs, 1, generator=gen)])
+
+    def token_mask(self, allow_hex: str, eos: bool, V: int, device) -> torch.Tensor:
+        """Allowed tokens [V] bool from a bitmask in hex (bit t = byte t / 8, bit t % 8; spec/SPEC_50 §1), with the
+        EOS ids when eos (or when nothing else is allowed: the generation ends instead of failing)."""
+        import numpy as np
+        b = np.unpackbits(np.frombuffer(bytes.fromhex(allow_hex), dtype=np.uint8), bitorder="little")
+        a = np.zeros(V, dtype=bool)
+        n = min(V, b.size)
+        a[:n] = b[:n].astype(bool)
+        if eos or not a.any():
+            a[[t for t in self.eos if t < V]] = True
+        return torch.from_numpy(a).to(device, non_blocking=True)
 
     def chat_ids(self, messages: list[dict]) -> list[int]:
         out = self.tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
@@ -422,8 +531,10 @@ class Engine:
             out = out["input_ids"]
         return list(out)
 
-    def reset(self) -> None:
-        self.tokens = []
+    def resume_at(self, n: int) -> int:
+        """Where a prefill may continue when the current slot's first n tokens are the prompt's (engines whose
+        state cannot roll back to n start over)."""
+        return n
 
     def seek(self, pos: int) -> None:
         """Bench only (spec/SPEC_43_bench_ctx.md): let the next forward continue at pos without prefilling it.
@@ -440,56 +551,18 @@ class Engine:
                      speculative: bool = True, logprobs: int | None = None,
                      lps: list | None = None) -> Iterator[int]:
         """Streams generated token ids (EOS / stop ids are not yielded). Reuses the KV cache for the longest
-        common prefix with the last call. stats.reason is set to eos | stop | length | ctx | cancel.
-        speculative: n-gram drafts verified in one forward where the engine allows (spec/SPEC_46).
+        common prefix with the last call (in the current slot). stats.reason is set to eos | stop | length | ctx |
+        cancel. speculative: n-gram drafts verified in one forward where the engine allows (spec/SPEC_46).
         logprobs (top count, 0 = only the chosen token's): before each yield, (logprob, [(id, logprob)..]) of
         that token is appended to lps (logprobs_of)."""
-        st = stats or GenStats()
-        stops = self.eos | (stop_ids or set())
-        if len(ids) + params.max_new_tokens > self.plan.ctx:
-            keep = self.plan.ctx - params.max_new_tokens
-            if keep <= 0:
-                raise ValueError("context too small for max_new_tokens")
-            ids = ids[-keep:]
-        n = 0
-        while n < min(len(ids) - 1, len(self.tokens)) and ids[n] == self.tokens[n]:
-            n += 1
-        self.tokens = self.tokens[:n]
-        st.prompt_tokens = len(ids) - n
-        st.reason = "length"
-        t0 = time.perf_counter()
-        logits = self.prefill(ids[n:], n)
-        torch.cuda.synchronize(self.head_dev)
-        st.prefill_s = time.perf_counter() - t0
-        self.tokens = list(ids)
-        want_lp = logprobs is not None and lps is not None
-        spec_on = self.spec_ok(params, speculative)
-        if spec_on:
-            self._spec_costs()          # once per engine (the load warm-up does it), not in the decode time
-        t0 = time.perf_counter()
-        if spec_on:
-            yield from self._generate_spec(ids, logits, params, st, stops, stop, t0, logprobs if want_lp else None, lps)
-            st.decode_s = time.perf_counter() - t0
-            return
-        for _ in range(params.max_new_tokens):
-            nxt = self.sample(logits, params)
-            if nxt in stops:
-                st.reason = "eos" if nxt in self.eos else "stop"
-                break
-            if stop and stop():
-                st.reason = "cancel"
-                break
-            st.new_tokens += 1
-            if want_lp:
-                lps.append(logprobs_of(logits[None], [nxt], logprobs)[0])
-            yield nxt
-            if len(self.tokens) >= self.plan.ctx:
-                st.reason = "ctx"
-                break
-            logits = self.step(nxt, len(self.tokens))
-            self.tokens.append(nxt)
-            st.decode_s = time.perf_counter() - t0
-        st.decode_s = time.perf_counter() - t0
+        sq = Seq(self, ids, params, stats, stop, stop_ids, speculative, logprobs, lps)
+        for _ in sq.prefill(self.slot):
+            pass
+        while True:
+            yield from sq.emit()
+            if sq.done:
+                return
+            sq.advance()
 
     def _spec_costs(self) -> dict[int, float]:
         """Time of a forward of T = 2, 4, 8 tokens over T = 1 on this engine (measured once, at the end of the KV
@@ -511,56 +584,6 @@ class Engine:
             c = self._spec_c = {t: tm[t] / tm[1] for t in sizes}
         return c
 
-    def _generate_spec(self, ids, logits, params, st, stops, stop, t0, logprobs, lps) -> Iterator[int]:
-        """generate_ids with speculative decoding (spec/SPEC_46 §2). `out` holds the tokens to emit next: the
-        accepted drafts (already in the KV cache and self.tokens), then one token that is not in the cache yet."""
-        from . import spec
-        ng = spec.NGram(ids)
-        pol = spec.Policy(self._spec_costs())
-        out = [self.sample(logits, params)]
-        rows = logits[None]                        # logits that produced out (for logprobs)
-        temp, ctx, maxn = params.temperature, self.plan.ctx, params.max_new_tokens
-        while True:
-            lp = logprobs_of(rows, out, logprobs) if logprobs is not None else None
-            for j, t in enumerate(out):
-                if t in stops:
-                    st.reason = "eos" if t in self.eos else "stop"
-                    return
-                if stop and stop():
-                    st.reason = "cancel"
-                    return
-                st.new_tokens += 1
-                if lp is not None:
-                    lps.append(lp[j])
-                yield t
-                if st.new_tokens >= maxn:
-                    return
-            x0 = out[-1]
-            if len(self.tokens) >= ctx:
-                st.reason = "ctx"
-                return
-            ng.push(x0)
-            p = len(self.tokens)
-            draft, ngram = ng.propose(min(spec.K_MAX, maxn - st.new_tokens - 1, ctx - p - 1))
-            draft = draft[: pol.choose(ngram, len(draft))]
-            if draft:
-                L = self.forward([x0] + draft, p, last=len(draft) + 1)
-                a, nxt = spec.verify(L, draft, temp, params.top_k, params.top_p)
-                st.spec_drafted += len(draft)
-                st.spec_accepted += a
-                pol.update(ngram, len(draft), a)
-                rows = L[: a + 1]
-            else:
-                pol.update(0, 0, 0)
-                L = self.step(x0, p)
-                a, nxt = 0, self.sample(L, params)
-                rows = L[None]
-            self.tokens.append(x0)
-            self.tokens.extend(draft[:a])
-            ng.extend(draft[:a])
-            out = draft[:a] + [nxt]
-            st.decode_s = time.perf_counter() - t0
-
     def generate(self, ids: list[int], params: GenParams, stats: GenStats | None = None,
                  stop: Callable[[], bool] | None = None) -> Iterator[str]:
         """Streams decoded text (generate_ids + incremental detokenization)."""
@@ -572,6 +595,179 @@ class Engine:
             if not text.endswith("\ufffd"):
                 yield text[len(printed):]
                 printed = text
+
+
+class Seq:
+    """One generation (spec/SPEC_48 §4): prefill into a KV slot, then tokens step by step, either alone (advance:
+    speculative decoding where the engine allows, spec/SPEC_46) or as one row of a batched decode
+    (batch_input / batch_output). `out` holds the tokens to emit next: accepted drafts (already in the cache and
+    the slot's token list), then one token that is not in the cache yet. gen: this request's random generator
+    (None: torch's global one)."""
+
+    def __init__(self, eng: Engine, ids: list[int], params: GenParams, stats: GenStats | None = None,
+                 stop: Callable[[], bool] | None = None, stop_ids: set[int] | None = None,
+                 speculative: bool = True, logprobs: int | None = None, lps: list | None = None,
+                 gen: torch.Generator | None = None, masks: dict | None = None):
+        self.eng, self.p, self.gen = eng, params, gen
+        # constrained output (spec/SPEC_50): step -> (allowed-token bitmask as hex, EOS allowed), filled by the
+        # front end; each sampling waits for its step's mask (pending holds the logits meanwhile)
+        self.masks = masks
+        self.pending = None
+        self.step = 0
+        self.st = stats or GenStats()
+        self.stops = eng.eos | (stop_ids or set())
+        self.stop = stop
+        self.top = logprobs if logprobs is not None and lps is not None else None
+        self.lps = lps
+        ctx = eng.plan.ctx
+        if len(ids) + params.max_new_tokens > ctx:
+            keep = ctx - params.max_new_tokens
+            if keep <= 0:
+                raise ValueError("context too small for max_new_tokens")
+            ids = ids[-keep:]
+        self.ids = list(ids)
+        self.spec = eng.spec_ok(params, speculative) and masks is None
+        self.slot = None
+        self.out: list[int] = []
+        self.rows = None            # logits that produced out (logprobs)
+        self.done = False
+        self.ng = self.pol = None
+        self.t0 = 0.0
+
+    def prefill(self, slot: int) -> Iterator[None]:
+        """Prefill the prompt into `slot` (its cached common prefix is kept), one PREFILL_CHUNK per step; the
+        caller may run other sequences between steps. Ends with the first token in `out`."""
+        e, st, ids = self.eng, self.st, self.ids
+        self.slot = slot
+        e.use_slot(slot)
+        n = e.resume_at(e._common(e.tokens, ids, len(ids) - 1))
+        e.tokens = e.tokens[:n]
+        st.prompt_tokens = len(ids) - n
+        st.reason = "length"
+        t0 = time.perf_counter()
+        logits = None
+        for c in range(n, len(ids), e.PREFILL_CHUNK):
+            e.use_slot(slot)
+            chunk = ids[c: c + e.PREFILL_CHUNK]
+            logits = e.forward(chunk, c)
+            e.tokens = ids[: c + len(chunk)]
+            if c + len(chunk) < len(ids):
+                st.prefill_s += time.perf_counter() - t0
+                yield
+                t0 = time.perf_counter()
+        torch.cuda.synchronize(e.head_dev)
+        st.prefill_s += time.perf_counter() - t0
+        e.use_slot(slot)
+        if self.spec:
+            from . import spec
+            e._spec_costs()          # once per engine (the load warm-up does it), not in the decode time
+            self.ng = spec.NGram(ids)
+            self.pol = spec.Policy(e._spec_costs())
+        self.t0 = time.perf_counter()
+        self._take(logits)
+
+    def _take(self, logits: torch.Tensor) -> None:
+        """The logits of the next token: sample it now, or (constrained) once its mask is there."""
+        if self.masks is None:
+            self.out = [self.eng.sample(logits, self.p, self.gen)]
+            self.rows = logits[None]
+        else:
+            self.out, self.pending = [], logits
+            self.try_sample()
+
+    def try_sample(self) -> bool:
+        """Constrained: sample the pending token if its step's mask has arrived."""
+        if self.pending is None:
+            return False
+        m = self.masks.pop(self.step, None)
+        if m is None:
+            return False
+        lg, self.pending = self.pending, None
+        allow = self.eng.token_mask(m[0], m[1], lg.shape[-1], lg.device)
+        self.out = [self.eng.sample(lg.masked_fill(~allow, float("-inf")), self.p, self.gen)]
+        self.rows = lg[None]
+        self.step += 1
+        return True
+
+    def emit(self) -> Iterator[int]:
+        """Yield the pending tokens, ending the generation at an EOS / stop id, a cancel, max_new_tokens or the
+        context end (self.done, stats.reason)."""
+        st, e = self.st, self.eng
+        lp = logprobs_of(self.rows, self.out, self.top) if self.top is not None and self.out else None
+        for j, t in enumerate(self.out):
+            if t in self.stops:
+                st.reason = "eos" if t in e.eos else "stop"
+                return self._finish()
+            if self.stop and self.stop():
+                st.reason = "cancel"
+                return self._finish()
+            st.new_tokens += 1
+            if lp is not None:
+                self.lps.append(lp[j])
+            yield t
+            if st.new_tokens >= self.p.max_new_tokens:
+                return self._finish()
+        if len(e.slot_tokens(self.slot)) >= e.plan.ctx:
+            st.reason = "ctx"
+            return self._finish()
+        self.out = self.out[-1:]
+
+    def _finish(self) -> None:
+        self.done = True
+        self.st.decode_s = time.perf_counter() - self.t0 if self.t0 else 0.0
+
+    def advance(self) -> None:
+        """One step alone: the last pending token into the cache, with an n-gram draft verified in the same
+        forward when speculative decoding applies."""
+        from . import spec
+        e, st, p = self.eng, self.st, self.p
+        e.use_slot(self.slot)
+        x0 = self.out[-1]
+        pos = len(e.tokens)
+        draft = []
+        if self.ng is not None:
+            self.ng.push(x0)
+            ctx = e.plan.ctx
+            draft, ngram = self.ng.propose(min(spec.K_MAX, p.max_new_tokens - st.new_tokens - 1, ctx - pos - 1))
+            draft = draft[: self.pol.choose(ngram, len(draft))]
+        if draft:
+            L = e.forward([x0] + draft, pos, last=len(draft) + 1)
+            a, nxt = spec.verify(L, draft, p.temperature, p.top_k, p.top_p, self.gen)
+            st.spec_drafted += len(draft)
+            st.spec_accepted += a
+            self.pol.update(ngram, len(draft), a)
+            self.rows = L[: a + 1]
+        elif self.masks is not None:
+            L = e.step(x0, pos)
+            e.tokens.append(x0)
+            self._take(L)
+            st.decode_s = time.perf_counter() - self.t0
+            return
+        else:
+            if self.pol is not None:
+                self.pol.update(0, 0, 0)
+            L = e.step(x0, pos)
+            a, nxt = 0, e.sample(L, p, self.gen)
+            self.rows = L[None]
+        e.tokens.append(x0)
+        e.tokens.extend(draft[:a])
+        if self.ng is not None:
+            self.ng.extend(draft[:a])
+        self.out = draft[:a] + [nxt]
+        st.decode_s = time.perf_counter() - self.t0
+
+    def batch_input(self) -> tuple[int, int, int]:
+        """(token, slot, position) of this sequence's row in a batched decode step."""
+        return self.out[-1], self.slot, len(self.eng.slot_tokens(self.slot))
+
+    def batch_output(self, row: torch.Tensor) -> None:
+        """Take this sequence's logits row [V] of the batched step."""
+        x0 = self.out[-1]
+        self.eng.slot_tokens(self.slot).append(x0)
+        if self.ng is not None:
+            self.ng.push(x0)
+        self._take(row)
+        self.st.decode_s = time.perf_counter() - self.t0
 
 
 def bench(eng: "Engine", ids: list[int], steps: int = 256, at: list[int] | tuple = ()) -> dict:

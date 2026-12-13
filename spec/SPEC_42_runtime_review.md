@@ -192,4 +192,7 @@ B と C の数字は、§2.2 の目標（M ≤ 8 で M = 1 の 1.1 倍以内）�
 | 1 decode attention（split-K、1 回の起動） | 完了。Qwen3-8B `ZN4-RS` の 32k の decode 15.8 → 36.5 Tok/s（RX 7900 XTX）、gpt-oss-20b 45 → 65、Qwen3-0.6B 29 → 100。短い文脈でも遅くならない | SPEC_44_decode_attention.md |
 | 2 M = 2〜16 の fused GEMV | 一部。R9700 は T = 2〜8 の forward が T = 1 の 1.05 倍（目標達成）、RX 7900 XTX は 1.5 倍（前は 1.8〜1.9 倍、目標 1.2 倍）。batch invariance は見送り | SPEC_45_small_m_gemv.md |
 | 3 先読み（土台 + n-gram の下書き） | 完了（dense と MoE。Qwen3.5 / Qwen4 は対象外）。Qwen3-8B のコードの書き換え 3.6〜4.9 倍、要約 1.25〜1.55 倍、自由な文章 0.97〜1.03 倍。gpt-oss-20b の要約 1.2〜1.3 倍。下書きの長さは計測した forward の時間と受理の率で選ぶ。MoE の T = 2〜16 は grouped GEMV に。小さいモデルの下書きは起動の負荷のため見送り | SPEC_46_speculative_decoding.md |
-| 5 API の logprobs | 完了（chat / completions、stream あり / なし、上位 20 まで）。tools と n > 1 は未着手 | SPEC_47_logprobs.md |
+| 5 API の logprobs | 完了（chat / completions、stream あり / なし、上位 20 まで） | SPEC_47_logprobs.md |
+| 4 複数系列のまとめた decode・KV の枠・要求をまたぐ先頭のキャッシュ | 完了（ページではなく系列ごとの KV の枠、`--seqs`、`auto` は 4 まで）。Qwen3-8B `ZN4-RS` の 8 要求の合計 342.1 Tok/s（R9700、1 要求の 6.90 倍）、289.0 Tok/s（RX 7900 XTX、4.78 倍）。4 要求では 3.16 倍 / 2.22 倍。Qwen3.5 / Qwen4 は枠 1 つ、fused 経路のない Llama 系は枠を先頭のキャッシュにだけ使う | SPEC_48_batched_decode.md |
+| 5 API の n > 1・tools | 完了（n は 16 まで、要求ごとに 1 生成で batch。tools は Hermes / GLM / Mistral / harmony / Llama JSON の形式、stream あり、`tool_choice`） | SPEC_49_api_tools_n.md |
+| 5 API の構造化出力（`response_format`） | 完了（json_object / json_schema。マスクはフロントエンドで GPU と重ねて作る。Qwen3-8B の decode 49.4 → 49.0 Tok/s、Qwen3-0.6B 112.3 → 104.6 Tok/s） | SPEC_50_structured_output.md |

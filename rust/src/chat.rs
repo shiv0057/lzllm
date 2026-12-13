@@ -16,6 +16,10 @@ pub struct Chat {
     env: Environment<'static>,
     specials: Map<String, Value>,
     pub tokenizer: Tokenizer,
+    template: String,
+    vocab: std::sync::OnceLock<std::sync::Arc<crate::grammar::Vocab>>,
+    /// byte-level BPE (GPT-2 alphabet) rather than SentencePiece pieces (▁ for space, <0xHH> byte fallback)
+    byte_level: bool,
 }
 
 fn token_str(v: &Value) -> Value {
@@ -165,7 +169,14 @@ impl Chat {
         });
         env.add_filter("tojson", tojson);
         env.add_template_owned("chat", transformers_tags(&template))?;
-        Ok(Chat { env, specials, tokenizer })
+        let byte_level = tokenizer.get_decoder()
+            .is_some_and(|d| serde_json::to_string(d).unwrap_or_default().contains("ByteLevel"));
+        Ok(Chat { env, specials, tokenizer, template, vocab: Default::default(), byte_level })
+    }
+
+    /// The chat template's source contains s (the tool-call format it renders, spec/SPEC_49 §2.4).
+    pub fn template_has(&self, s: &str) -> bool {
+        self.template.contains(s)
     }
 
     /// Render `messages` (+ extra template variables, e.g. {"enable_thinking": false}).
@@ -193,8 +204,8 @@ impl Chat {
         self.tokenizer.decode(&[id], false).unwrap_or_default()
     }
 
-    /// One token's bytes: its vocabulary spelling mapped back through the byte-level BPE alphabet (GPT-2's
-    /// bytes_to_unicode), `<0xHH>` byte-fallback pieces as that byte, otherwise the UTF-8 of token_text.
+    /// One token's bytes: `<0xHH>` byte-fallback pieces as that byte; byte-level BPE vocabularies: the spelling mapped
+    /// back through GPT-2's bytes_to_unicode (else the UTF-8 of token_text); SentencePiece: the piece with ▁ as space.
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {
         let Some(piece) = self.tokenizer.id_to_token(id) else { return vec![] };
         if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
@@ -202,9 +213,24 @@ impl Chat {
                 return vec![b];
             }
         }
+        if !self.byte_level {
+            return piece.replace('\u{2581}', " ").into_bytes();     // SentencePiece: ▁ is the space
+        }
         let inv = byte_alphabet();
         piece.chars().map(|c| inv.get(&c).copied()).collect::<Option<Vec<u8>>>()
             .unwrap_or_else(|| self.token_text(id).into_bytes())
+    }
+
+    /// The vocabulary as a byte trie for constrained decoding (spec/SPEC_50 §2), built once: every token's bytes,
+    /// special tokens left out.
+    pub fn vocab(&self) -> std::sync::Arc<crate::grammar::Vocab> {
+        self.vocab.get_or_init(|| {
+            let special: std::collections::HashSet<u32> = self.tokenizer.get_added_tokens_decoder().iter()
+                .filter(|(_, t)| t.special).map(|(&i, _)| i).collect();
+            let n = self.tokenizer.get_vocab_size(true);
+            std::sync::Arc::new(crate::grammar::Vocab::new(
+                (0..n as u32).filter(|i| !special.contains(i)).map(|i| (i, self.token_bytes(i))), n))
+        }).clone()
     }
 }
 

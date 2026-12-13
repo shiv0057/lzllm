@@ -391,8 +391,8 @@
                   <td data-i18n-html="usage_cli_1">GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行</td>
                 </tr>
                 <tr>
-                  <td><code>lzllm api --model &lt;model&gt; [--port 8000] [--api-key KEY]</code></td>
-                  <td data-i18n-html="usage_cli_api">OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム対応、<code>logprobs</code> 対応）。<code>openai</code> SDK や Open WebUI から利用可能</td>
+                  <td><code>lzllm api --model &lt;model&gt; [--port 8000] [--seqs auto] [--api-key KEY]</code></td>
+                  <td data-i18n-html="usage_cli_api">OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム、<code>logprobs</code>、<code>tools</code>、<code>response_format</code>（JSON スキーマ）、<code>n</code>）。同時リクエストは 1 回の forward でまとめて decode。<code>openai</code> SDK や Open WebUI から利用可能</td>
                 </tr>
                 <tr>
                   <td><code>lzllm bench &lt;model&gt; [--gpus 0] [--ctx 4096] [--at 8192,32768]</code></td>
@@ -691,6 +691,83 @@
                 <td class="num speed-val">90.4</td>
                 <td class="num"><span class="delta-badge up">1.29×</span></td>
                 <td class="num">80%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Concurrent requests (batched decode, spec/SPEC_48) -->
+        <h3 class="bench-subhead">
+          <span data-i18n="bench_sub_batch">同時リクエスト（batched decode）</span>
+          <span class="sub-note" data-i18n="bench_sub_batch_note">それぞれ 256 トークン · greedy · 先読みなし · 合計 = 全トークン / prefill を含む経過時間 · LZLLM_BATCH=0 で無効</span>
+        </h3>
+        <div class="table-wrap bench-table-wrap">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th data-i18n="bench_th_model2">モデル</th>
+                <th>GPU</th>
+                <th class="num group-sep" data-i18n="bench_th_reqs">リクエスト数</th>
+                <th class="num" data-i18n="bench_th_total">合計 (Tok/s)</th>
+                <th class="num" data-i18n="bench_th_ratio">倍率</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>R9700</td>
+                <td class="num group-sep">1</td>
+                <td class="num speed-val">49.6</td>
+                <td class="num"><span class="delta-badge fit">1.00×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>R9700</td>
+                <td class="num group-sep">2</td>
+                <td class="num speed-val">93.1</td>
+                <td class="num"><span class="delta-badge up">1.88×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>R9700</td>
+                <td class="num group-sep">4</td>
+                <td class="num speed-val">156.7</td>
+                <td class="num"><span class="delta-badge up">3.16×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>R9700</td>
+                <td class="num group-sep">8</td>
+                <td class="num speed-val">342.1</td>
+                <td class="num"><span class="delta-badge up">6.90×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>RX 7900 XTX</td>
+                <td class="num group-sep">1</td>
+                <td class="num speed-val">60.4</td>
+                <td class="num"><span class="delta-badge fit">1.00×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>RX 7900 XTX</td>
+                <td class="num group-sep">2</td>
+                <td class="num speed-val">81.3</td>
+                <td class="num"><span class="delta-badge up">1.35×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>RX 7900 XTX</td>
+                <td class="num group-sep">4</td>
+                <td class="num speed-val">134.1</td>
+                <td class="num"><span class="delta-badge up">2.22×</span></td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>RX 7900 XTX</td>
+                <td class="num group-sep">8</td>
+                <td class="num speed-val">289.0</td>
+                <td class="num"><span class="delta-badge up">4.78×</span></td>
               </tr>
             </tbody>
           </table>

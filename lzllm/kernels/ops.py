@@ -76,9 +76,10 @@ def sandwich(a: torch.Tensor, x: torch.Tensor, w1: torch.Tensor, eps: float, w2:
 @triton.jit
 def _qkv_rope_kernel(QKV, QW, KW, COS, SIN, QO, KC, VC, T, pos0, ctx, eps,
                      NH: tl.constexpr, NKV: tl.constexpr, HD: tl.constexpr, QK_NORM: tl.constexpr,
-                     ROT: tl.constexpr = 0):
+                     ROT: tl.constexpr = 0, POS=None, SLOT=None, BATCH: tl.constexpr = False):
     """ROT: partial RoPE (GLM-4-MoE), only the first ROT of each head rotate (cos / sin tables ROT wide), the
-    rest pass through (after the QK-norm). 0: the whole head."""
+    rest pass through (after the QK-norm). 0: the whole head. BATCH (spec/SPEC_48 §3.1): row t is at position
+    POS[t] and writes its k / v into KV slot SLOT[t] of caches [slots, NKV, ctx, HD]."""
     t = tl.program_id(0)
     hh = tl.program_id(1)                  # 0..NH-1 q, NH..NH+NKV-1 k, then v
     RD: tl.constexpr = HD if ROT == 0 else ROT
@@ -91,7 +92,12 @@ def _qkv_rope_kernel(QKV, QW, KW, COS, SIN, QO, KC, VC, T, pos0, ctx, eps,
     if PART:
         cp = tl.arange(0, HD - RD)
         xp = tl.load(src + RD + cp)
-    pos = pos0 + t
+    if BATCH:
+        pos = tl.load(POS + t)
+        kvo = tl.load(SLOT + t).to(tl.int64) * (NKV * ctx * HD)
+    else:
+        pos = pos0 + t
+        kvo = 0
     if hh < NH + NKV:
         if QK_NORM:
             wp = QW if hh < NH else KW
@@ -120,31 +126,57 @@ def _qkv_rope_kernel(QKV, QW, KW, COS, SIN, QO, KC, VC, T, pos0, ctx, eps,
         if hh < NH:
             dst = QO + hh * T * HD + t * HD
         else:
-            dst = KC + (hh - NH) * ctx * HD + pos * HD
+            dst = KC + kvo + (hh - NH) * ctx * HD + pos * HD
         tl.store(dst + c, o1)
         tl.store(dst + half + c, o2)
         if PART:
             tl.store(dst + RD + cp, xp)
     else:
-        dst = VC + (hh - NH - NKV) * ctx * HD + pos * HD
+        dst = VC + kvo + (hh - NH - NKV) * ctx * HD + pos * HD
         tl.store(dst + c, x1)
         tl.store(dst + half + c, x2)
         if PART:
             tl.store(dst + RD + cp, xp)
 
 
-def qkv_rope(qkv: torch.Tensor, cfg, qw, kw, cos: torch.Tensor, sin: torch.Tensor, pos0: int,
+class Batch:
+    """A batched decode (spec/SPEC_48 §3.1): row b is one sequence's newest token, at position pos[b], whose
+    K / V live in slot slots[b] of caches [slots, KV, ctx, hd]. Passed as `pos0` through Layer.forward."""
+
+    def __init__(self, pos: list[int], slots: list[int]):
+        self.pos, self.slots = [int(p) for p in pos], [int(s) for s in slots]
+        self.B = len(self.pos)
+        self.max_pos = max(self.pos)
+        self._on: dict = {}
+
+    def on(self, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """(positions, slots) as int32 tensors on dev (made once per device)."""
+        t = self._on.get(dev)
+        if t is None:
+            a = torch.tensor([self.pos, self.slots], dtype=torch.int32).to(dev, non_blocking=True)
+            t = self._on[dev] = (a[0], a[1])
+        return t
+
+
+def qkv_rope(qkv: torch.Tensor, cfg, qw, kw, cos: torch.Tensor, sin: torch.Tensor, pos0,
              kc: torch.Tensor, vc: torch.Tensor, f32w: bool = False) -> torch.Tensor:
     """qkv [T, (H+2KV)*hd] -> q [H, T, hd]; k, v written into the caches at pos0.. (with QK-norm, RoPE).
     f32w: Gemma 3 QK-norm (qw, kw fp32 1 + w, see model.gemma_norm). A cos / sin table narrower than the head is
-    partial RoPE (model.Rope.apply: the first cos.shape[1] rotate; see rope_fusable)."""
+    partial RoPE (model.Rope.apply: the first cos.shape[1] rotate; see rope_fusable).
+    pos0 a Batch: row t at its own position and slot, caches [slots, KV, ctx, hd] (spec/SPEC_48)."""
     T = qkv.shape[0]
     q = torch.empty(cfg.heads, T, cfg.head_dim, dtype=qkv.dtype, device=qkv.device)
     rot = cos.shape[-1]
     kw_ = {} if rot == cfg.head_dim else {"ROT": rot}       # full RoPE: the launch as before
+    if isinstance(pos0, Batch):
+        pt, st = pos0.on(qkv.device)
+        kw_.update(POS=pt, SLOT=st, BATCH=True)
+        pos0, ctx = 0, kc.shape[2]
+    else:
+        ctx = kc.shape[1]
     with _on(qkv.device):
         _qkv_rope_kernel[(T, cfg.heads + 2 * cfg.kv_heads)](
-            qkv, qw if qw is not None else qkv, kw if kw is not None else qkv, cos, sin, q, kc, vc, T, pos0, kc.shape[1],
+            qkv, qw if qw is not None else qkv, kw if kw is not None else qkv, cos, sin, q, kc, vc, T, pos0, ctx,
             cfg.eps, NH=cfg.heads, NKV=cfg.kv_heads, HD=cfg.head_dim, QK_NORM=0 if qw is None else 2 if f32w else 1,
             **kw_, num_warps=1, enable_fp_fusion=False)
     return q
@@ -342,25 +374,41 @@ DECODE_ATTN = __import__("os").environ.get("LZLLM_DECODE_ATTN", "1") != "0"    #
 
 @triton.jit(do_not_specialize=["pos0", "W", "j_start", "CH", "S"])     # these change every step: no recompiles
 def _dattn_kernel(Q, KC, VC, WS, CNT, SINK, O, T, pos0, W, j_start, CH, S, ctx, H, scale,
-                  REP: tl.constexpr, HD: tl.constexpr, MP: tl.constexpr, BL: tl.constexpr, HAS_SINK: tl.constexpr):
-    """Program (g, s): kv head g, keys [j_start + s*CH, ..+CH) for the T*REP query rows sharing g (row r =
+                  REP: tl.constexpr, HD: tl.constexpr, MP: tl.constexpr, BL: tl.constexpr, HAS_SINK: tl.constexpr,
+                  POS=None, SLOT=None, BATCH: tl.constexpr = False):
+    """Program (g, s, sq): kv head g, keys [j_start + s*CH, ..+CH) for the T*REP query rows sharing g (row r =
     t*REP + rep), online softmax in fp32. With S > 1 splits each writes its partial max / sum / sum p v to
-    the workspace WS (max, sum: [KV, S, MP] each, then sum p v [KV, S, MP, HD]), and the last of head g to finish (atomic count CNT[g], reset after) combines them; then the
-    sink logit joins the denominator and the rows go to O[t, h*HD:] in BF16."""
+    the workspace WS (max, sum: [B, KV, S, MP] each, then sum p v [B, KV, S, MP, HD]), and the last of head g to
+    finish (atomic count CNT[sq, g], reset after) combines them; then the sink logit joins the denominator and the
+    rows go to O[t, h*HD:] in BF16.
+    BATCH (spec/SPEC_48 §3.1): sq is a sequence with one query (T = 1) at position POS[sq], keys in slot SLOT[sq] of
+    caches [slots, KV, ctx, HD], q [H, B, HD] -> O[sq, h*HD:]; its j_start from its own window; splits past its
+    keys add nothing. Without BATCH, B = 1."""
     g = tl.program_id(0)
     s = tl.program_id(1)
+    sq = tl.program_id(2)
+    NB = tl.num_programs(2)
     r = tl.arange(0, MP)
     d = tl.arange(0, HD)
     t = r // REP
     h = g * REP + r % REP
     rok = r < T * REP
-    q = tl.load(Q + (h * T + t)[:, None] * HD + d[None, :], mask=rok[:, None], other=0.0)
+    if BATCH:
+        pos0 = tl.load(POS + sq)
+        j_start = tl.where(W > 0, tl.maximum(pos0 - W + 1, 0), 0)
+        kvo = tl.load(SLOT + sq).to(tl.int64) * (tl.num_programs(0) * ctx * HD)
+        q = tl.load(Q + (h * NB + sq)[:, None] * HD + d[None, :], mask=rok[:, None], other=0.0)
+        orow = sq * H + h
+    else:
+        kvo = 0
+        q = tl.load(Q + (h * T + t)[:, None] * HD + d[None, :], mask=rok[:, None], other=0.0)
+        orow = t * H + h
     pos = pos0 + t
     lo = tl.where(W > 0, tl.maximum(pos - W + 1, 0), 0)
     cs = j_start + s * CH
     ce = tl.minimum(cs + CH, pos0 + T)
-    kb = KC + g * ctx * HD
-    vb = VC + g * ctx * HD
+    kb = KC + kvo + g * ctx * HD
+    vb = VC + kvo + g * ctx * HD
     m = tl.full([MP], -1e30, tl.float32)
     l = tl.zeros([MP], dtype=tl.float32)
     acc = tl.zeros([MP, HD], dtype=tl.float32)
@@ -380,21 +428,22 @@ def _dattn_kernel(Q, KC, VC, WS, CNT, SINK, O, T, pos0, W, j_start, CH, S, ctx, 
         m = mn
     last = True
     if S > 1:
-        N = tl.num_programs(0) * S * MP
+        gb = sq * tl.num_programs(0) + g
+        N = NB * tl.num_programs(0) * S * MP
         PM = WS
         PL = WS + N
         PA = WS + 2 * N
-        o = (g * S + s) * MP + r
+        o = (gb * S + s) * MP + r
         tl.store(PM + o, m)
         tl.store(PL + o, l)
         tl.store(PA + o[:, None] * HD + d[None, :], acc)
-        last = tl.atomic_add(CNT + g, 1, sem="acq_rel", scope="gpu") == S - 1
+        last = tl.atomic_add(CNT + gb, 1, sem="acq_rel", scope="gpu") == S - 1
         if last:
             m = tl.full([MP], -1e30, tl.float32)
             l = tl.zeros([MP], dtype=tl.float32)
             acc = tl.zeros([MP, HD], dtype=tl.float32)
             for i in range(0, S):
-                o = (g * S + i) * MP + r
+                o = (gb * S + i) * MP + r
                 mi = tl.load(PM + o, volatile=True)
                 mn = tl.maximum(m, mi)
                 a = tl.exp(m - mn)
@@ -402,7 +451,7 @@ def _dattn_kernel(Q, KC, VC, WS, CNT, SINK, O, T, pos0, W, j_start, CH, S, ctx, 
                 l = l * a + tl.load(PL + o, volatile=True) * b
                 acc = acc * a[:, None] + tl.load(PA + o[:, None] * HD + d[None, :], volatile=True) * b[:, None]
                 m = mn
-            tl.store(CNT + g, 0)
+            tl.store(CNT + gb, 0)
     if last:
         if HAS_SINK:
             sk = tl.load(SINK + h, mask=rok, other=0.0).to(tl.float32)
@@ -412,7 +461,7 @@ def _dattn_kernel(Q, KC, VC, WS, CNT, SINK, O, T, pos0, W, j_start, CH, S, ctx, 
             acc = acc * e[:, None]
         else:
             den = l
-        tl.store(O + (t * H + h)[:, None] * HD + d[None, :], (acc / den[:, None]).to(tl.bfloat16), mask=rok[:, None])
+        tl.store(O + orow[:, None] * HD + d[None, :], (acc / den[:, None]).to(tl.bfloat16), mask=rok[:, None])
 
 
 _dattn_ws: dict = {}
@@ -423,45 +472,62 @@ BLOCK = 0               # keys per block; 0: by head_dim
 CH_MIN = 256
 
 
-def decode_attention(q: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor, pos0: int, scale: float | None = None,
+def decode_attention(q: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor, pos0, scale: float | None = None,
                      window: int | None = None, sinks: torch.Tensor | None = None) -> torch.Tensor:
     """Split-K attention for a few query tokens (T * REP <= 64), one launch: q [H, T, hd] (RoPE applied), caches
     [KV, ctx, hd] with this step's keys written; query t at position pos0 + t sees keys max(0, i - W + 1) .. i.
-    -> o [T, H * hd]. Up to SPLIT_MIN keys one program per kv head, beyond ~512 programs in all."""
+    -> o [T, H * hd]. Up to SPLIT_MIN keys one program per kv head, beyond ~512 programs in all.
+    pos0 a Batch (spec/SPEC_48 §3.1): q [H, B, hd], one query per sequence, caches [slots, KV, ctx, hd]; the
+    splits are sized by the longest sequence."""
     H, T, hd = q.shape
-    KV, ctx = kc.shape[0], kc.shape[1]
+    batch = isinstance(pos0, Batch)
+    if batch:
+        KV, ctx = kc.shape[1], kc.shape[2]
+        NB, Tq = T, 1
+        span = pos0.max_pos + 1 if not window else min(pos0.max_pos + 1, window)
+        j_start, p0 = 0, 0
+    else:
+        KV, ctx = kc.shape[0], kc.shape[1]
+        NB, Tq = 1, T
+        W = window or 0
+        j_start = max(0, pos0 - W + 1) if W else 0
+        span = pos0 + T - j_start
+        p0 = pos0
     REP = H // KV
-    MP = max(16, triton.next_power_of_2(T * REP))
+    MP = max(16, triton.next_power_of_2(Tq * REP))
     W = window or 0
-    j_start = max(0, pos0 - W + 1) if W else 0
-    span = pos0 + T - j_start
     BL = BLOCK or (32 if hd <= 64 else 16)          # measured on gfx1100 / gfx1201 (spec/SPEC_44 §6)
     nw = NUM_WARPS or (4 if hd >= 256 else 2)
     if span <= SPLIT_MIN:
         CH, S = span, 1
     else:
-        per = -(-span // max(1, PROGRAMS // KV))
+        per = -(-span // max(1, PROGRAMS // (KV * NB)))
         CH = max(CH_MIN, -(-per // BL) * BL)
         S = -(-span // CH)
     dev = q.device
     ws = _dattn_ws.get(dev)
-    n = KV * S * MP
-    if ws is None or ws[0].numel() < n * (hd + 2) or ws[1].numel() < KV:
+    n = NB * KV * S * MP
+    if ws is None or ws[0].numel() < n * (hd + 2) or ws[1].numel() < NB * KV:
         ws = _dattn_ws[dev] = (torch.empty(max(n * (hd + 2), 1), dtype=torch.float32, device=dev),
-                               torch.zeros(max(KV, 64), dtype=torch.int32, device=dev))
+                               torch.zeros(max(NB * KV, 64), dtype=torch.int32, device=dev))
     buf, cnt = ws
     o = torch.empty(T, H * hd, dtype=q.dtype, device=dev)
+    kw = {}
+    if batch:
+        pt, st = pos0.on(dev)
+        kw = dict(POS=pt, SLOT=st, BATCH=True)
     with _on(dev):
-        _dattn_kernel[(KV, S)](q, kc, vc, buf, cnt, sinks if sinks is not None else buf, o,
-                               T, pos0, W, j_start, CH, S, ctx, H, scale if scale is not None else hd ** -0.5,
-                               REP=REP, HD=hd, MP=MP, BL=BL, HAS_SINK=sinks is not None, num_warps=nw,
-                               enable_fp_fusion=False)
+        _dattn_kernel[(KV, S, NB)](q, kc, vc, buf, cnt, sinks if sinks is not None else buf, o,
+                                   Tq, p0, W, j_start, CH, S, ctx, H, scale if scale is not None else hd ** -0.5,
+                                   REP=REP, HD=hd, MP=MP, BL=BL, HAS_SINK=sinks is not None, **kw, num_warps=nw,
+                                   enable_fp_fusion=False)
     return o
 
 
-def decode_attention_ok(heads: int, kv_heads: int, T: int) -> bool:
-    """decode_attention applies (few query rows; LZLLM_DECODE_ATTN)."""
-    return DECODE_ATTN and T * (heads // kv_heads) <= 64
+def decode_attention_ok(heads: int, kv_heads: int, T: int, pos0=None) -> bool:
+    """decode_attention applies (few query rows; LZLLM_DECODE_ATTN). A batched decode (pos0 a Batch) always takes
+    it: batching is only enabled with LZLLM_DECODE_ATTN on (spec/SPEC_48 §3.1)."""
+    return isinstance(pos0, Batch) or DECODE_ATTN and T * (heads // kv_heads) <= 64
 
 
 # cheap launches in the decode loop (launch.py, LZLLM_FAST_LAUNCH)

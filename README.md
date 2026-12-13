@@ -118,6 +118,7 @@ The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so 
 | `LZLLM_GGUF_ZEROCOPY` | `1` | Qwen3-MoE / GLM-4-MoE GGUF import: the manifest references the .gguf bytes (no copy, no extra disk); `0` writes re-laid-out `weights-*.safetensors` as before ([spec](spec/SPEC_39_glm4_moe.md)) |
 | `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 prefill: solve DeltaNet's triangular systems with a doubling inverse instead of trsm. `auto`: on gfx12 only (R9700, where rocBLAS trsm is slow), `0`: always trsm, `1`: on every GPU ([spec](spec/SPEC_37_deltanet_inverse.md)) |
 | `LZLLM_SPEC` | `1` | Set to `0` to disable speculative decoding with n-gram drafts (`LZLLM_SPEC_K`: most drafted tokens per step, default `7`; [spec](spec/SPEC_46_speculative_decoding.md)) |
+| `LZLLM_BATCH` | `1` | Set to `0` to stop decoding concurrent requests in one batched forward (KV slots still keep each conversation's cache; [spec](spec/SPEC_48_batched_decode.md)) |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
 
 ---
@@ -158,7 +159,7 @@ Mount Fuji is approximately 3,776 meters tall...
 | `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | Losslessly compress a source model (`balanced` without `--budget` fits the GPUs here) |
 | `/export <model> [--check] [--out DIR]` | Rebuild source safetensors byte-for-byte (`--check` verifies SHA-256 without writing) |
 | `/rm <name>... [-y] [--force]` | Delete compressed or source models (shows the plan and asks once; protects non-restorable sources unless `--force`) |
-| `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--no-offload]` / `/unload` | Inspect placement plan, load GPUs in fill order (automatic dual-PCIe offload on 2+ GPUs), or unload |
+| `/plan <model>` / `/load <model> [--gpus 1,0] [--ctx 8192] [--seqs 1] [--no-offload]` / `/unload` | Inspect placement plan, load GPUs in fill order (automatic dual-PCIe offload on 2+ GPUs), or unload. `--seqs N`: KV slots for API requests served at once |
 | `/set [key] [value]` / `/reset` / `/clear` / `/quit` | Configure `temperature`, `max_tokens`, `top_p`, `top_k`, `seed`, `system`, `template.<var>`; reset/clear/quit |
 
 ### CLI Subcommands
@@ -191,10 +192,15 @@ lzllm api --model Qwen--Qwen3-8B-speed --port 8000         # OpenAI-compatible H
 ### OpenAI-Compatible API
 
 ```bash
-lzllm api --model Qwen--Qwen3-8B-speed [--port 8000] [--host 127.0.0.1] [--gpus 1,0] [--ctx 8192] [--api-key KEY]
+lzllm api --model Qwen--Qwen3-8B-speed [--port 8000] [--host 127.0.0.1] [--gpus 1,0] [--ctx 8192] [--seqs auto] [--api-key KEY]
 ```
 
-Serves `GET /v1/models`, `POST /v1/chat/completions` (streaming or not, `usage`, `stop`, `seed`, `stream_options.include_usage`), `POST /v1/completions` and `GET /health`, so the `openai` SDK, Open WebUI or editor plugins can use a compressed model ([spec](spec/SPEC_28_openai_api.md)). A request naming another compressed model loads it (one at a time). `chat_template_kwargs` passes template variables (e.g. `{"enable_thinking": false}`), `top_k` is accepted as an extension. `logprobs` (chat: `logprobs` + `top_logprobs`, completions: `logprobs`, up to 20 alternatives, streaming too) are the raw log-probabilities before temperature / top-p ([spec](spec/SPEC_47_logprobs.md)). Not supported (answered with 400): tools / function calling, `n > 1`, images. It listens on `127.0.0.1` only by default; set `--api-key` (or `LZLLM_API_KEY`) before using `--host 0.0.0.0`.
+Serves `GET /v1/models`, `POST /v1/chat/completions` (streaming or not, `usage`, `stop`, `seed`, `stream_options.include_usage`), `POST /v1/completions` and `GET /health`, so the `openai` SDK, Open WebUI or editor plugins can use a compressed model ([spec](spec/SPEC_28_openai_api.md)). A request naming another compressed model loads it (one at a time). `chat_template_kwargs` passes template variables (e.g. `{"enable_thinking": false}`), `top_k` is accepted as an extension. `logprobs` (chat: `logprobs` + `top_logprobs`, completions: `logprobs`, up to 20 alternatives, streaming too) are the raw log-probabilities before temperature / top-p ([spec](spec/SPEC_47_logprobs.md)). Images are not supported (400). It listens on `127.0.0.1` only by default; set `--api-key` (or `LZLLM_API_KEY`) before using `--host 0.0.0.0`.
+
+- **Concurrent requests** — the model gets `--seqs` KV slots (`auto`: up to 4 that fit without moving more to host memory; `1`..`16`). Each request takes a slot and the running ones decode together in one batched forward, so the total speed grows with the number of requests (Benchmarks §4). A slot keeps its conversation's KV: users who alternate do not re-prefill their history, and a prompt prefix cached in another slot (a shared system prompt, `n > 1`) is copied instead of recomputed ([spec](spec/SPEC_48_batched_decode.md)). Batched rows round differently from a lone request, so greedy or seeded output can change when other requests run at the same time (the distribution does not). Dense and MoE models; the Llama variants without a fused path (OLMo-2, Granite, SmolLM3) keep each conversation's KV but take turns instead of batching, and Qwen3.5 / Qwen4 have one slot (their linear-attention state is per sequence).
+- **`n` up to 16** — one generation per choice (`seed + k` for choice k), sharing the prompt's KV and batched ([spec](spec/SPEC_49_api_tools_n.md)).
+- **Tools / function calling** — `tools` (or `functions`) go to the chat template; the output is parsed into `tool_calls` (`finish_reason: "tool_calls"`, streamed as `delta.tool_calls`) for the Hermes / Qwen `<tool_call>`, GLM, Mistral `[TOOL_CALLS]`, gpt-oss harmony and Llama 3.x JSON formats. Tool results come back as `role: "tool"` messages. `tool_choice`: `auto`, `none`, `required` or a named function (forced for the Hermes format) ([spec](spec/SPEC_49_api_tools_n.md)).
+- **Structured output** — `response_format: {"type": "json_object"}` or `{"type": "json_schema", ...}` masks every token the grammar does not allow, so the output always parses (object keys in schema order, `required`, types, `enum` / `const`, `anyOf`, `$ref`; `pattern` / length / range limits are not enforced). The mask is built in the front end while the GPU computes the next token: Qwen3-8B decodes at 49.0 vs 49.4 Tok/s without it ([spec](spec/SPEC_50_structured_output.md)).
 
 The TUI starts the same API too (`lzllm` listens on `127.0.0.1:8000`; `--api-port`, `--api-host`, `--api-key`, `--no-api` or `LZLLM_TUI_API=0`). It answers with the model loaded by `/load` (another model name: 409, none loaded: 503). The status bar shows an `api` row (URL, ready / no model, requests, last request, errors) and `/api` shows details including a live `GET /health` check ([spec](spec/SPEC_29_tui_api.md)).
 
@@ -269,7 +275,24 @@ Decode verifies drafted tokens copied from the prompt / earlier output (prompt l
 
 > 384 generated tokens, temperature 0 (temperature 0.7 in the spec: e.g. 2.74× / 4.50× for the code rewrite). Greedy output can differ from plain decode after a near-tie, since the multi-token forward rounds differently.
 
-### 4. Long-Context Quality Verification (WikiText-2 · 2,048 Tokens)
+### 4. Concurrent Requests (batched decode)
+
+Requests that run at the same time each take a KV slot and decode together in one forward: the weights are read once for all of them (M = 2–16 fused GEMV), so the total throughput grows with the number of requests ([spec](spec/SPEC_48_batched_decode.md)). `tests/bench_batch.py`: N requests sent at once through the engine daemon, 256 new tokens each, greedy, no speculative decoding; total = all generated tokens / wall time including prefill.
+
+| Model | GPU | Requests | Total (Tok/s) | Ratio |
+| :--- | :--- | ---: | ---: | ---: |
+| Qwen3-8B `ZN4-RS` | R9700 | 1 | 49.6 | 1.00× |
+| Qwen3-8B `ZN4-RS` | R9700 | 2 | 93.1 | 1.88× |
+| Qwen3-8B `ZN4-RS` | R9700 | 4 | 156.7 | 3.16× |
+| Qwen3-8B `ZN4-RS` | R9700 | 8 | **342.1** | 6.90× |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | 1 | 60.4 | 1.00× |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | 2 | 81.3 | 1.35× |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | 4 | 134.1 | 2.22× |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | 8 | **289.0** | 4.78× |
+
+> On the RX 7900 XTX (gfx1100) the fused GEMV for 2–8 rows still costs about 1.5× one row (spec/SPEC_45), which limits the gain at 2–4 requests.
+
+### 5. Long-Context Quality Verification (WikiText-2 · 2,048 Tokens)
 
 Even under default fused kernels, perplexity (PPL) and mean KL divergence stay on par with standard cross-GPU BF16 rounding variance (`HF-B`), confirming zero systematic quality loss. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and prefill logits match Hugging Face `transformers` bit-for-bit on the same GPU.
 
@@ -286,7 +309,7 @@ Even under default fused kernels, perplexity (PPL) and mean KL divergence stay o
 
 ---
 
-### 5. GGUF Models (auxiliary: llama.cpp k-quants run as is, not losslessly compressed)
+### 6. GGUF Models (auxiliary: llama.cpp k-quants run as is, not losslessly compressed)
 
 | Model (Config) | GPU | Format | Weights (GiB) | Load (s) | Decode (Tok/s) | Prefill (Tok/s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
