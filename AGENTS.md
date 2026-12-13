@@ -59,7 +59,7 @@ Run the relevant checks after edits:
   cd rust && cargo test && cargo build --release
   ./rust/target/release/lzllm check-template
   ```
-- **Performance benchmarks:** Use `lzllm bench <model>` (256-token continuous decode; requires `--ctx >= 768`).
+- **Performance benchmarks:** Use `lzllm bench <model>` (256-token continuous decode; requires `--ctx >= 768`; `--at 8192,32768` adds decode at those context positions, spec/SPEC_43_bench_ctx.md).
 - **Memory safety for large real-model tests:** Wrap heavy scripts (`tests/test_qwen35_real.py`, `tests/test_ppl_kl.py`, `lzllm bench`, etc.) in a memory cap to prevent system OOM. Always cap swap too: `MemoryMax` alone lets the scope fill swap until systemd-oomd kills the whole desktop session:
   ```bash
   systemd-run --user --scope -p MemoryMax=18G -p MemorySwapMax=2G .venv/bin/python tests/test_qwen35_real.py ...

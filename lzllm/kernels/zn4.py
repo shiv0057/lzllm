@@ -15,6 +15,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .launch import on as _on
+
 from . import tuning
 
 B0 = 120
@@ -257,7 +259,7 @@ def matmul_large(x: torch.Tensor, p: dict[str, torch.Tensor], n: int, k: int, ou
     bm, bn, bk, warps, stages = cfg or tuning.get("zn4.mm", x.device)
     while n % bn:
         bn //= 2
-    with torch.cuda.device(x.device):
+    with _on(x.device):
         _zn4_mm_kernel[(triton.cdiv(m, bm) * (n // bn),)](*_args(p), x, y, m, n, k, BM=bm, BN=bn, BK=bk, GM=8,
                                                           TILED=bool(p.get("_tiled")), num_warps=warps,
                                                           num_stages=stages)
@@ -309,7 +311,7 @@ def rows(p: dict[str, torch.Tensor], ids: torch.Tensor, n: int, k: int, out: tor
     ids = ids.reshape(-1)
     y = out if out is not None else torch.empty(ids.numel(), k, dtype=torch.bfloat16, device=ids.device)
     if ids.numel():
-        with torch.cuda.device(ids.device):
+        with _on(ids.device):
             _zn4_rows_kernel[(ids.numel(),)](*_args(p), ids, y, k, TILED=bool(p.get("_tiled")), EB=16, num_warps=4)
     return y
 
@@ -333,7 +335,7 @@ def _args(p: dict[str, torch.Tensor]):
 
 
 def matmul(x: torch.Tensor, p: dict[str, torch.Tensor], n: int, k: int, out: torch.Tensor | None = None) -> torch.Tensor:
-    """y[M, N] = x[M, K] @ W^T for M <= 8 (fused decode)."""
+    """y[M, N] = x[M, K] @ W^T for M <= 16 (fused decode; tl.dot pads the rows to 16)."""
     m = x.shape[0]
     y = out if out is not None else torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
     if m == 1:     # vector path
@@ -342,7 +344,7 @@ def matmul(x: torch.Tensor, p: dict[str, torch.Tensor], n: int, k: int, out: tor
     else:          # tl.dot path
         cb, ck, warps = tuning.get("zn4.dot", x.device)
         bn, bk, mode, mp = _bn(n, max(cb, 16)), _bk(k, ck), 2, 16
-    with torch.cuda.device(x.device):   # Triton launches on the *current* device
+    with _on(x.device):   # Triton launches on the *current* device
         _zn4_kernel[(n // bn,)](*_args(p), x, y, y, n, k, m, B0, x, 0, 0, MP=mp, BN=bn, BK=bk, EB=16, MODE=mode,
                                  TILED=bool(p.get("_tiled")), PREFETCH=PREFETCH, num_warps=warps)
     return y
@@ -360,7 +362,7 @@ def grouped_gemv(x: torch.Tensor, p: dict[str, torch.Tensor], gi: torch.Tensor, 
     cb, ck, warps = tuning.get("zn4.m1", x.device)
     bn, bk = _bn(n, cb), _bk(k, ck)
     xs = 0 if x.shape[0] == 1 else k
-    with torch.cuda.device(x.device):
+    with _on(x.device):
         _zn4_kernel[(n // bn, g)](*_args(p), x, y, y, n, k, 1, B0, gi, xs, slot, MP=1, BN=bn, BK=bk, EB=16, MODE=1,
                                   TILED=bool(p.get("_tiled")), PREFETCH=PREFETCH, GROUPED=True,
                                   SLOTTED=slot > 0, num_warps=warps)
@@ -371,7 +373,7 @@ def decode(p: dict[str, torch.Tensor], n: int, k: int, out: torch.Tensor) -> tor
     out = out.view(-1)[: n * k].view(n, k)
     cb, ck, warps = tuning.get("zn4.dec", out.device)
     bn = _bn(n, cb)
-    with torch.cuda.device(out.device):   # Triton launches on the *current* device
+    with _on(out.device):   # Triton launches on the *current* device
         _zn4_kernel[(n // bn,)](*_args(p), out, out, out, n, k, 1, B0, out, 0, 0, MP=1, BN=bn, BK=_bk(k, ck), EB=16, MODE=0,
                                 TILED=bool(p.get("_tiled")), PREFETCH=PREFETCH, num_warps=warps)
     return out
@@ -409,3 +411,10 @@ def tile(p: dict[str, torch.Tensor], n: int, k: int) -> dict[str, torch.Tensor]:
     q["nib"] = p["nib"].view(n // 16, 16, k // 256, 128).permute(0, 2, 1, 3).contiguous().view(n, k // 2)
     q["_tiled"] = True
     return q
+
+
+# cheap launches in the decode loop (launch.py, LZLLM_FAST_LAUNCH)
+from .launch import fast as _fast  # noqa: E402
+_zn4_kernel = _fast(_zn4_kernel)
+_zn4_mm_kernel = _fast(_zn4_mm_kernel)
+_zn4_rows_kernel = _fast(_zn4_rows_kernel)

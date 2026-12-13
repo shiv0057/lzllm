@@ -111,6 +111,48 @@ try:
     ev = [json.loads(ln[6:]) for ln in s.split("\n") if ln.startswith("data: ") and ln != "data: [DONE]"]
     ok("streamed stop string is not leaked", "".join(e["choices"][0]["text"] for e in ev) == t)
 
+    # logprobs (spec/SPEC_47_logprobs.md)
+    st, r = call("POST", "/v1/chat/completions", {"model": MODEL, "messages": msgs, "temperature": 0, "max_tokens": 32,
+                                                  "logprobs": True, "top_logprobs": 3, "chat_template_kwargs": kw})
+    lc = r["choices"][0]["logprobs"]["content"] if st == 200 else []
+    ok("chat logprobs: one per token, text, top 3 descending, greedy token first",
+       st == 200 and len(lc) == r["usage"]["completion_tokens"]
+       and "".join(e["token"] for e in lc).strip() == r["choices"][0]["message"]["content"].strip()
+       and all(e["logprob"] <= 0 and len(e["top_logprobs"]) == 3 for e in lc)
+       and all([t["logprob"] for t in e["top_logprobs"]] == sorted([t["logprob"] for t in e["top_logprobs"]], reverse=True)
+               for e in lc)
+       and all(e["top_logprobs"][0]["token"] == e["token"] and abs(e["top_logprobs"][0]["logprob"] - e["logprob"]) < 1e-6
+               for e in lc)
+       and all(bytes(e["bytes"]).decode("utf-8", "replace") == e["token"] for e in lc if "\ufffd" not in e["token"]))
+    print(f"    chat logprobs: {[(e['token'], round(e['logprob'], 3)) for e in lc[:4]]}")
+    st, s = call("POST", "/v1/chat/completions", {"model": MODEL, "messages": msgs, "temperature": 0, "max_tokens": 32,
+                                                  "logprobs": True, "stream": True, "chat_template_kwargs": kw}, raw=True)
+    chunks = [json.loads(ln[6:]) for ln in s.split("\n") if ln.startswith("data: ") and ln != "data: [DONE]"]
+    sl = [e for c in chunks if c["choices"] and c["choices"][0]["logprobs"] for e in c["choices"][0]["logprobs"]["content"]]
+    # against a repeated request with the same KV cache state (the first request prefilled the whole prompt; later
+    # ones reuse it and run the last prompt token alone, which rounds differently)
+    st2, r2 = call("POST", "/v1/chat/completions", {"model": MODEL, "messages": msgs, "temperature": 0, "max_tokens": 32,
+                                                    "logprobs": True, "chat_template_kwargs": kw})
+    lc2 = r2["choices"][0]["logprobs"]["content"] if st2 == 200 else []
+    dl = max((abs(a["logprob"] - b["logprob"]) for a, b in zip(sl, lc2)), default=0.0)
+    ok(f"stream chat logprobs: same tokens and values as without stream (max diff {dl:.1e})",
+       st == 200 and [e["token"] for e in sl] == [e["token"] for e in lc2] == [e["token"] for e in lc] and dl < 1e-6
+       and all(a["top_logprobs"] == [] for a in sl))
+    st, r = call("POST", "/v1/completions", {"model": MODEL, "prompt": "1, 2, 3, 4,", "max_tokens": 40,
+                                             "temperature": 0, "stop": [" 8"], "logprobs": 2})
+    lp = r["choices"][0]["logprobs"] if st == 200 else {}
+    t = r["choices"][0]["text"] if st == 200 else ""
+    ok("completions logprobs: tokens before the stop string, offsets, top 2",
+       st == 200 and len(lp["tokens"]) == len(lp["token_logprobs"]) == len(lp["text_offset"]) == len(lp["top_logprobs"]) > 0
+       and "".join(lp["tokens"]).startswith(t) and " 8" not in "".join(lp["tokens"])[: len(t)]
+       and all(o < len(t) for o in lp["text_offset"]) and lp["text_offset"] == sorted(lp["text_offset"])
+       and all(len(m) <= 2 for m in lp["top_logprobs"]))
+    print(f"    completion logprobs: {list(zip(lp.get('tokens', []), lp.get('text_offset', [])))[-3:]} for {t!r}")
+    st, r = call("POST", "/v1/chat/completions", {"model": MODEL, "messages": msgs, "top_logprobs": 2})
+    ok("top_logprobs without logprobs: 400", st == 400)
+    st, r = call("POST", "/v1/completions", {"model": MODEL, "prompt": "x", "logprobs": 21})
+    ok("logprobs > 20: 400", st == 400)
+
     st, r = call("POST", "/v1/chat/completions", {"model": "no-such-model", "messages": msgs})
     ok("unknown model: 404", st == 404 and r["error"]["code"] == "model_not_found")
     st, r = call("POST", "/v1/chat/completions", {"model": MODEL, "messages": msgs, "n": 2})

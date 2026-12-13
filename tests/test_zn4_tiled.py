@@ -31,11 +31,11 @@ for gi in range(torch.cuda.device_count()):
         t = zn4.tile(p, n, k)
         a, b = dec(p, n, k, d), dec(t, n, k, d)
         res = []
-        for m in (1, 2, 8):
+        for m in (1, 2, 8, 16):
             x = torch.randn(m, k, dtype=torch.bfloat16, device=d)
             res.append(torch.equal(zn4.matmul(x, p, n, k), zn4.matmul(x, t, n, k)))
         ok = torch.equal(a, w) and torch.equal(b, w) and all(res)
-        print(f"{'ok  ' if ok else 'FAIL'} {d} [{n}, {k}] decode lossless (row-major, tiled), matmul M=1/2/8 identical {res}")
+        print(f"{'ok  ' if ok else 'FAIL'} {d} [{n}, {k}] decode lossless (row-major, tiled), matmul M=1/2/8/16 identical {res}")
         if not ok:
             fails.append(f"{d} {n}x{k}")
     # merged (q, k, v shaped) + tiled

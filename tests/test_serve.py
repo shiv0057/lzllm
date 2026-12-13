@@ -68,6 +68,13 @@ with EngineClient.spawn(sock) as c:
     d_r = c.call("status")
     toks2 = [ev["t"] for ev in c.stream("generate", token_ids=ids, max_new_tokens=40, temperature=0) if ev["ev"] == "token"]
     check(d_r["cached_tokens"] == 0 and toks2 == toks, "reset, then the same prompt gives the same tokens")
+    c.call("reset")
+    evs = list(c.stream("generate", token_ids=ids, max_new_tokens=40, temperature=0, logprobs=2))
+    tev, dn = [e for e in evs if e["ev"] == "token"], evs[-1]
+    check([e["t"] for e in tev] == toks and all(e["lp"] <= 0 and len(e["top"]) == 2 and e["top"][0][0] == e["t"]
+                                                 for e in tev) and "spec_drafted" in dn and "spec_accepted" in dn,
+          "logprobs in token events, speculative stats in done",
+          f"drafted {dn.get('spec_drafted')}, accepted {dn.get('spec_accepted')}")
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(st["path"])
     msgs2 = msgs + [{"role": "assistant", "content": tok.decode(toks, skip_special_tokens=True)},
@@ -102,6 +109,12 @@ with EngineClient.spawn(sock) as c:
     check(b["decode_tps"] > 0 and b["prefill_tps"] > 0, "bench", f"prefill {b['prefill_tps']:.0f} tok/s, decode "
           f"{b['decode_tps']:.1f} tok/s")
     check(c.call("status")["cached_tokens"] == 0, "bench resets the cache")
+    ctx = c.call("status")["ctx"]
+    b = c.call("bench", token_ids=(ids * 20)[:200], steps=64, at=[64, ctx])
+    check([a["pos"] for a in b["at"]] == [64, ctx] and all(a["decode_tps"] > 0 for a in b["at"]),
+          "bench at positions", ", ".join(f"@{a['pos']} {a['decode_tps']:.1f} tok/s" for a in b["at"]))
+    check(expect_error(lambda: c.call("bench", token_ids=(ids * 20)[:200], steps=64, at=[ctx + 1]), "must be in"),
+          "bench past ctx is refused")
     c.call("unload")
     check(c.call("status")["model"] is None, "unload")
     proc = c.proc

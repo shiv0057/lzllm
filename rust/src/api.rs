@@ -323,6 +323,59 @@ fn held_back(text: &str, stops: &[String]) -> usize {
     keep
 }
 
+/// A generated token's log-probability (spec/SPEC_47_logprobs.md): id, logprob, the top alternatives, and the
+/// byte offset in the completion text where its text starts.
+struct Lp {
+    t: u32,
+    lp: f64,
+    top: Vec<(u32, f64)>,
+    off: usize,
+}
+
+/// The number of top alternatives asked for: chat `logprobs: true` + `top_logprobs` (0..20), completions
+/// `logprobs` (0..20); None when not asked.
+fn logprobs_top(b: &Value, chat_mode: bool) -> Result<Option<u64>, ApiErr> {
+    let top = if chat_mode {
+        let n = &b["top_logprobs"];
+        match &b["logprobs"] {
+            Value::Bool(true) => Some(n.as_u64().unwrap_or(0)),
+            Value::Null | Value::Bool(false) if n.is_null() => None,
+            Value::Null | Value::Bool(false) => return Err(bad("top_logprobs needs logprobs: true")),
+            _ => return Err(bad("logprobs must be a boolean")),
+        }
+    } else {
+        match &b["logprobs"] {
+            Value::Null => None,
+            v => Some(v.as_u64().ok_or_else(|| bad("logprobs must be an integer 0..20"))?),
+        }
+    };
+    if top.is_some_and(|n| n > 20) {
+        return Err(bad("at most 20 top log-probabilities"));
+    }
+    Ok(top)
+}
+
+/// `choices[].logprobs` of the chat ({"content": [..]}) or completions ({"tokens", "token_logprobs", ..}) format.
+fn logprobs_json(chat: &Chat, lps: &[Lp], chat_mode: bool) -> Value {
+    if chat_mode {
+        let entry = |t: u32, lp: f64| json!({"token": chat.token_text(t), "logprob": lp, "bytes": chat.token_bytes(t)});
+        let content: Vec<Value> = lps.iter().map(|l| {
+            let mut e = entry(l.t, l.lp);
+            e["top_logprobs"] = l.top.iter().map(|&(t, lp)| entry(t, lp)).collect();
+            e
+        }).collect();
+        json!({"content": content})
+    } else {
+        json!({
+            "tokens": lps.iter().map(|l| chat.token_text(l.t)).collect::<Vec<_>>(),
+            "token_logprobs": lps.iter().map(|l| l.lp).collect::<Vec<_>>(),
+            "top_logprobs": lps.iter().map(|l| l.top.iter().map(|&(t, lp)| (chat.token_text(t), json!(lp)))
+                                                  .collect::<Map<String, Value>>()).collect::<Vec<_>>(),
+            "text_offset": lps.iter().map(|l| l.off).collect::<Vec<_>>(),
+        })
+    }
+}
+
 impl Api {
     /// Answers `req` itself; returns the number of generated tokens.
     fn completion(&self, body: Result<Value, ApiErr>, chat_mode: bool, req: Request) -> Result<usize, ApiErr> {
@@ -336,9 +389,7 @@ impl Api {
             if b["n"].as_u64().unwrap_or(1) != 1 {
                 return Err(bad("n > 1 is not supported"));
             }
-            if b["logprobs"] == true || b["logprobs"].is_number() {
-                return Err(bad("logprobs are not supported"));
-            }
+            logprobs_top(&b, chat_mode)?;
             let name = match b["model"].as_str() {
                 Some(m) if !m.is_empty() => m.to_string(),
                 _ => match self.loaded.read().unwrap().as_ref() {
@@ -406,6 +457,8 @@ impl Api {
                              "top_p": b["top_p"].as_f64().unwrap_or(1.0)});
         if let Some(k) = b["top_k"].as_u64() { params["top_k"] = k.into(); } else { params["top_k"] = 0.into(); }
         if let Some(s) = b["seed"].as_u64() { params["seed"] = s.into(); }
+        let lp_top = logprobs_top(&b, chat_mode).unwrap_or(None);
+        if let Some(n) = lp_top { params["logprobs"] = n.into(); }
         let stream = b["stream"] == true;
         let usage_in_stream = b["stream_options"]["include_usage"] == true;
         let (id, created) = (new_id(if chat_mode { "chatcmpl" } else { "cmpl" }), now());
@@ -413,13 +466,17 @@ impl Api {
         let n_prompt = ids.len();
 
         let (rid, rx) = self.eng.send("generate", params)?;
+        let lp_json = |lps: &[Lp]| -> Value {
+            if lp_top.is_none() { Value::Null } else { logprobs_json(&chat, lps, chat_mode) }
+        };
         if !stream {
-            let (text, n_out, reason) = self.collect(&chat, rid, &rx, &stops, |_| true)?;
+            let (text, n_out, reason, lps) = self.collect(&chat, rid, &rx, &stops, |_, _| true)?;
             drop(guard);
             let choice = if chat_mode {
-                json!({"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason, "logprobs": null})
+                json!({"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason,
+                       "logprobs": lp_json(&lps)})
             } else {
-                json!({"index": 0, "text": text, "finish_reason": reason, "logprobs": null})
+                json!({"index": 0, "text": text, "finish_reason": reason, "logprobs": lp_json(&lps)})
             };
             let v = json!({"id": id, "object": object, "created": created, "model": name, "choices": [choice],
                            "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}});
@@ -430,11 +487,11 @@ impl Api {
         // stream: server-sent events from a channel the generating loop below feeds
         let (tx, brx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
         let chunk_obj = if chat_mode { "chat.completion.chunk" } else { "text_completion" };
-        let event = |delta: Value, reason: Value| -> Vec<u8> {
+        let event = |delta: Value, reason: Value, lp: Value| -> Vec<u8> {
             let choice = if chat_mode {
-                json!({"index": 0, "delta": delta, "finish_reason": reason, "logprobs": null})
+                json!({"index": 0, "delta": delta, "finish_reason": reason, "logprobs": lp})
             } else {
-                json!({"index": 0, "text": delta["content"].as_str().unwrap_or(""), "finish_reason": reason, "logprobs": null})
+                json!({"index": 0, "text": delta["content"].as_str().unwrap_or(""), "finish_reason": reason, "logprobs": lp})
             };
             let mut v = json!({"id": id, "object": chunk_obj, "created": created, "model": name, "choices": [choice]});
             if usage_in_stream {
@@ -448,17 +505,17 @@ impl Api {
         let writer = std::thread::spawn(move || { let _ = req.respond(resp); });
         let mut alive = true;
         if chat_mode {
-            alive &= tx.send(event(json!({"role": "assistant", "content": ""}), Value::Null)).is_ok();
+            alive &= tx.send(event(json!({"role": "assistant", "content": ""}), Value::Null, Value::Null)).is_ok();
         }
-        let res = self.collect(&chat, rid, &rx, &stops, |piece| {
-            alive &= tx.send(event(json!({"content": piece}), Value::Null)).is_ok();
+        let res = self.collect(&chat, rid, &rx, &stops, |piece, lps| {
+            alive &= tx.send(event(json!({"content": piece}), Value::Null, lp_json(lps))).is_ok();
             alive
         });
         drop(guard);
         let n_gen = res.as_ref().map(|r| r.1).unwrap_or(0);
         match res {
-            Ok((_, n_out, reason)) => {
-                let _ = tx.send(event(json!({}), json!(reason)));
+            Ok((_, n_out, reason, _)) => {
+                let _ = tx.send(event(json!({}), json!(reason), Value::Null));
                 if usage_in_stream {
                     let u = json!({"id": id, "object": chunk_obj, "created": created, "model": name, "choices": [],
                                    "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}});
@@ -475,13 +532,16 @@ impl Api {
         Ok(n_gen)
     }
 
-    /// Runs a generation to its end: text (cut at a stop string), generated token count, finish_reason.
-    /// `emit` gets the text as it becomes final (held back while it could still be the start of a stop string);
+    /// Runs a generation to its end: text (cut at a stop string), generated token count, finish_reason, and the
+    /// tokens' log-probabilities when they were asked for (those of tokens starting before the cut).
+    /// `emit` gets the text as it becomes final (held back while it could still be the start of a stop string)
+    /// with the log-probabilities of the tokens that start in it;
     /// it returns false when the client is gone, which cancels the generation.
     fn collect(&self, chat: &Chat, rid: u64, rx: &Receiver<Value>, stops: &[String],
-               mut emit: impl FnMut(&str) -> bool) -> Result<(String, usize, &'static str), ApiErr> {
+               mut emit: impl FnMut(&str, &[Lp]) -> bool) -> Result<(String, usize, &'static str, Vec<Lp>), ApiErr> {
         let mut det = Detok::new();
         let (mut text, mut sent, mut n_out) = (String::new(), 0usize, 0usize);
+        let (mut lps, mut lp_sent): (Vec<Lp>, usize) = (vec![], 0);
         let mut stopped = false;
         let mut cancelled = false;
         let done = loop {
@@ -494,6 +554,12 @@ impl Api {
                 continue;              // tokens already on their way after the cancel
             }
             n_out += 1;
+            if let Some(lp) = ev["lp"].as_f64() {
+                let top = ev["top"].as_array().map(|a| a.iter().filter_map(|p| {
+                    Some((p.get(0)?.as_u64()? as u32, p.get(1)?.as_f64()?))
+                }).collect()).unwrap_or_default();
+                lps.push(Lp { t: t as u32, lp, top, off: text.len() });
+            }
             text.push_str(&det.push(chat, t as u32)?);
             if let Some(cut) = find_stop(&text, stops) {
                 text.truncate(cut);
@@ -502,11 +568,13 @@ impl Api {
             }
             let upto = if stopped { text.len() } else { text.len() - held_back(&text, stops) };
             if upto > sent {
-                if !emit(&text[sent..upto]) {
+                let j = lp_sent + lps[lp_sent..].iter().take_while(|l| l.off < upto).count();
+                if !emit(&text[sent..upto], &lps[lp_sent..j]) {
                     cancelled = true;
                     self.eng.cancel(rid)?;
                 }
                 sent = upto;
+                lp_sent = j;
             }
         };
         if !stopped {
@@ -515,9 +583,12 @@ impl Api {
                 text.truncate(cut);
                 stopped = true;
             }
-            if text.len() > sent && !cancelled {
-                emit(&text[sent..]);
-            }
+        }
+        if stopped {
+            lps.retain(|l| l.off < text.len());
+        }
+        if (text.len() > sent || lps.len() > lp_sent) && !cancelled {
+            emit(&text[sent.min(text.len())..], &lps[lp_sent.min(lps.len())..]);
         }
         let reason = if stopped { "stop" } else {
             match done["reason"].as_str() {
@@ -525,6 +596,6 @@ impl Api {
                 _ => "stop",
             }
         };
-        Ok((text, n_out, reason))
+        Ok((text, n_out, reason, lps))
     }
 }

@@ -60,11 +60,11 @@ def _formats(dev, r: _Report) -> None:
             nb = sum(v.numel() * v.element_size() for kk, v in p.items() if not kk.startswith("_") and torch.is_tensor(v))
             dec = mod.decode(p, n, k, torch.empty(n * k, dtype=torch.bfloat16, device=dev))
             r.check(torch.equal(dec, w), f"{name:9s} {n}x{k} decode bit-exact", f"ratio {n * k * 2 / nb:.3f}x")
-            for m in (1, 2, 8, 33):
+            for m in (1, 2, 8, 16, 33):
                 x = x_all[:m]
                 ref = x.float() @ w.float().T
                 base = _rel(F.linear(x, w), ref)
-                if m <= 8:
+                if m <= 16:
                     y = mod.matmul(x, p, n, k)
                 else:
                     y = F.linear(x, mod.decode(p, n, k, torch.empty(n * k, dtype=torch.bfloat16, device=dev)))
@@ -245,8 +245,9 @@ def tune(gpus, keys: list[str] | None = None) -> None:
                     continue
                 res.sort()
                 best[key] = res[0][1]
-                dflt = next((t for t, c in res if c == tuning.DEFAULTS[key]), None)
-                gain = f"; default {tuning.DEFAULTS[key]} takes {dflt / res[0][0]:.2f}x the best time" if dflt else ""
+                d0 = tuning.default(key, dev)
+                dflt = next((t for t, c in res if c == d0), None)
+                gain = f"; default {d0} takes {dflt / res[0][0]:.2f}x the best time" if dflt else ""
                 print(f"  {key:8s} best {res[0][1]}  ({res[0][0] * 1e6:.0f} us over {len(data)} shapes{gain})", flush=True)
             if best:
                 print(f"  saved to {tuning.save(g.name, best)}")

@@ -107,6 +107,8 @@ class GenStats:
     prefill_s: float = 0.0
     decode_s: float = 0.0
     reason: str = ""
+    spec_drafted: int = 0           # speculative decoding (spec/SPEC_46): drafted / accepted tokens
+    spec_accepted: int = 0
 
     @property
     def prefill_tps(self) -> float:
@@ -117,8 +119,22 @@ class GenStats:
         return self.new_tokens / self.decode_s if self.decode_s else 0.0
 
 
+def logprobs_of(rows: torch.Tensor, toks: list[int], top: int) -> list[tuple[float, list[tuple[int, float]]]]:
+    """Raw log-probabilities (log_softmax of the logits, before temperature / top-k / top-p) of toks[i] under
+    rows[i], and the `top` most likely tokens of each row: [(logprob, [(id, logprob), ...]), ...]."""
+    lp = torch.log_softmax(rows.float(), -1)
+    t = torch.tensor(toks, dtype=torch.long, device=lp.device)
+    chosen = lp.gather(1, t[:, None])[:, 0].tolist()
+    if top > 0:
+        v, i = torch.topk(lp, top, dim=-1)
+        v, i = v.tolist(), i.tolist()
+        return [(c, list(zip(ii, vv))) for c, ii, vv in zip(chosen, i, v)]
+    return [(c, []) for c in chosen]
+
+
 class Engine:
     PREFILL_CHUNK = 1024
+    SPEC = True         # speculative decoding possible: the KV cache rolls back by position (not Qwen3.5 / Qwen4)
 
     def __new__(cls, cm: CompressedModel, plan: Plan, cb=None):
         if cls is Engine:       # Qwen3.5-MoE (hybrid linear attention + MoE) has its own engine
@@ -197,7 +213,7 @@ class Engine:
             merged = set()
             for gname, keys in MERGE_GROUPS.items():
                 fm = {T[pre + LAYER_KEYS[k] + ".weight"]["fmt"] for k in keys}
-                if not FUSED_OPS or not cfg.plain or len(fm) != 1 or fm.pop() not in ("raw", "zn4"):
+                if not FUSED_OPS or not (cfg.plain or cfg.gemma3) or len(fm) != 1 or fm.pop() not in ("raw", "zn4"):
                     continue
                 # merge on the host (no transient double footprint in VRAM), then move / pin
                 qs = []
@@ -277,8 +293,9 @@ class Engine:
 
     # ------------------------------------------------------------------ forward
     @torch.inference_mode()
-    def forward(self, ids: list[int], pos0: int) -> torch.Tensor:
-        """Run tokens ids at positions pos0.. ; returns float32 logits of the last token."""
+    def forward(self, ids: list[int], pos0: int, last: int = 1) -> torch.Tensor:
+        """Run tokens ids at positions pos0.. ; returns float32 logits of the last token [V], or of the last
+        `last` tokens [last, V] (speculative decoding)."""
         dev0 = self.layer_dev[0]
         idx = torch.tensor(ids, dtype=torch.long, device=self.embed.device)
         x = gpu.move(embed_scale(self.cfg, self.embed(idx)), dev0)
@@ -301,9 +318,10 @@ class Engine:
                     st.prefetch(j, self.layers[j].w)
             else:
                 x = layer.forward(x, pos0, self.kv[i], self.ropes[d])
-        x = gpu.move(x[-1:], self.head_dev)
+        x = gpu.move(x[-last:], self.head_dev)
         x = final_norm(self.cfg, x, self.final_norm)
-        return logits_out(self.cfg, self.lm_head(x)).float()[0]
+        y = logits_out(self.cfg, self.lm_head(x)).float()
+        return y[0] if last == 1 else y
 
     # ------------------------------------------------------------------ graph decode
     GRAPH_BUCKET = 256
@@ -407,10 +425,25 @@ class Engine:
     def reset(self) -> None:
         self.tokens = []
 
+    def seek(self, pos: int) -> None:
+        """Bench only (spec/SPEC_43_bench_ctx.md): let the next forward continue at pos without prefilling it.
+        KV contents do not affect decode time; engines with fixed-size recurrent state override this."""
+
+    def spec_ok(self, params: GenParams, speculative: bool = True) -> bool:
+        """Speculative decoding applies (spec/SPEC_46): engine, switches, not the HF parity path."""
+        from . import spec
+        from .qlinear import FUSED_MAX_M
+        return speculative and spec.ENABLED and self.SPEC and FUSED_OPS and FUSED_MAX_M > 0 and spec.K_MAX > 0
+
     def generate_ids(self, ids: list[int], params: GenParams, stats: GenStats | None = None,
-                     stop: Callable[[], bool] | None = None, stop_ids: set[int] | None = None) -> Iterator[int]:
+                     stop: Callable[[], bool] | None = None, stop_ids: set[int] | None = None,
+                     speculative: bool = True, logprobs: int | None = None,
+                     lps: list | None = None) -> Iterator[int]:
         """Streams generated token ids (EOS / stop ids are not yielded). Reuses the KV cache for the longest
-        common prefix with the last call. stats.reason is set to eos | stop | length | ctx | cancel."""
+        common prefix with the last call. stats.reason is set to eos | stop | length | ctx | cancel.
+        speculative: n-gram drafts verified in one forward where the engine allows (spec/SPEC_46).
+        logprobs (top count, 0 = only the chosen token's): before each yield, (logprob, [(id, logprob)..]) of
+        that token is appended to lps (logprobs_of)."""
         st = stats or GenStats()
         stops = self.eos | (stop_ids or set())
         if len(ids) + params.max_new_tokens > self.plan.ctx:
@@ -429,7 +462,15 @@ class Engine:
         torch.cuda.synchronize(self.head_dev)
         st.prefill_s = time.perf_counter() - t0
         self.tokens = list(ids)
+        want_lp = logprobs is not None and lps is not None
+        spec_on = self.spec_ok(params, speculative)
+        if spec_on:
+            self._spec_costs()          # once per engine (the load warm-up does it), not in the decode time
         t0 = time.perf_counter()
+        if spec_on:
+            yield from self._generate_spec(ids, logits, params, st, stops, stop, t0, logprobs if want_lp else None, lps)
+            st.decode_s = time.perf_counter() - t0
+            return
         for _ in range(params.max_new_tokens):
             nxt = self.sample(logits, params)
             if nxt in stops:
@@ -439,6 +480,8 @@ class Engine:
                 st.reason = "cancel"
                 break
             st.new_tokens += 1
+            if want_lp:
+                lps.append(logprobs_of(logits[None], [nxt], logprobs)[0])
             yield nxt
             if len(self.tokens) >= self.plan.ctx:
                 st.reason = "ctx"
@@ -447,6 +490,76 @@ class Engine:
             self.tokens.append(nxt)
             st.decode_s = time.perf_counter() - t0
         st.decode_s = time.perf_counter() - t0
+
+    def _spec_costs(self) -> dict[int, float]:
+        """Time of a forward of T = 2, 4, 8 tokens over T = 1 on this engine (measured once, at the end of the KV
+        cache in use: those positions are rewritten before they are read). Speculative decoding's Policy."""
+        c = getattr(self, "_spec_c", None)
+        if c is None:
+            sizes = [t for t in (1, 2, 4, 8) if len(self.tokens) + t <= self.plan.ctx]
+            p, tok, tm = len(self.tokens), self.tokens[-1] if self.tokens else 0, {}
+            devs = range(torch.cuda.device_count())
+            for t in sizes:
+                self.forward([tok] * t, p, last=t)                    # compile / warm up
+            for t in sizes:
+                [torch.cuda.synchronize(d) for d in devs]
+                t0 = time.perf_counter()
+                for _ in range(3):
+                    self.forward([tok] * t, p, last=t)
+                [torch.cuda.synchronize(d) for d in devs]
+                tm[t] = time.perf_counter() - t0
+            c = self._spec_c = {t: tm[t] / tm[1] for t in sizes}
+        return c
+
+    def _generate_spec(self, ids, logits, params, st, stops, stop, t0, logprobs, lps) -> Iterator[int]:
+        """generate_ids with speculative decoding (spec/SPEC_46 §2). `out` holds the tokens to emit next: the
+        accepted drafts (already in the KV cache and self.tokens), then one token that is not in the cache yet."""
+        from . import spec
+        ng = spec.NGram(ids)
+        pol = spec.Policy(self._spec_costs())
+        out = [self.sample(logits, params)]
+        rows = logits[None]                        # logits that produced out (for logprobs)
+        temp, ctx, maxn = params.temperature, self.plan.ctx, params.max_new_tokens
+        while True:
+            lp = logprobs_of(rows, out, logprobs) if logprobs is not None else None
+            for j, t in enumerate(out):
+                if t in stops:
+                    st.reason = "eos" if t in self.eos else "stop"
+                    return
+                if stop and stop():
+                    st.reason = "cancel"
+                    return
+                st.new_tokens += 1
+                if lp is not None:
+                    lps.append(lp[j])
+                yield t
+                if st.new_tokens >= maxn:
+                    return
+            x0 = out[-1]
+            if len(self.tokens) >= ctx:
+                st.reason = "ctx"
+                return
+            ng.push(x0)
+            p = len(self.tokens)
+            draft, ngram = ng.propose(min(spec.K_MAX, maxn - st.new_tokens - 1, ctx - p - 1))
+            draft = draft[: pol.choose(ngram, len(draft))]
+            if draft:
+                L = self.forward([x0] + draft, p, last=len(draft) + 1)
+                a, nxt = spec.verify(L, draft, temp, params.top_k, params.top_p)
+                st.spec_drafted += len(draft)
+                st.spec_accepted += a
+                pol.update(ngram, len(draft), a)
+                rows = L[: a + 1]
+            else:
+                pol.update(0, 0, 0)
+                L = self.step(x0, p)
+                a, nxt = 0, self.sample(L, params)
+                rows = L[None]
+            self.tokens.append(x0)
+            self.tokens.extend(draft[:a])
+            ng.extend(draft[:a])
+            out = draft[:a] + [nxt]
+            st.decode_s = time.perf_counter() - t0
 
     def generate(self, ids: list[int], params: GenParams, stats: GenStats | None = None,
                  stop: Callable[[], bool] | None = None) -> Iterator[str]:
@@ -461,12 +574,16 @@ class Engine:
                 printed = text
 
 
-def bench(eng: "Engine", ids: list[int], steps: int = 256) -> dict:
+def bench(eng: "Engine", ids: list[int], steps: int = 256, at: list[int] | tuple = ()) -> dict:
     """Prefill tok/s (median of 10 after ~1 s of load, so the GPU clock has ramped up) and sustained decode
-    tok/s over `steps` tokens (long enough to reach the power-limited state)."""
+    tok/s over `steps` tokens (long enough to reach the power-limited state). `at`: also the decode of the
+    `steps` tokens ending at each of these positions, without prefilling up to them (spec/SPEC_43_bench_ctx.md)."""
     if eng.plan.ctx < len(ids) + steps:   # the KV cache is not bounds-checked: overrunning it is an illegal access
         raise ValueError(f"bench needs ctx >= {len(ids) + steps} (prompt {len(ids)} + {steps} decode steps); "
                          f"got {eng.plan.ctx}")
+    for p in at:
+        if not steps <= p <= eng.plan.ctx:
+            raise ValueError(f"bench position {p} must be in [{steps}, ctx {eng.plan.ctx}]")
     def sync(): [torch.cuda.synchronize(d) for d in range(torch.cuda.device_count())]
     for n in (len(ids), 1):   # warm-up / JIT for prefill and decode shapes
         eng.prefill(ids[:n], 0); eng.forward([ids[0]], n)
@@ -477,11 +594,21 @@ def bench(eng: "Engine", ids: list[int], steps: int = 256) -> dict:
     for _ in range(10):
         t0 = time.perf_counter(); eng.prefill(ids, 0); sync(); tps.append(time.perf_counter() - t0)
     tp = sorted(tps)[len(tps) // 2]
-    pos = len(ids)
-    t0 = time.perf_counter()
-    for i in range(steps): eng.step(ids[i % len(ids)], pos + i)
-    sync()
-    td = (time.perf_counter() - t0) / steps
+
+    def decode(pos: int) -> float:
+        t0 = time.perf_counter()
+        for i in range(steps): eng.step(ids[i % len(ids)], pos + i)
+        sync()
+        return (time.perf_counter() - t0) / steps
+    td = decode(len(ids))
+    rows = []
+    for p in at:
+        start = p - steps
+        eng.seek(start)
+        for i in range(8): eng.step(ids[i % len(ids)], start + i)      # warm-up: attention kernels by length
+        eng.seek(start)
+        t = decode(start)
+        rows.append({"pos": p, "decode_tps": 1 / t, "decode_ms": t * 1e3})
     eng.reset()
     return {"prompt_tokens": len(ids), "steps": steps, "prefill_tps": len(ids) / tp, "decode_tps": 1 / td,
-            "decode_ms": td * 1e3}
+            "decode_ms": td * 1e3, "at": rows}

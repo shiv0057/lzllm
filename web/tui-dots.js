@@ -756,7 +756,7 @@
       const targetGiB = useEh ? 13.1 : 14.2;
       const curGiB = lerp(16.6, targetGiB, cGlobal).toFixed(2);
       const ratio = lerp(1.0, useEh ? 1.432 : 1.299, cGlobal).toFixed(3);
-      const tokS = state.stage === 'infer' ? (useEh ? '17.0' : '57.9') : (useEh ? '16.8' : '48.6');
+      const tokS = state.stage === 'infer' ? (useEh ? '17.1' : '61.7') : (useEh ? '16.8' : '49.1');
 
       // 64-col x 4-row mini Braille compression wave
       const cols = 64;

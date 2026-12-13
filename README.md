@@ -16,7 +16,7 @@
   <img src="assets/zn4_braille_fold.svg" alt="lzllm ZN4-RS Braille Fold lossless BF16 compression" width="880" />
 </p>
 
-With an interactive TUI and CLI, `lzllm` shrinks full BF16 models with **zero quantization loss** and speeds up memory-bandwidth-bound token generation (Decode) by up to **2.05×** over uncompressed BF16 (up to **2.65×** when reducing host offloading).
+With an interactive TUI and CLI, `lzllm` shrinks full BF16 models with **zero quantization loss** and speeds up memory-bandwidth-bound token generation (Decode) by up to **2.18×** over uncompressed BF16 (up to **2.65×** when reducing host offloading).
 
 ---
 
@@ -65,8 +65,8 @@ Single-batch LLM token generation (Decode) must stream every layer's weights fro
 Uncompressed BF16 (16.6 GiB): [████████████████████ VRAM Read (Bottleneck) ████████████████████] ~35 ms/tok
                               [▓ Compute] ← 90%+ of GPU compute cores sit idle waiting for VRAM
 
-ZN4-RS            (14.2 GiB): [███████████ Compressed Read (-23%) ███████████]                   ~19 ms/tok
-                              [▓▓ On-the-fly Decode + Fused GEMV ▓▓] ← hidden in idle cores (up to 2.05×)
+ZN4-RS            (14.2 GiB): [███████████ Compressed Read (-23%) ███████████]                   ~16 ms/tok
+                              [▓▓ On-the-fly Decode + Fused GEMV ▓▓] ← hidden in idle cores (up to 2.18×)
 ```
 
 ---
@@ -98,7 +98,7 @@ cd rust && cargo build --release && cd ..
 ./rust/target/release/lzllm          # Launch the inline TUI
 ```
 
-The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so it can be linked anywhere on `PATH`. Its inline TUI prints transcripts into your terminal's native scrollback (scroll, search and copy keep working after exit) and redraws only the bottom rows (live progress/output, input box, live GPU load & status). The engine runs as a private child process; `.venv/bin/python -m lzllm.serve &` keeps a shared one running instead (`gpus` / `plan` answer in ~0.1 s).
+The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so it can be linked anywhere on `PATH`. Its TUI opens on a clean screen (the terminal's alternate screen) and brings back the shell's screen as it was on exit; it inserts the transcript above and redraws only the bottom rows (live progress/output, input box, live GPU load & status). The engine runs as a private child process; `.venv/bin/python -m lzllm.serve &` keeps a shared one running instead (`gpus` / `plan` answer in ~0.1 s).
 
 > On NVIDIA drivers older than R580 (no CUDA 13 support), switch the `pytorch-cuda` URL in `pyproject.toml` to `cu126`, then run `uv lock && uv sync --extra cuda`.
 
@@ -108,14 +108,16 @@ The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so 
 | :--- | :--- | :--- |
 | `LZLLM_HOME` | `~/.lzllm` | Storage root for downloaded (`hf/`) and compressed (`models/`) models |
 | `LZLLM_GPU_MEM_FRACTION` | `0.85` | Usable VRAM fraction per GPU (can raise to `0.95` on headless servers) |
-| `LZLLM_FUSED_MAX_M` | `8` | Set to `0` (with `LZLLM_FUSED_OPS=0`) to disable fused paths for bit-exact HF parity checks |
+| `LZLLM_FUSED_MAX_M` | `16` | Set to `0` (with `LZLLM_FUSED_OPS=0`) to disable fused paths for bit-exact HF parity checks |
 | `LZLLM_OFFLOAD_DUAL` | `1` | Dense models offloaded on two or more GPUs: offloaded layers take turns on the last two GPUs so both PCIe links stream at once; `0` runs them all on the last GPU. When unset, `lzllm tune` decides from the measured PCIe speed |
+| `LZLLM_TUI_ALTSCREEN` | `1` | Set to `0` to draw the TUI inline below the shell's output instead of on the alternate screen: the transcript then stays in the terminal's scrollback (scroll, search and copy after exit) |
 | `LZLLM_HWPROFILE` | `1` | Set to `0` to ignore `~/.lzllm/hardware.json` from `lzllm tune` (GPUs in index order, no predictions) |
 | `LZLLM_EH_COMPACT` | `1` | Compression time: set to `0` to write `EH v2` lane lengths as `int16` (older layout, for A/B); both layouts load |
 | `LZLLM_NGRAM_REF` | `0` | Set to `1` when compressing Qwen4-MoE to reference the n-gram table (~41 GB) in the source checkpoint instead of copying it (the source must then be kept) |
 | `LZLLM_KQ_GROUPED` | `1` | Set to `0` to run GGUF k-quant MoE experts one by one in decode instead of one grouped GEMV |
 | `LZLLM_GGUF_ZEROCOPY` | `1` | Qwen3-MoE / GLM-4-MoE GGUF import: the manifest references the .gguf bytes (no copy, no extra disk); `0` writes re-laid-out `weights-*.safetensors` as before ([spec](spec/SPEC_39_glm4_moe.md)) |
 | `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 prefill: solve DeltaNet's triangular systems with a doubling inverse instead of trsm. `auto`: on gfx12 only (R9700, where rocBLAS trsm is slow), `0`: always trsm, `1`: on every GPU ([spec](spec/SPEC_37_deltanet_inverse.md)) |
+| `LZLLM_SPEC` | `1` | Set to `0` to disable speculative decoding with n-gram drafts (`LZLLM_SPEC_K`: most drafted tokens per step, default `7`; [spec](spec/SPEC_46_speculative_decoding.md)) |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |
 
 ---
@@ -177,6 +179,7 @@ lzllm rm <name>... [-y] [--force]                          # Safely remove model
 lzllm plan Qwen--Qwen3-8B-speed --gpus 1,0 --ctx 8192      # Compute GPU placement & offload plan
 lzllm run Qwen--Qwen3-8B-speed --prompt "..." --seed 42 --template-var enable_thinking=false
 lzllm bench Qwen--Qwen3-8B-speed --gpus 0 --ctx 4096       # Prefill & 256-token decode benchmark
+lzllm bench Qwen--Qwen3-8B-speed --ctx 32768 --at 8192,32768  # + decode at those context positions
 lzllm selftest [--gpus 0,1]                                # Bit-exact kernel self-test
 lzllm tune [--kernels] [--gpus 0] [--keys zn4.m1 eh.m1]    # Measure this machine; kernel configs where needed
 lzllm check-template [model...] [--dir DIR]                # Verify the Rust chat templates vs transformers
@@ -191,7 +194,7 @@ lzllm api --model Qwen--Qwen3-8B-speed --port 8000         # OpenAI-compatible H
 lzllm api --model Qwen--Qwen3-8B-speed [--port 8000] [--host 127.0.0.1] [--gpus 1,0] [--ctx 8192] [--api-key KEY]
 ```
 
-Serves `GET /v1/models`, `POST /v1/chat/completions` (streaming or not, `usage`, `stop`, `seed`, `stream_options.include_usage`), `POST /v1/completions` and `GET /health`, so the `openai` SDK, Open WebUI or editor plugins can use a compressed model ([spec](spec/SPEC_28_openai_api.md)). A request naming another compressed model loads it (one at a time). `chat_template_kwargs` passes template variables (e.g. `{"enable_thinking": false}`), `top_k` is accepted as an extension. Not supported (answered with 400): tools / function calling, `n > 1`, `logprobs`, images. It listens on `127.0.0.1` only by default; set `--api-key` (or `LZLLM_API_KEY`) before using `--host 0.0.0.0`.
+Serves `GET /v1/models`, `POST /v1/chat/completions` (streaming or not, `usage`, `stop`, `seed`, `stream_options.include_usage`), `POST /v1/completions` and `GET /health`, so the `openai` SDK, Open WebUI or editor plugins can use a compressed model ([spec](spec/SPEC_28_openai_api.md)). A request naming another compressed model loads it (one at a time). `chat_template_kwargs` passes template variables (e.g. `{"enable_thinking": false}`), `top_k` is accepted as an extension. `logprobs` (chat: `logprobs` + `top_logprobs`, completions: `logprobs`, up to 20 alternatives, streaming too) are the raw log-probabilities before temperature / top-p ([spec](spec/SPEC_47_logprobs.md)). Not supported (answered with 400): tools / function calling, `n > 1`, images. It listens on `127.0.0.1` only by default; set `--api-key` (or `LZLLM_API_KEY`) before using `--host 0.0.0.0`.
 
 The TUI starts the same API too (`lzllm` listens on `127.0.0.1:8000`; `--api-port`, `--api-host`, `--api-key`, `--no-api` or `LZLLM_TUI_API=0`). It answers with the model loaded by `/load` (another model name: 409, none loaded: 503). The status bar shows an `api` row (URL, ready / no model, requests, last request, errors) and `/api` shows details including a live `GET /health` check ([spec](spec/SPEC_29_tui_api.md)).
 
@@ -219,23 +222,25 @@ All numbers are measured with `lzllm bench` (continuous 256-token decode). Units
 
 | Model (Config) | GPU | Format | Raw (GiB) | Compressed (GiB) | Size Ratio | Raw (Tok/s) | Compressed (Tok/s) | Tok/s Ratio |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Qwen3-8B** (`ctx 4096`) | AMD RX 7900 XTX | `ZN4-RS` | 16.6 | **14.2** | 1.17× | 28.3 | **57.9** | **2.05×** |
-| **Qwen3-8B** (`ctx 4096`) | AMD R9700 | `ZN4-RS` | 16.6 | **14.2** | 1.17× | 28.9 | **48.6** | **1.68×** |
+| **Qwen3-8B** (`ctx 4096`) | AMD RX 7900 XTX | `ZN4-RS` | 16.6 | **14.2** | 1.17× | 28.3 | **61.7** | **2.18×** |
+| **Qwen3-8B** (`ctx 4096`) | AMD R9700 | `ZN4-RS` | 16.6 | **14.2** | 1.17× | 29.0 | **49.1** | **1.69×** |
 | **Qwen3-4B** (`ctx 1024`, offload) | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 7.5 | **5.8** | 1.29× | 8.9 | **23.6** | **2.65×** |
 | **Qwen3-4B** (`ctx 4096`, offload) | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 7.5 | **5.8** | 1.29× | 7.8 | **16.8** | **2.15×** |
 | **Qwen3-0.6B** (tiny model ref.) | NVIDIA RTX 3070 (8 GiB) | `ZN4-RS` | 1.4 | **1.1** | 1.24× | 117.5 | 100.0 | 0.85× |
 
 * Size Ratio reflects total measured VRAM including uncompressed embeddings and KV cache (weights-only `ZN4-RS` compression ratio is `1.30×` on Qwen3-8B).
-* With `EH v2` (capacity-oriented), Qwen3-8B shrinks to `13.1 GiB` (`17.0 Tok/s` on RX 7900 XTX / `16.8 Tok/s` on R9700), and Qwen3-4B on RTX 3070 shrinks to `5.3 GiB` (3 offloaded layers, `15.8 Tok/s`, `1.78×`).
+* With `EH v2` (capacity-oriented), Qwen3-8B shrinks to `13.1 GiB` (`17.1 Tok/s` on RX 7900 XTX / `16.8 Tok/s` on R9700), and Qwen3-4B on RTX 3070 shrinks to `5.3 GiB` (3 offloaded layers, `15.8 Tok/s`, `1.78×`).
 * **Qwen2.5-14B** (`ctx 16384`), which overflows a single R9700 uncompressed, fits on one R9700 with `ZN4-RS` at `26.7 Tok/s` (`34.8 Tok/s` across 2 GPUs at `ctx 8192`).
+* The Qwen3-8B (`ZN4-RS` and `EH v2` Tok/s), OLMo-2, Gemma 3 and gpt-oss rows were re-measured on 2026-12-08 with the Triton launch cache and the fused decode paths ([spec/SPEC_41_fast_launch.md](spec/SPEC_41_fast_launch.md)); the RTX 3070 rows are earlier measurements.
 * Prefill runs decompress-then-GEMM (~`0.6×` raw). Tiny 0.6B models are kernel-launch-overhead bound rather than memory-bandwidth bound, so raw BF16 is faster at that scale.
 
 ### 2. Additional Architectures & MoE Real-Model Results
 
 | Model (Config) | GPU | Format | Compressed (GiB) | Weight Ratio | Decode (Tok/s) | Prefill (Tok/s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| **OLMo-2-1B-Instruct** (16L, Dense) | AMD R9700 | `ZN4-RS` | — | 1.27× | **62.4** | 15,362 |
-| **Gemma-3-1B-it** (26L, Dense) | AMD R9700 | `ZN4-RS` | — | 1.25× | **29.4** | 9,045 |
+| **OLMo-2-1B-Instruct** (16L, Dense) | AMD R9700 | `ZN4-RS` | — | 1.27× | **77.6** | 17,271 |
+| **Gemma-3-1B-it** (26L, Dense) | AMD R9700 | `ZN4-RS` | — | 1.25× | **66.1** | 19,456 |
+| **gpt-oss-20b** (24L, MoE · MXFP4 experts as is) | AMD R9700 | `ZN4-RS` | 13.3 | — | **71.1** | 1,822 |
 | **Qwen3-30B-A3B** (48L, MoE) | R9700 + 7900 XTX | `ZN4-RS` | 42.9 | 1.33× | **17.5** | 344 |
 | **Qwen3-30B-A3B** (48L, MoE · `--budget-gb 41`) | R9700 + 7900 XTX | `balanced` (`EH v2` + `ZN4-RS`) | 41.0 | 1.39× | **17.3** | 349 |
 | **Qwen3-30B-A3B** (48L, MoE) | R9700 + 7900 XTX | `EH v2` | 40.0 | 1.44× | **17.5** | 335 |
@@ -248,7 +253,23 @@ All numbers are measured with `lzllm bench` (continuous 256-token decode). Units
 >
 > On Qwen3.5-MoE, grouping the 8 routed experts into a single grouped GEMV launch sped up decode by `1.93×` on `EH v2` (`7.85 → 15.1 Tok/s`) and `1.69×` on `ZN4-RS` (`7.63 → 12.9 Tok/s`). For multi-GPU host-offloaded dense models, dual-PCIe parallel streaming (`LZLLM_OFFLOAD_DUAL=1`, [spec/SPEC_22_dual_pcie_offload.md](spec/SPEC_22_dual_pcie_offload.md)) speeds up decode by **1.5×–2.0×** (Qwen2.5-14B `speed`, R9700 + RX 7900 XTX: `2.7 → 5.4 Tok/s` at 12 offloaded layers).
 
-### 3. Long-Context Quality Verification (WikiText-2 · 2,048 Tokens)
+### 3. Speculative Decoding (n-gram drafts)
+
+Decode verifies drafted tokens copied from the prompt / earlier output (prompt lookup) in one forward of up to 8 tokens; with sampling, rejection sampling keeps the model's distribution. How many drafted tokens to verify is chosen from the measured cost of a multi-token forward on that GPU and the running acceptance rate, so text that does not repeat its input stays at plain decode speed. Dense and MoE engines (MoE experts for 2–16 tokens run as one grouped GEMV); not Qwen3.5 / Qwen4 (their linear-attention state does not roll back). `LZLLM_SPEC=0` turns it off ([spec](spec/SPEC_46_speculative_decoding.md)). `lzllm bench` measures plain decode.
+
+| Model | GPU | Task | Plain (Tok/s) | Speculative (Tok/s) | Ratio | Accepted |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | Rewrite code | 60.1 | **215.8** | 3.59× | 87% |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | Summarize with quotes | 60.7 | **76.0** | 1.25× | 31% |
+| Qwen3-8B `ZN4-RS` | RX 7900 XTX | Free story | 61.6 | **60.1** | 0.97× | 3% |
+| Qwen3-8B `ZN4-RS` | R9700 | Rewrite code | 48.1 | **235.2** | 4.89× | 85% |
+| Qwen3-8B `ZN4-RS` | R9700 | Summarize with quotes | 48.5 | **68.2** | 1.41× | 28% |
+| Qwen3-8B `ZN4-RS` | R9700 | Free story | 49.3 | **50.8** | 1.03× | 6% |
+| gpt-oss-20b `ZN4-RS` | R9700 | Summarize with quotes | 69.9 | **90.4** | 1.29× | 80% |
+
+> 384 generated tokens, temperature 0 (temperature 0.7 in the spec: e.g. 2.74× / 4.50× for the code rewrite). Greedy output can differ from plain decode after a near-tie, since the multi-token forward rounds differently.
+
+### 4. Long-Context Quality Verification (WikiText-2 · 2,048 Tokens)
 
 Even under default fused kernels, perplexity (PPL) and mean KL divergence stay on par with standard cross-GPU BF16 rounding variance (`HF-B`), confirming zero systematic quality loss. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and prefill logits match Hugging Face `transformers` bit-for-bit on the same GPU.
 
@@ -265,7 +286,7 @@ Even under default fused kernels, perplexity (PPL) and mean KL divergence stay o
 
 ---
 
-### 4. GGUF Models (auxiliary: llama.cpp k-quants run as is, not losslessly compressed)
+### 5. GGUF Models (auxiliary: llama.cpp k-quants run as is, not losslessly compressed)
 
 | Model (Config) | GPU | Format | Weights (GiB) | Load (s) | Decode (Tok/s) | Prefill (Tok/s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |

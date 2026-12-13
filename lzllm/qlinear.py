@@ -1,7 +1,7 @@
 """Linear layer over a (possibly compressed) BF16 weight.
 
 fmt "raw" : plain BF16 weight, torch matmul
-fmt "zn4" : speed pillar   (fused decode for M <= 8 tokens, else decode to scratch + GEMM)
+fmt "zn4" : speed pillar   (fused decode for M <= FUSED_MAX_M = 16 tokens, else decode to scratch + GEMM)
 fmt "eh"  : capacity pillar (same dispatch)
 Weights may live on a GPU or in pinned host memory (offload): then `stage()` copies the parts into
 a device staging slot before use.
@@ -13,7 +13,10 @@ import torch.nn.functional as F
 
 from .kernels import FORMATS, kquant, tuning
 
-FUSED_MAX_M = int(__import__("os").environ.get("LZLLM_FUSED_MAX_M", "8"))   # 0 = always decode + GEMM (debug)
+# up to this many tokens the fused GEMV (ZN4 / EH; tl.dot pads to 16 rows, spec/SPEC_45_small_m_gemv.md);
+# 0 = always decode + GEMM (debug, bit-exact vs HF)
+FUSED_MAX_M = int(__import__("os").environ.get("LZLLM_FUSED_MAX_M", "16"))
+KQ_MAX_M = min(FUSED_MAX_M, 8)      # GGUF k-quants keep their threshold (maintenance only, SPEC_32 §0)
 
 
 class Scratch:
@@ -76,7 +79,7 @@ class QLinear:
             y = F.linear(x2, self.parts["w"], self.bias)
         elif self.fmt in kquant.FMT_ID:          # GGUF k-quants: GEMV / fused GEMM / decode + GEMM by M
             mod = FORMATS[self.fmt]
-            r = kquant.route(x2.device, self.fmt, m, FUSED_MAX_M)
+            r = kquant.route(x2.device, self.fmt, m, KQ_MAX_M)
             if r == "gemv":
                 y = mod.matmul(x2, self.parts, self.n, self.k)
             elif r is not None:
@@ -87,7 +90,7 @@ class QLinear:
                 y = y + self.bias
         else:
             mod = FORMATS[self.fmt]
-            if m <= FUSED_MAX_M:
+            if m <= FUSED_MAX_M and (m <= 8 or self.fmt != "zn4" or m <= tuning.zn4_dot_max_m(x2.device)):
                 y = mod.matmul(x2, self.parts, self.n, self.k)
                 if self.bias is not None:
                     y = y + self.bias

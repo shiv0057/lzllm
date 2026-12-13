@@ -13,6 +13,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .launch import on as _on
+
 
 @triton.jit
 def _norm_kernel(X, W, Y, H, eps, BLOCK: tl.constexpr):
@@ -72,7 +74,7 @@ def hc_norm(x: torch.Tensor, w: torch.Tensor, eps: float, H: int) -> torch.Tenso
     x = x.contiguous()
     T, n = x.shape
     y = torch.empty_like(x)
-    with torch.cuda.device(x.device):
+    with _on(x.device):
         _norm_kernel[(T, n // H)](x, w, y, H, eps, BLOCK=triton.next_power_of_2(H), num_warps=8)
     return y
 
@@ -82,7 +84,7 @@ def hc_gates(y: torch.Tensor, low: int, hc: int) -> tuple[torch.Tensor, torch.Te
     T, n = y.shape
     m = torch.empty(T, low, dtype=torch.bfloat16, device=y.device)
     inj = torch.empty(T, n - low, dtype=torch.bfloat16, device=y.device)
-    with torch.cuda.device(y.device):
+    with _on(y.device):
         _gates_kernel[(T,)](y, m, inj, low, n, float(hc), BLOCK=triton.next_power_of_2(n), num_warps=4)
     return m, inj
 
@@ -91,7 +93,7 @@ def hc_mix(u: torch.Tensor, xn: torch.Tensor, H: int, hc: int) -> torch.Tensor:
     u, xn = u.contiguous(), xn.contiguous()
     T = u.shape[0]
     out = torch.empty(T, H, dtype=torch.bfloat16, device=u.device)
-    with torch.cuda.device(u.device):
+    with _on(u.device):
         _mix_kernel[(T, triton.cdiv(H, 1024))](u, xn, out, H, HC=hc, BLOCK=1024, num_warps=4)
     return out
 
@@ -101,6 +103,14 @@ def hc_inject(streams: torch.Tensor, h: torch.Tensor, w: torch.Tensor) -> torch.
     T, H = h.shape
     hc = w.shape[1]
     out = torch.empty_like(streams)
-    with torch.cuda.device(h.device):
+    with _on(h.device):
         _inject_kernel[(T, hc, triton.cdiv(H, 1024))](streams, h, w, out, H, HC=hc, BLOCK=1024, num_warps=4)
     return out
+
+
+# cheap launches in the decode loop (launch.py, LZLLM_FAST_LAUNCH)
+from .launch import fast as _fast  # noqa: E402
+_norm_kernel = _fast(_norm_kernel)
+_gates_kernel = _fast(_gates_kernel)
+_mix_kernel = _fast(_mix_kernel)
+_inject_kernel = _fast(_inject_kernel)

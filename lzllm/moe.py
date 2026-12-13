@@ -17,8 +17,8 @@ from .engine import Engine, _bf16
 from .model import LAYER_KEYS, MOE, NORM_KEYS, Config, Layer, Rope, rms_norm, rms_norm_f32w
 from .placement import Plan
 from .qlinear import QLinear, Scratch, load_embedding
-from .qwen35 import (GROUPED, _Files, can_stack, _pin_into, _stack_experts, expert_name, route, routed_experts,
-                     scratch_numel)
+from .qwen35 import (GROUPED, GROUPED_MAX_T, _Files, can_stack, _pin_into, _stack_experts, expert_name, route,
+                     routed_experts, scratch_numel)
 from .store import CompressedModel
 
 ATTN = ("q", "k", "v", "o")
@@ -59,7 +59,8 @@ def route_glm(h: torch.Tensor, router: torch.Tensor, bias: torch.Tensor, c: Conf
 class LayerMoE(Layer):
     def __init__(self, cfg: Config, w: dict, index: int, experts: list[tuple[QLinear, QLinear]],
                  device: torch.device, host_experts: bool):
-        super().__init__(cfg, w, fused=False, index=index)
+        from .engine import FUSED_OPS
+        super().__init__(cfg, w, fused=FUSED_OPS, index=index)     # fused attention (model.FUSED_MOE)
         self.experts, self.device, self.host_experts = experts, device, host_experts
         self.index = index
         self.stacked = None
@@ -72,6 +73,9 @@ class LayerMoE(Layer):
         if self.host_experts:
             gu, dn = gu.to(self.device, non_blocking=True), dn.to(self.device, non_blocking=True)
         return gu, dn
+
+    def mlp_fused(self, h: torch.Tensor, w: dict) -> torch.Tensor:
+        return self.mlp(h, w)
 
     def mlp(self, h: torch.Tensor, w: dict) -> torch.Tensor:
         c = self.cfg
@@ -97,10 +101,17 @@ class LayerMoE(Layer):
         scores = F.softmax(top_v, dim=1, dtype=top_v.dtype)
         I = (self.host.n[0] if self.host is not None else self.experts[0][0].n) // 2
         from .qlinear import FUSED_MAX_M
-        if h.shape[0] == 1 and (self.stacked is not None or self.host is not None) and FUSED_MAX_M != 0:
+        T = h.shape[0]
+        if FUSED_MAX_M != 0 and ((T == 1 and (self.stacked is not None or self.host is not None))
+                                 or (1 < T <= GROUPED_MAX_T and self.stacked is not None)):
             # decode: one grouped GEMV for the k gate_up, one for the k down (ascending expert id, no host sync);
-            # the same kernels, bias adds and combine order as the loop below
-            ids, perm = torch.sort(top_i[0])
+            # the same kernels, bias adds and combine order as the loop below. T > 1 (speculative verification):
+            # the T x k (token, expert) pairs, each token's input row, so each token gets what T == 1 gives it
+            ids, perm = torch.sort(top_i, dim=1)
+            w_k = scores.gather(1, perm).reshape(-1)
+            if T > 1:
+                h = h.repeat_interleave(c.top_k, 0)
+            ids = ids.reshape(-1)
             if self.host is not None:           # offloaded: slotted grouped GEMV (hostexperts.py)
                 gp, dp, gi, slot = self.host.prepare(ids, self.device)
                 m0, m1 = (hostexperts._MOD[f] for f in self.host.fmt)
@@ -110,12 +121,15 @@ class LayerMoE(Layer):
                 mod, gu_st, dn_st = self.stacked
                 gg = lambda which, x, n, k: mod.grouped_gemv(x, gu_st if which == 0 else dn_st, ids, n, k)
             bg, bd = self.ex_bias_st
+            if self.fused:      # bias adds, activation and combine in two kernels (same rounding steps)
+                z = ops.gptoss_glu(gg(0, h, 2 * I, c.hidden), bg, ids, c.swiglu_alpha, c.swiglu_limit)
+                return ops.weighted_seq_sum(gg(1, z, c.hidden, I), w_k, bd, ids, rows=T)
             y = gg(0, h, 2 * I, c.hidden) + bg[ids]
             gate = y[:, :I].clamp(max=c.swiglu_limit)
             up = y[:, I:].clamp(min=-c.swiglu_limit, max=c.swiglu_limit)
             z = (up + 1) * (gate * torch.sigmoid(gate * c.swiglu_alpha))
             y = gg(1, z, c.hidden, I) + bd[ids]
-            return ops.weighted_seq_sum(y, scores[0, perm])
+            return ops.weighted_seq_sum(y, w_k, rows=T)
         out = torch.zeros_like(h)
         if h.shape[0] == 1:
             order = sorted(zip(top_i[0].tolist(), range(c.top_k)))
@@ -198,11 +212,20 @@ class EngineMoE(Engine):
         self.layers: list[LayerMoE] = []
         self.layer_dev: list[torch.device] = []
         self.kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+        from .engine import FUSED_OPS
+        from .model import fusable
+        fuse_qkv = FUSED_OPS and fusable(cfg)          # the layers take Layer.forward_fused / forward_gptoss_fused
         for i, dev in enumerate(plan.layers):
             pre = f"model.layers.{i}."
             host = dev == "host"
             run = plan.compute_host if host else dev
-            w = {k: linear(pre + LAYER_KEYS[k], run) for k in ATTN}
+            w = {k: linear(pre + LAYER_KEYS[k], "cpu" if fuse_qkv else run) for k in ATTN}
+            if fuse_qkv:            # q|k|v merged on the host (one GEMV in forward_fused), then moved
+                mg = QLinear.merge([w["q"], w["k"], w["v"]])
+                if mg is not None:
+                    w["qkv"] = mg.to(run)
+                    del w["q"], w["k"], w["v"]
+                w = {k: (q.to(run) if isinstance(q, QLinear) and q.device.type == "cpu" else q) for k, q in w.items()}
             moe_layer = not (cfg.glm and i < cfg.first_dense)
             if cfg.glm:             # dense MLP (first layers) or the shared expert, as Layer.mlp's gate / up / down
                 mp = "mlp." if not moe_layer else "mlp.shared_experts."
@@ -269,7 +292,7 @@ class EngineMoE(Engine):
         return out
 
     @torch.inference_mode()
-    def forward(self, ids: list[int], pos0: int) -> torch.Tensor:
+    def forward(self, ids: list[int], pos0: int, last: int = 1) -> torch.Tensor:
         idx = torch.tensor(ids, dtype=torch.long, device=self.embed.device)
         x = self.embed(idx)
         for i, layer in enumerate(self.layers):
@@ -278,5 +301,6 @@ class EngineMoE(Engine):
                 x = gpu.move(x, d)
             x = layer.forward(x, pos0, self.kv[i], self.ropes[d])
         norm = rms_norm_f32w if self.cfg.gptoss else rms_norm
-        x = norm(gpu.move(x[-1:], self.head_dev), self.final_norm, self.cfg.eps)
-        return self.lm_head(x).float()[0]
+        x = norm(gpu.move(x[-last:], self.head_dev), self.final_norm, self.cfg.eps)
+        y = self.lm_head(x).float()
+        return y[0] if last == 1 else y

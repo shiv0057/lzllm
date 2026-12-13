@@ -24,6 +24,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .launch import on as _on
+
 from . import tuning
 
 LMAX = 12
@@ -294,7 +296,7 @@ def matmul(x: torch.Tensor, p: dict, n: int, k: int, out: torch.Tensor | None = 
     else:          # tl.dot path
         cb, _, warps = tuning.get("eh.dot", x.device)
         bn, mode, mp = _bn(n, max(cb, 16)), 2, 16
-    with torch.cuda.device(x.device):   # Triton launches on the *current* device
+    with _on(x.device):   # Triton launches on the *current* device
         _eh_kernel[(n // bn,)](*_args(p), x, y, y, n, k, m, x, 0, 0, MP=mp, BN=bn, MODE=mode, ROWBASE=_rowbase(p),
                                  COMPACT=_compact(p), num_warps=warps)
     return y
@@ -304,7 +306,7 @@ def decode(p: dict, n: int, k: int, out: torch.Tensor) -> torch.Tensor:
     out = out.view(-1)[: n * k].view(n, k)
     cb, _, warps = tuning.get("eh.dec", out.device)
     bn = _bn(n, cb)
-    with torch.cuda.device(out.device):   # Triton launches on the *current* device
+    with _on(out.device):   # Triton launches on the *current* device
         _eh_kernel[(n // bn,)](*_args(p), out, out, out, n, k, 1, out, 0, 0, MP=1, BN=bn, MODE=0,
                                ROWBASE=_rowbase(p), COMPACT=_compact(p), num_warps=warps)
     return out
@@ -339,8 +341,13 @@ def grouped_gemv(x: torch.Tensor, p: dict, gi: torch.Tensor, n: int, k: int, out
     cb, _, warps = tuning.get("eh.m1", x.device)
     bn = _bn(n, cb)
     xs = 0 if x.shape[0] == 1 else k
-    with torch.cuda.device(x.device):
+    with _on(x.device):
         _eh_kernel[(n // bn, g)](*_args(p), x, y, y, n, k, 1, gi, xs, slot, MP=1, BN=bn, MODE=1,
                                  ROWBASE=bool(p["_rowbase"]), GROUPED=True, COMPACT=_compact(p),
                                  SLOTTED=slot > 0, num_warps=warps)
     return y
+
+
+# cheap launches in the decode loop (launch.py, LZLLM_FAST_LAUNCH)
+from .launch import fast as _fast  # noqa: E402
+_eh_kernel = _fast(_eh_kernel)

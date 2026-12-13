@@ -157,9 +157,13 @@ for policy in ("none", "speed", "capacity"):
     hplan.compute_host = hplan.head
     eng2 = Engine(cm, hplan)
     c = list(eng2.generate_ids(ids, params))
-    check(c == gen and eng2.layers[1].host_experts and eng2.layers[1].experts[0][0].parts["sm" if policy == "speed"
-          else next(iter(eng2.layers[1].experts[0][0].parts))].is_pinned(),
-          "experts in pinned host memory: same tokens")
+    l1 = eng2.layers[1]
+    if l1.host is not None:         # slot layout (spec/SPEC_40_host_expert_offload.md): one pinned buffer
+        held = l1.host.buf
+    else:                           # per-expert parts
+        held = l1.experts[0][0].parts["sm" if policy == "speed" else next(iter(l1.experts[0][0].parts))]
+    check(c == gen and l1.host_experts and held.is_pinned(),
+          "experts in pinned host memory: same tokens", "slots" if l1.host is not None else "per expert")
     del eng, eng2
     torch.cuda.empty_cache()
 

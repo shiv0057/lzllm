@@ -50,6 +50,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .launch import on as _on
+
 FMT_ID = {"q4_k": 0, "q5_k": 1, "q6_k": 2, "q8_0": 3, "q2_k": 4, "q3_k": 5, "iq4_xs": 6, "mxfp4": 7, "iq4_nl": 8,
           "q5_1": 9}
 ROW_BYTES = {"q4_k": (256, 144), "q5_k": (256, 176), "q6_k": (256, 210), "q8_0": (32, 34), "q2_k": (256, 84),
@@ -295,7 +297,7 @@ class KQuant:
             x = x.to(torch.bfloat16)
         y = out if out is not None else torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
         bn, warps = GEMV.get(arch(x.device), (8, 4))
-        with torch.cuda.device(x.device):
+        with _on(x.device):
             _gemv_kernel[(triton.cdiv(n, bn), m)](x, p["blk"], y, n, -(-k // 256), k, self._rb(k), x.stride(0), y,
                                                   BN=bn, FMT=self.id, PERM=p.get("_perm", 0), num_warps=warps)
         return y
@@ -304,7 +306,7 @@ class KQuant:
         m = x.shape[0]
         bm, bn, warps = cfg or (64, 64, 8)
         y = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
-        with torch.cuda.device(x.device):
+        with _on(x.device):
             _mm_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](x, p["blk"], y, m, n, -(-k // 256), k, self._rb(k), x.stride(0),
                                                                 BM=bm, BN=bn, FMT=self.id, PERM=p.get("_perm", 0),
                                                                 num_warps=warps)
@@ -313,7 +315,7 @@ class KQuant:
     def decode(self, p: dict, n: int, k: int, out: torch.Tensor) -> torch.Tensor:
         o = out[:n * k].view(n, k)
         bn = 8
-        with torch.cuda.device(p["blk"].device):
+        with _on(p["blk"].device):
             _decode_kernel[(triton.cdiv(n, bn), -(-k // 256))](p["blk"], o, o, n, -(-k // 256), k, self._rb(k), BN=bn,
                                                            FMT=self.id, PERM=p.get("_perm", 0), GATHER=False,
                                                            num_warps=4)
@@ -323,7 +325,7 @@ class KQuant:
         ids = ids.reshape(-1).to(torch.int32).contiguous()
         t = ids.numel()
         o = out if out is not None else torch.empty(t, k, dtype=torch.bfloat16, device=ids.device)
-        with torch.cuda.device(ids.device):
+        with _on(ids.device):
             _decode_kernel[(triton.cdiv(t, 4), -(-k // 256))](p["blk"], ids, o, t, -(-k // 256), k, self._rb(k), BN=4,
                                                           FMT=self.id, PERM=p.get("_perm", 0), GATHER=True,
                                                           num_warps=4)
@@ -365,7 +367,14 @@ def grouped_gemv(x: torch.Tensor, p: dict, gi: torch.Tensor, n: int, k: int,
     g = gi.numel()
     y = out if out is not None else torch.empty(g, n, dtype=torch.bfloat16, device=x.device)
     bn, warps = GEMV.get(arch(x.device), (8, 4))
-    with torch.cuda.device(x.device):
+    with _on(x.device):
         _gemv_kernel[(triton.cdiv(n, bn), g)](x, p["blk"], y, n, -(-k // 256), k, f._rb(k), 0 if x.shape[0] == 1 else k,
                                               gi, BN=bn, FMT=f.id, PERM=0, GROUPED=True, num_warps=warps)
     return y
+
+
+# cheap launches in the decode loop (launch.py, LZLLM_FAST_LAUNCH)
+from .launch import fast as _fast  # noqa: E402
+_gemv_kernel = _fast(_gemv_kernel)
+_mm_kernel = _fast(_mm_kernel)
+_decode_kernel = _fast(_decode_kernel)

@@ -29,11 +29,14 @@ Ops (arguments -> result of "done"):
                                             -> model, path, ctx, seconds, eos_token_ids, plan
     unload                                  -> {}
     reset                                   -> {}   (forget the cached conversation / KV prefix)
-    generate {token_ids, max_new_tokens?, temperature?, top_p?, top_k?, stop_token_ids?, seed?}
-                                               token events (EOS and stop ids are not sent)
+    generate {token_ids, max_new_tokens?, temperature?, top_p?, top_k?, stop_token_ids?, seed?, speculative?,
+              logprobs?}                       token events (EOS and stop ids are not sent); logprobs = n (0..20):
+                                               each token event also has lp (its raw log-probability) and
+                                               top [[id, logprob] x n] (spec/SPEC_47_logprobs.md)
                                             -> prompt_tokens (newly prefilled), cached_tokens, new_tokens,
                                                prefill_s, decode_s, prefill_tps, decode_tps,
-                                               reason (eos | stop | length | ctx | cancel)
+                                               reason (eos | stop | length | ctx | cancel),
+                                               spec_drafted, spec_accepted (speculative decoding, spec/SPEC_46)
     cancel {target}                         -> {}   (stops / drops request `target` of this connection)
     chat_template {model | path, messages, add_generation_prompt?, kwargs?}   (path: any dir with tokenizer files)
                                             -> token_ids, text   (reference rendering by transformers, for
@@ -49,7 +52,8 @@ Ops (arguments -> result of "done"):
     import_gguf {file, hf, name?}           -> name, path
     compress {source, policy?, budget_bytes?, name?}   progress per tensor (balanced without budget: auto)
                                             -> name, path, size, ratio, seconds
-    bench {token_ids, steps?}               -> prompt_tokens, steps, prefill_tps, decode_tps, decode_ms
+    bench {token_ids, steps?, at?}          -> prompt_tokens, steps, prefill_tps, decode_tps, decode_ms,
+                                               at [{pos, decode_tps, decode_ms}] (decode ending at each position)
     pull {repo}                             -> path; progress i / n = bytes done / total (interim, not cancellable)
     import {dir, repo?}                     -> name, arch, size, path   (register a local HF model directory)
     shutdown                                -> {}, then the daemon exits
@@ -367,7 +371,7 @@ class Server:
 
     # -------------------------------------------------------------- GPU ops (worker thread)
     def op_load(self, req, emit, cancel, conn):
-        from .engine import Engine
+        from .engine import Engine, GenParams
         m, plan = self._make_plan(req)
         if not plan.fits:
             raise ValueError(f"does not fit: {plan.message}")
@@ -382,7 +386,11 @@ class Server:
         if req.get("warmup", True):
             emit({"ev": "progress", "i": 0, "n": 0, "msg": "warming up (compiling kernels)"})
             ids = eng.tok.encode("warm up " * 20)
-            eng.prefill(ids, 0); eng.forward([ids[0]], len(ids)); eng.reset()
+            eng.prefill(ids, 0); eng.forward([ids[0]], len(ids))
+            eng.tokens = list(ids)
+            if eng.spec_ok(GenParams()):
+                eng._spec_costs()        # speculative decoding: forwards of 2..8 tokens timed (spec/SPEC_46 §3)
+            eng.reset()
         self.engine, self.model, self.plan = eng, m, plan
         return {"model": m.name, "path": str(m.path), "ctx": plan.ctx, "seconds": time.time() - t0,
                 "eos_token_ids": sorted(eng.eos), "plan": self._plan_dict(plan)}
@@ -412,9 +420,17 @@ class Server:
             torch.manual_seed(int(req["seed"]))
         st = GenStats()
         out = []
+        top = req.get("logprobs")
+        top = None if top is None or top is False else min(max(int(top), 0), 20)
+        lps: list = []
         for t in self.engine.generate_ids(ids, p, st, stop=cancel.is_set,
-                                          stop_ids={int(x) for x in req.get("stop_token_ids") or []}):
-            emit({"ev": "token", "t": t})
+                                          stop_ids={int(x) for x in req.get("stop_token_ids") or []},
+                                          speculative=bool(req.get("speculative", True)), logprobs=top, lps=lps):
+            if top is None:
+                emit({"ev": "token", "t": t})
+            else:
+                lp, tops = lps[-1]
+                emit({"ev": "token", "t": t, "lp": lp, "top": [[i, v] for i, v in tops]})
             out.append(t)
         if TRACE:   # LZLLM_SERVE_TRACE=1: what the front end sent and what came back, as text
             tok = self.engine.tok
@@ -422,13 +438,15 @@ class Server:
                   f"({st.reason})", file=sys.stderr, flush=True)
         return {"prompt_tokens": st.prompt_tokens, "cached_tokens": len(ids) - st.prompt_tokens,
                 "new_tokens": st.new_tokens, "prefill_s": st.prefill_s, "decode_s": st.decode_s,
-                "prefill_tps": st.prefill_tps, "decode_tps": st.decode_tps, "reason": st.reason}
+                "prefill_tps": st.prefill_tps, "decode_tps": st.decode_tps, "reason": st.reason,
+                "spec_drafted": st.spec_drafted, "spec_accepted": st.spec_accepted}
 
     def op_bench(self, req, emit, cancel, conn):
         from .engine import bench
         if self.engine is None:
             raise ValueError("no model loaded")
-        return bench(self.engine, [int(t) for t in req["token_ids"]], int(req.get("steps", 256)))
+        return bench(self.engine, [int(t) for t in req["token_ids"]], int(req.get("steps", 256)),
+                     [int(p) for p in req.get("at") or []])
 
     def _progress(self, emit, cancel):
         def cb(p):

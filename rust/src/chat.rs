@@ -187,6 +187,41 @@ impl Chat {
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tokenizer.decode(ids, true).map_err(|e| anyhow!("{e}"))
     }
+
+    /// One token as text, special tokens included (logprobs, spec/SPEC_47); may contain U+FFFD.
+    pub fn token_text(&self, id: u32) -> String {
+        self.tokenizer.decode(&[id], false).unwrap_or_default()
+    }
+
+    /// One token's bytes: its vocabulary spelling mapped back through the byte-level BPE alphabet (GPT-2's
+    /// bytes_to_unicode), `<0xHH>` byte-fallback pieces as that byte, otherwise the UTF-8 of token_text.
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let Some(piece) = self.tokenizer.id_to_token(id) else { return vec![] };
+        if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
+            if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
+                return vec![b];
+            }
+        }
+        let inv = byte_alphabet();
+        piece.chars().map(|c| inv.get(&c).copied()).collect::<Option<Vec<u8>>>()
+            .unwrap_or_else(|| self.token_text(id).into_bytes())
+    }
+}
+
+/// char -> byte of the byte-level BPE alphabet (GPT-2 bytes_to_unicode: printable bytes stand for themselves,
+/// the others are U+0100 + n in order).
+fn byte_alphabet() -> &'static std::collections::HashMap<char, u8> {
+    static M: std::sync::OnceLock<std::collections::HashMap<char, u8>> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        let mut n = 0u32;
+        for b in 0..=255u8 {
+            let printable = (33..=126).contains(&b) || (161..=172).contains(&b) || b >= 174;
+            let c = if printable { char::from(b) } else { n += 1; char::from_u32(255 + n).unwrap() };
+            m.insert(c, b);
+        }
+        m
+    })
 }
 
 /// Streaming detokenizer: re-decodes only a short window (prefix_offset..) per token and holds back text

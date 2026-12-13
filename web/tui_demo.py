@@ -455,7 +455,7 @@ def render_inline(comp: float, t_sec: float, policy: str, pal: dict) -> str:
             row.append(" " if m == 0 else f"{role_color[roles[idx]]}{chr(0x2800 + m)}{pal['reset']}")
         lines.append("".join(row))
     lines.append(f"  {pal['cyan']}{bar}{pal['reset']}  {pal['star']}{round(c*100):3d}%{pal['reset']}  {cur_gib:.2f} / 16.60 GiB  {pal['violet']}{ratio:.3f}×{pal['reset']}  {pal['star']}Δ=0.000000{pal['reset']}")
-    lines.append(f"{pal['dim']}Qwen--Qwen3-8B-{'capacity' if use_eh else 'speed'} │ ctx 8192 │ cuda:0 │ bit-exact BF16 │ {pal['cyan']}{'17.0' if use_eh else '57.9'} tok/s{pal['reset']}")
+    lines.append(f"{pal['dim']}Qwen--Qwen3-8B-{'capacity' if use_eh else 'speed'} │ ctx 8192 │ cuda:0 │ bit-exact BF16 │ {pal['cyan']}{'17.1' if use_eh else '61.7'} tok/s{pal['reset']}")
     return "\n".join(lines)
 
 

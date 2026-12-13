@@ -18,6 +18,8 @@ PLAIN = {"Qwen2ForCausalLM", "Qwen3ForCausalLM", "LlamaForCausalLM", "MistralFor
 VARIANTS = {"GraniteForCausalLM", "SmolLM3ForCausalLM", "Olmo2ForCausalLM",
             "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration"}     # Gemma 3: text model only
 MOE = {"Qwen3MoeForCausalLM", "MixtralForCausalLM", "GptOssForCausalLM", "Glm4MoeForCausalLM"}        # attention as Qwen3 / Llama, routed experts (lzllm.moe)
+# forward_fused with the routed experts as the MLP (GLM: partial RoPE in qkv_rope); gpt-oss: forward_gptoss_fused
+FUSED_MOE = {"Qwen3MoeForCausalLM", "MixtralForCausalLM", "Glm4MoeForCausalLM", "GptOssForCausalLM"}
 SUPPORTED = PLAIN | VARIANTS | MOE
 
 
@@ -346,13 +348,28 @@ def rope_at(rope: "Rope", x: torch.Tensor, pos_t: torch.Tensor) -> torch.Tensor:
     return x * cos + rot * sin
 
 
+def fusable(cfg: Config) -> bool:
+    """Layers of this architecture have a fused path (Layer.fused; the engines merge q|k|v for it)."""
+    if not (cfg.plain or cfg.gemma3 or cfg.arch in FUSED_MOE):
+        return False
+    if cfg.rot_dim:
+        from .kernels.ops import rope_fusable
+        return rope_fusable(cfg.head_dim, cfg.rot_dim)
+    return True
+
+
 class Layer:
     def __init__(self, cfg: Config, w: dict[str, QLinear | torch.Tensor], fused: bool = False, index: int = 0):
         self.cfg = cfg
-        self.fused = fused and cfg.plain  # Triton norm/rope/silu kernels (q|k|v and gate|up merged where the formats allow)
+        # Triton norm/rope/silu kernels (q|k|v and gate|up merged where the formats allow); Gemma 3 has its own
+        # fused path (forward_gemma3_fused, spec/SPEC_41_fast_launch.md §5)
+        self.fused = fused and fusable(cfg)
         self.rope = cfg.rope_layers is None or cfg.rope_layers[index]
         self.window = cfg.windows[index] if cfg.windows else None
         self.w = w          # q k v o gate up down : QLinear; in_norm post_norm [q_norm k_norm] : tensors
+        if self.fused and cfg.gemma3:   # gemma_norm's fp32 weights 1 + w, computed once
+            self.g1 = {k: 1.0 + w[k].float() for k in ("in_norm", "post_norm", "pre_ff_norm", "post_ff_norm",
+                                                         "q_norm", "k_norm")}
 
     def tensors(self):
         return self.w
@@ -363,6 +380,10 @@ class Layer:
         c = self.cfg
         w = w or self.w
         if self.fused:
+            if c.gemma3:
+                return self.forward_gemma3_fused(x, pos0, kv, rope, w)
+            if c.gptoss:
+                return self.forward_gptoss_fused(x, pos0, kv, rope, w)
             return self.forward_fused(x, pos0, kv, rope, w)
         if c.gemma3:
             return self.forward_gemma3(x, pos0, kv, rope, w)
@@ -449,6 +470,42 @@ class Layer:
         m = w["down"](F.gelu(w["gate"](h), approximate="tanh") * w["up"](h))
         return x + gemma_norm(m, w["post_ff_norm"], c.eps)
 
+    def forward_gemma3_fused(self, x, pos0, kv, rope, w):
+        """forward_gemma3 with fused kernels: ~12 launches per layer instead of ~90 (same rounding steps; fp32
+        reduction order and the GELU's tanh may differ in the last bit)."""
+        from .kernels import ops
+        c, g = self.cfg, self.g1
+        T = x.shape[0]
+        kc, vc = kv
+        h = ops.rmsnorm(x, g["in_norm"], c.eps, f32w=True)
+        qkv = w["qkv"](h) if "qkv" in w else torch.cat([w["q"](h), w["k"](h), w["v"](h)], -1)
+        local = self.window is not None
+        cos, sin = (rope.cos_l, rope.sin_l) if local else (rope.cos, rope.sin)
+        q = ops.qkv_rope(qkv, c, g["q_norm"], g["k_norm"], cos, sin, pos0, kc, vc, f32w=True)
+        L = pos0 + T
+        kk, vv = kc[None, :, :L], vc[None, :, :L]
+        W = self.window
+        if ops.decode_attention_ok(c.heads, c.kv_heads, T):        # spec/SPEC_44_decode_attention.md
+            o = ops.decode_attention(q, kc, vc, pos0, c.attn_scale, W)
+        else:
+            if (T == 1 or pos0 == 0) and (W is None or L < W):
+                o = F.scaled_dot_product_attention(q[None], kk, vv, is_causal=T > 1, enable_gqa=True, scale=c.attn_scale)
+            else:
+                j0 = 0
+                if T == 1 and W is not None:
+                    j0 = L - W
+                    kk, vv = kk[:, :, j0:], vv[:, :, j0:]
+                i = torch.arange(T, device=x.device)[:, None] + pos0
+                j = torch.arange(j0, L, device=x.device)[None, :]
+                m = (j <= i) & (j > i - W) if W is not None else j <= i
+                rep = c.heads // c.kv_heads
+                o = F.scaled_dot_product_attention(q[None], kk.repeat_interleave(rep, 1), vv.repeat_interleave(rep, 1),
+                                                   attn_mask=m, scale=c.attn_scale)
+            o = o[0].transpose(0, 1).reshape(T, c.heads * c.head_dim)
+        x, h = ops.sandwich(w["o"](o), x, g["post_norm"], c.eps, g["pre_ff_norm"])
+        gu = w["gateup"](h) if "gateup" in w else torch.cat([w["gate"](h), w["up"](h)], -1)
+        return ops.sandwich(w["down"](ops.gelu_mul(gu)), x, g["post_ff_norm"], c.eps)
+
     def forward_gptoss(self, x, pos0, kv, rope, w):
         """gpt-oss: HF's eager attention with sinks (the only attention HF has for it: QK^T * scale + mask, the
         per-head sink logit appended, max subtracted, softmax in BF16, sink column dropped, times V)."""
@@ -462,6 +519,14 @@ class Layer:
         kc, vc = kv
         kc[:, pos0: pos0 + T] = k
         vc[:, pos0: pos0 + T] = v
+        x = x + w["o"](self.attn_gptoss(q, kc, vc, pos0, w))
+        h = rms_norm_f32w(x, w["post_norm"], c.eps)
+        return x + self.mlp(h, w)
+
+    def attn_gptoss(self, q, kc, vc, pos0: int, w: dict) -> torch.Tensor:
+        """q [H, T, hd], k / v of this step already in the caches -> o [T, H * hd] (eager, with sinks)."""
+        c = self.cfg
+        T = q.shape[1]
         L = pos0 + T
         W = self.window
         j0 = max(0, pos0 - W + 1) if W is not None else 0      # keys no query of this step can see are skipped
@@ -470,16 +535,35 @@ class Layer:
         vv = vc[:, j0:L].repeat_interleave(rep, 0)
         a = torch.matmul(q, kk.transpose(1, 2)) * (c.attn_scale or c.head_dim ** -0.5)     # [H, T, L - j0]
         if T > 1 or W is not None:
-            i = torch.arange(T, device=x.device)[:, None] + pos0
-            j = torch.arange(j0, L, device=x.device)[None, :]
+            i = torch.arange(T, device=q.device)[:, None] + pos0
+            j = torch.arange(j0, L, device=q.device)[None, :]
             m = (j <= i) & (j > i - W) if W is not None else j <= i
             a = a + torch.zeros(m.shape, dtype=a.dtype, device=a.device).masked_fill(~m, torch.finfo(a.dtype).min)
         a = torch.cat([a, w["sinks"].reshape(-1, 1, 1).expand(-1, T, 1).to(a.dtype)], -1)
         a = a - a.max(-1, keepdim=True).values
         p = F.softmax(a, dim=-1, dtype=a.dtype)[..., :-1]
-        o = torch.matmul(p, vv).transpose(0, 1).reshape(T, c.heads * c.head_dim)
-        x = x + w["o"](o)
-        h = rms_norm_f32w(x, w["post_norm"], c.eps)
+        return torch.matmul(p, vv).transpose(0, 1).reshape(T, c.heads * c.head_dim)
+
+    def forward_gptoss_fused(self, x, pos0, kv, rope, w):
+        """forward_gptoss with fused kernels: merged q|k|v (+ bias), RoPE and the cache write in one kernel, the
+        decode attention with sinks in one kernel (ops.sink_attention; a prompt keeps the eager attention), the
+        residual add with the next norm. Same rounding steps; fp32 sum orders differ."""
+        from .kernels import ops
+        c = self.cfg
+        T = x.shape[0]
+        kc, vc = kv
+        h = ops.rmsnorm(x, w["in_norm"], c.eps, f32w=True)
+        qkv = w["qkv"](h) if "qkv" in w else torch.cat([w["q"](h), w["k"](h), w["v"](h)], -1)
+        q = ops.qkv_rope(qkv, c, None, None, rope.cos, rope.sin, pos0, kc, vc)
+        if ops.decode_attention_ok(c.heads, c.kv_heads, T):        # softmax in fp32 (spec/SPEC_44 §2.3)
+            o = ops.decode_attention(q, kc, vc, pos0, c.attn_scale or c.head_dim ** -0.5, self.window, w["sinks"])
+        elif T == 1:
+            L = pos0 + 1
+            j0 = max(0, pos0 - self.window + 1) if self.window is not None else 0
+            o = ops.sink_attention(q, kc, vc, w["sinks"], j0, L, c.attn_scale or c.head_dim ** -0.5)
+        else:
+            o = self.attn_gptoss(q, kc, vc, pos0, w)
+        h, x = ops.rmsnorm(w["o"](o), w["post_norm"], c.eps, residual=x, f32w=True)
         return x + self.mlp(h, w)
 
     def forward_fused(self, x, pos0, kv, rope, w):
@@ -492,18 +576,26 @@ class Layer:
         qkv = w["qkv"](h) if "qkv" in w else torch.cat([w["q"](h), w["k"](h), w["v"](h)], -1)
         q = ops.qkv_rope(qkv, c, w.get("q_norm"), w.get("k_norm"), rope.cos, rope.sin, pos0, kc, vc)
         L = pos0 + T
-        if T == 1:
-            o = F.scaled_dot_product_attention(q[None], kc[None, :, :L], vc[None, :, :L], enable_gqa=True)
-        elif pos0 == 0:
-            o = F.scaled_dot_product_attention(q[None], kc[None, :, :L], vc[None, :, :L], is_causal=True, enable_gqa=True)
+        if ops.decode_attention_ok(c.heads, c.kv_heads, T):        # spec/SPEC_44_decode_attention.md
+            o = ops.decode_attention(q, kc, vc, pos0, c.attn_scale)
         else:
-            i = torch.arange(T, device=x.device)[:, None] + pos0
-            j = torch.arange(L, device=x.device)[None, :]
-            o = F.scaled_dot_product_attention(q[None], kc[None, :, :L], vc[None, :, :L], attn_mask=j <= i, enable_gqa=True)
-        o = o[0].transpose(0, 1).reshape(T, c.heads * c.head_dim)
+            if T == 1:
+                o = F.scaled_dot_product_attention(q[None], kc[None, :, :L], vc[None, :, :L], enable_gqa=True)
+            elif pos0 == 0:
+                o = F.scaled_dot_product_attention(q[None], kc[None, :, :L], vc[None, :, :L], is_causal=True, enable_gqa=True)
+            else:
+                i = torch.arange(T, device=x.device)[:, None] + pos0
+                j = torch.arange(L, device=x.device)[None, :]
+                o = F.scaled_dot_product_attention(q[None], kc[None, :, :L], vc[None, :, :L], attn_mask=j <= i, enable_gqa=True)
+            o = o[0].transpose(0, 1).reshape(T, c.heads * c.head_dim)
         h, x = ops.rmsnorm(w["o"](o), w["post_norm"], c.eps, residual=x)
+        return x + self.mlp_fused(h, w)
+
+    def mlp_fused(self, h: torch.Tensor, w: dict) -> torch.Tensor:
+        """MLP of forward_fused (moe.LayerMoE: the routed experts)."""
+        from .kernels import ops
         gu = w["gateup"](h) if "gateup" in w else torch.cat([w["gate"](h), w["up"](h)], -1)
-        return x + w["down"](ops.silu_mul(gu))
+        return w["down"](ops.silu_mul(gu))
 
     def forward_decode(self, x: torch.Tensor, pos_t: torch.Tensor, mask: torch.Tensor, Lb: int,
                        kv: tuple[torch.Tensor, torch.Tensor], rope: Rope) -> torch.Tensor:

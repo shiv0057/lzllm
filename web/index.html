@@ -76,7 +76,7 @@
           </div>
           <div class="hero-meta">
             <span data-i18n-html="hero_meta_err">精度誤差 <strong>Δ = 0.000000（ビット完全一致）</strong></span>
-            <span data-i18n-html="hero_meta_dec">デコード <strong>最大 2.05×（オフロード時 2.65×）</strong></span>
+            <span data-i18n-html="hero_meta_dec">デコード <strong>最大 2.18×（オフロード時 2.65×）</strong></span>
             <span data-i18n-html="hero_meta_gpu">GPU <strong>AMD ROCm &amp; NVIDIA CUDA</strong></span>
           </div>
         </div>
@@ -179,12 +179,12 @@
           <div class="tl-item">
             <div class="tl-head">
               <span class="tl-label accent" data-i18n="why_lz_label">ZN4-RS（14.2 GiB）</span>
-              <span class="tl-ms" data-i18n-html="why_lz_ms"><strong>約 19 ms / tok（最大 2.05×）</strong></span>
+              <span class="tl-ms" data-i18n-html="why_lz_ms"><strong>約 16 ms / tok（最大 2.18×）</strong></span>
             </div>
             <div class="tl-track">
               <div class="tl-mem lz" data-i18n="why_lz_mem">圧縮データ読込（-23% + タイル最適化）</div>
               <div class="tl-comp lz" data-i18n="why_lz_comp">オンザフライ伸長 + 融合 GEMV（空きコアで隠蔽）</div>
-              <div class="tl-saved" data-i18n="why_lz_saved">待ち時間短縮 → 最大 2.05× 高速化</div>
+              <div class="tl-saved" data-i18n="why_lz_saved">待ち時間短縮 → 最大 2.18× 高速化</div>
             </div>
           </div>
         </div>
@@ -276,7 +276,7 @@
             <span class="card-badge mauve">RUST INLINE TUI</span>
             <h3 data-i18n="usage_tui_rust_h3">起動ロゴ＆ライブ GPU 負荷表示付きインライン TUI</h3>
             <p data-i18n-html="usage_tui_rust_p">
-              会話ログを端末本来のスクロールバックへ出力し、下部の数行だけを再描画する Rust 製インライン TUI。起動時の 3×3 ドットロゴとリアルタイム GPU 使用率／VRAM 表示を搭載し、<code>/export</code>・<code>/rm</code>・<code>/tune</code> まで同じ画面で行えます。
+              まっさらな画面で始まり、終了するとシェルの画面を元に戻す Rust 製 TUI（下部の数行だけを再描画）。起動時の 3×3 ドットロゴとリアルタイム GPU 使用率／VRAM 表示を搭載し、<code>/export</code>・<code>/rm</code>・<code>/tune</code> まで同じ画面で行えます。
             </p>
           </div>
           <div class="card">
@@ -392,11 +392,11 @@
                 </tr>
                 <tr>
                   <td><code>lzllm api --model &lt;model&gt; [--port 8000] [--api-key KEY]</code></td>
-                  <td data-i18n-html="usage_cli_api">OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム対応）。<code>openai</code> SDK や Open WebUI から利用可能</td>
+                  <td data-i18n-html="usage_cli_api">OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム対応、<code>logprobs</code> 対応）。<code>openai</code> SDK や Open WebUI から利用可能</td>
                 </tr>
                 <tr>
-                  <td><code>lzllm bench &lt;model&gt; [--gpus 0] [--ctx 4096]</code></td>
-                  <td data-i18n="usage_cli_2">Prefill / Decode（256 トークン連続）の実測ベンチマーク</td>
+                  <td><code>lzllm bench &lt;model&gt; [--gpus 0] [--ctx 4096] [--at 8192,32768]</code></td>
+                  <td data-i18n-html="usage_cli_2">Prefill / Decode（256 トークン連続）の実測ベンチマーク。<code>--at</code> で文脈のその位置での Decode も</td>
                 </tr>
                 <tr>
                   <td><code>lzllm selftest [--gpus 0,1]</code> / <code>lzllm tune [--kernels] [--gpus 0] [--keys ...]</code></td>
@@ -456,8 +456,8 @@
                 <td class="num comp-val">14.2</td>
                 <td class="num"><span class="delta-badge fit">1.17×</span></td>
                 <td class="num raw-val group-sep">28.3</td>
-                <td class="num speed-val">57.9</td>
-                <td class="num"><span class="delta-badge up">2.05×</span></td>
+                <td class="num speed-val">61.7</td>
+                <td class="num"><span class="delta-badge up">2.18×</span></td>
               </tr>
               <tr>
                 <td><strong>Qwen3-8B</strong><span class="sub">ctx 4096</span></td>
@@ -466,9 +466,9 @@
                 <td class="num raw-val group-sep">16.6</td>
                 <td class="num comp-val">14.2</td>
                 <td class="num"><span class="delta-badge fit">1.17×</span></td>
-                <td class="num raw-val group-sep">28.9</td>
-                <td class="num speed-val">48.6</td>
-                <td class="num"><span class="delta-badge up">1.68×</span></td>
+                <td class="num raw-val group-sep">29.0</td>
+                <td class="num speed-val">49.1</td>
+                <td class="num"><span class="delta-badge up">1.69×</span></td>
               </tr>
               <tr>
                 <td><strong>Qwen3-4B</strong><span class="sub" data-i18n="bench_sub_off1024">ctx 1024 · オフロード</span></td>
@@ -515,7 +515,7 @@
                 <td class="num comp-val">—</td>
                 <td class="num"><span class="delta-badge fit">1.27×</span></td>
                 <td class="num raw-val group-sep">—</td>
-                <td class="num speed-val">62.4</td>
+                <td class="num speed-val">77.6</td>
                 <td class="num raw-val">—</td>
               </tr>
               <tr>
@@ -526,7 +526,18 @@
                 <td class="num comp-val">—</td>
                 <td class="num"><span class="delta-badge fit">1.25×</span></td>
                 <td class="num raw-val group-sep">—</td>
-                <td class="num speed-val">29.4</td>
+                <td class="num speed-val">66.1</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
+                <td><strong>gpt-oss-20b</strong><span class="sub">24 layers · MoE · MXFP4 experts</span></td>
+                <td>AMD R9700</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">13.3</td>
+                <td class="num raw-val">—</td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">71.1</td>
                 <td class="num raw-val">—</td>
               </tr>
               <tr>
@@ -594,6 +605,92 @@
                 <td class="num raw-val group-sep">—</td>
                 <td class="num speed-val">14.9</td>
                 <td class="num raw-val">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Speculative decoding (n-gram drafts, spec/SPEC_46) -->
+        <h3 class="bench-subhead">
+          <span data-i18n="bench_sub_spec">先読み（n-gram の下書き）</span>
+          <span class="sub-note" data-i18n="bench_sub_spec_note">生成 384 トークン · 温度 0 · LZLLM_SPEC=0 で無効</span>
+        </h3>
+        <div class="table-wrap bench-table-wrap">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th data-i18n="bench_th_model2">モデル</th>
+                <th>GPU</th>
+                <th data-i18n="bench_th_task">作業</th>
+                <th class="num group-sep" data-i18n="bench_th_spec_off">先読みなし (Tok/s)</th>
+                <th class="num" data-i18n="bench_th_spec_on">先読みあり (Tok/s)</th>
+                <th class="num" data-i18n="bench_th_ratio">倍率</th>
+                <th class="num" data-i18n="bench_th_accept">受理率</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>RX 7900 XTX</td>
+                <td data-i18n="bench_task_code">コードの書き換え</td>
+                <td class="num raw-val group-sep">60.1</td>
+                <td class="num speed-val">215.8</td>
+                <td class="num"><span class="delta-badge up">3.59×</span></td>
+                <td class="num">87%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>RX 7900 XTX</td>
+                <td data-i18n="bench_task_summary">引用つき要約</td>
+                <td class="num raw-val group-sep">60.7</td>
+                <td class="num speed-val">76.0</td>
+                <td class="num"><span class="delta-badge up">1.25×</span></td>
+                <td class="num">31%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>RX 7900 XTX</td>
+                <td data-i18n="bench_task_story">自由な物語</td>
+                <td class="num raw-val group-sep">61.6</td>
+                <td class="num speed-val">60.1</td>
+                <td class="num"><span class="delta-badge fit">0.97×</span></td>
+                <td class="num">3%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>R9700</td>
+                <td data-i18n="bench_task_code">コードの書き換え</td>
+                <td class="num raw-val group-sep">48.1</td>
+                <td class="num speed-val">235.2</td>
+                <td class="num"><span class="delta-badge up">4.89×</span></td>
+                <td class="num">85%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>R9700</td>
+                <td data-i18n="bench_task_summary">引用つき要約</td>
+                <td class="num raw-val group-sep">48.5</td>
+                <td class="num speed-val">68.2</td>
+                <td class="num"><span class="delta-badge up">1.41×</span></td>
+                <td class="num">28%</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3-8B</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>R9700</td>
+                <td data-i18n="bench_task_story">自由な物語</td>
+                <td class="num raw-val group-sep">49.3</td>
+                <td class="num speed-val">50.8</td>
+                <td class="num"><span class="delta-badge fit">1.03×</span></td>
+                <td class="num">6%</td>
+              </tr>
+              <tr>
+                <td><strong>gpt-oss-20b</strong><span class="sub"><code>ZN4-RS</code></span></td>
+                <td>R9700</td>
+                <td data-i18n="bench_task_summary">引用つき要約</td>
+                <td class="num raw-val group-sep">69.9</td>
+                <td class="num speed-val">90.4</td>
+                <td class="num"><span class="delta-badge up">1.29×</span></td>
+                <td class="num">80%</td>
               </tr>
             </tbody>
           </table>
@@ -681,12 +778,12 @@
           <div class="bench-card">
             <div class="bench-head">
               <h3>AMD RX 7900 XTX · Qwen3-8B (ctx 4096)</h3>
-              <span class="bench-pill" data-i18n="bench_pill_205">2.05× 高速化</span>
+              <span class="bench-pill" data-i18n="bench_pill_218">2.18× 高速化</span>
             </div>
             <div class="bar-row">
               <div class="bar-meta">
                 <span>ZN4-RS (14.2 GiB)</span>
-                <strong>57.9 Tok/s</strong>
+                <strong>61.7 Tok/s</strong>
               </div>
               <div class="bar-track"><div class="bar-fill speed" style="width: 100%;"></div></div>
             </div>
@@ -695,14 +792,14 @@
                 <span data-i18n="bench_raw_bf16_166">非圧縮 BF16（16.6 GiB）</span>
                 <strong>28.3 Tok/s</strong>
               </div>
-              <div class="bar-track"><div class="bar-fill base" style="width: 49%;"></div></div>
+              <div class="bar-track"><div class="bar-fill base" style="width: 46%;"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-meta">
                 <span>EH v2 (13.1 GiB)</span>
-                <strong>17.0 Tok/s</strong>
+                <strong>17.1 Tok/s</strong>
               </div>
-              <div class="bar-track"><div class="bar-fill cap" style="width: 29%;"></div></div>
+              <div class="bar-track"><div class="bar-fill cap" style="width: 28%;"></div></div>
             </div>
           </div>
 
@@ -710,19 +807,19 @@
           <div class="bench-card">
             <div class="bench-head">
               <h3>AMD R9700 · Qwen3-8B (ctx 4096)</h3>
-              <span class="bench-pill" data-i18n="bench_pill_168">1.68× 高速化</span>
+              <span class="bench-pill" data-i18n="bench_pill_169">1.69× 高速化</span>
             </div>
             <div class="bar-row">
               <div class="bar-meta">
                 <span>ZN4-RS (14.2 GiB)</span>
-                <strong>48.6 Tok/s</strong>
+                <strong>49.1 Tok/s</strong>
               </div>
               <div class="bar-track"><div class="bar-fill speed" style="width: 100%;"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-meta">
                 <span data-i18n="bench_raw_bf16_166">非圧縮 BF16（16.6 GiB）</span>
-                <strong>28.9 Tok/s</strong>
+                <strong>29.0 Tok/s</strong>
               </div>
               <div class="bar-track"><div class="bar-fill base" style="width: 59%;"></div></div>
             </div>
@@ -731,7 +828,7 @@
                 <span>EH v2 (13.1 GiB)</span>
                 <strong>16.8 Tok/s</strong>
               </div>
-              <div class="bar-track"><div class="bar-fill cap" style="width: 35%;"></div></div>
+              <div class="bar-track"><div class="bar-fill cap" style="width: 34%;"></div></div>
             </div>
           </div>
 

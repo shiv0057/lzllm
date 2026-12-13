@@ -21,7 +21,7 @@ use anyhow::{anyhow, bail, Result};
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
                        KeyModifiers};
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Margin, Position};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -1257,6 +1257,23 @@ fn flush_out(term: &mut Term, app: &mut App) -> Result<()> {
     Ok(())
 }
 
+/// The TUI runs on the terminal's alternate screen: it starts on a clean screen and leaving it brings back the
+/// shell's screen as it was (LZLLM_TUI_ALTSCREEN=0: draw inline below the shell's output, transcript kept in the
+/// scrollback, as before).
+fn alt_screen() -> bool {
+    std::env::var("LZLLM_TUI_ALTSCREEN").map_or(true, |v| v != "0")
+}
+
+/// Undo the terminal setup (also from the panic hook, so a crash does not leave the shell in raw mode / on the
+/// alternate screen).
+fn restore_terminal(alt: bool) {
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    if alt {
+        let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+    }
+    let _ = disable_raw_mode();
+}
+
 pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
     let (tx, rx): (Sender<Ev>, Receiver<Ev>) = channel();
     let mut app = App::new(tx.clone());
@@ -1271,18 +1288,29 @@ pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
             let _ = tx.send(Ev::EngineReady(Engine::open_logged(socket.as_deref(), Some(&log))));
         });
     }
+    let alt = alt_screen();
     enable_raw_mode()?;
-    to_bottom();
-    let mut term = match execute!(std::io::stdout(), EnableBracketedPaste).map_err(anyhow::Error::from).and_then(|_| {
+    let setup = (|| -> Result<Term> {
+        if alt {
+            use crossterm::{cursor::MoveTo, terminal::{Clear, ClearType}};
+            execute!(std::io::stdout(), EnterAlternateScreen, Clear(ClearType::All), MoveTo(0, 0))?;
+        }
+        to_bottom();
+        execute!(std::io::stdout(), EnableBracketedPaste)?;
         new_term(app.view_rows())
-    }) {
+    })();
+    let mut term = match setup {
         Ok(t) => t,
         Err(e) => {
-            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-            let _ = disable_raw_mode();
+            restore_terminal(alt);
             return Err(e.context("terminal setup (lzllm needs an interactive terminal; use `lzllm run` for pipes)"));
         }
     };
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal(alt);
+        prev_hook(info);
+    }));
     let mut rows = app.view_rows();
     let res = (|| -> Result<()> {
         for l in logo_lines(&store::home().display().to_string(), app.source_names.len(), app.model_names.len()) {
@@ -1359,15 +1387,18 @@ pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
         }
         Ok(())
     })();
-    // leave the transcript in the scrollback; wipe only our rows and put the shell prompt there
-    let _ = term.draw(|f| {
-        let a = f.area();
-        ratatui::widgets::Clear.render(a, f.buffer_mut());
-    });
-    let vp = term.get_frame().area();
-    let _ = term.set_cursor_position(Position::new(0, vp.y));
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-    let _ = disable_raw_mode();
+    if !alt {
+        // inline: leave the transcript in the scrollback; wipe only our rows and put the shell prompt there
+        let _ = term.draw(|f| {
+            let a = f.area();
+            ratatui::widgets::Clear.render(a, f.buffer_mut());
+        });
+        let vp = term.get_frame().area();
+        let _ = term.set_cursor_position(Position::new(0, vp.y));
+    }
+    let _ = term.show_cursor();
+    restore_terminal(alt);  // alternate screen: the shell's screen comes back as it was
+    let _ = std::panic::take_hook();
     let clean = res.is_ok() && app.engine_err.is_none();
     drop(app); // drops the engine: a private daemon exits with us
     if clean {

@@ -40,6 +40,8 @@ lzllm の目的は、BF16 の重みを可逆圧縮（ZN4-RS / EH v2）したま�
 | 第 2 段階 | 1 ホスト退避 → 2 圧縮率・速度 → 3 → 4 | 1 項目 数日〜2 週 |
 | 第 3 段階 | 5 MTP → 6 → 7 | 1 項目 数週 |
 
+モデルによらないランタイムの土台（長い文脈の attention、M = 2〜16 の GEMV、先読みの土台、複数の系列のまとめ処理、API の機能、計測）は SPEC_42_runtime_review.md で扱う。5 の MTP は、そこの先読みの土台の上に作る。
+
 ## 4. 各項目の共通の手順と基準
 
 1. 個別の仕様を書く（目的と範囲、形式、不変条件、検証）。
@@ -59,3 +61,4 @@ lzllm の目的は、BF16 の重みを可逆圧縮（ZN4-RS / EH v2）したま�
 | GLM-4-MoE（HF・GGUF） | HF 形式は小さいモデルで HF と bit 一致。GLM-4.5-Air は BF16 で約 206 GiB のため、このマシンでは GGUF（付属機能）の Q2_K でのみ実モデルを確認 | SPEC_39_glm4_moe.md |
 | gpt-oss | 20B 完了（小さいモデルで HF と bit 一致、実モデルで応答と bench を確認）。120B は未確認 | SPEC_38_gpt_oss.md |
 | 1 圧縮した expert のホスト退避 | 完了（スロット形式の grouped GEMV、ゼロコピー / 一括コピーを GPU ごとに自動選択、ピン留めの確保を過不足なしに。Qwen4-35B-A3B の 8 層退避で decode 12 Tok/s ≈ 全部 VRAM） | SPEC_40_host_expert_offload.md |
+| 2 圧縮したままの計算の速度: decode の CPU 負荷 | 完了（Triton の起動キャッシュ、融合経路を Gemma 3・Qwen3-MoE / Mixtral・GLM-4-MoE・gpt-oss に。decode: Qwen3-0.6B 64 → 88、Qwen3-8B `ZN4-RS` 57.9 → 61.7（RX 7900 XTX）、gpt-oss-20b 36 → 80、Gemma-3-1B 27 → 61 Tok/s。この後は起動の回数そのものを減らす、SPEC_41 §5） | SPEC_41_fast_launch.md |

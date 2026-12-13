@@ -309,6 +309,10 @@ class Layer35:
         kc[:, pos0: pos0 + T] = k
         vc[:, pos0: pos0 + T] = v
         L = pos0 + T
+        from .engine import FUSED_OPS
+        if FUSED_OPS and ops.decode_attention_ok(c.heads, c.kv_heads, T):     # spec/SPEC_44_decode_attention.md
+            o = ops.decode_attention(q.contiguous(), kc, vc, pos0)
+            return w["o"](o * torch.sigmoid(gate))
         if T == 1:
             o = F.scaled_dot_product_attention(q[None], kc[None, :, :L], vc[None, :, :L], enable_gqa=True)
         elif pos0 == 0:
@@ -423,6 +427,15 @@ def routed_experts(self, h, top_v, top_i, inter: int, hidden: int):
         gu = mod.grouped_gemv(h, gu_st, ids, 2 * inter, hidden)             # [k, 2I]
         y = mod.grouped_gemv(ops.silu_mul(gu), dn_st, ids, hidden, inter)   # [k, H]
         out = ops.weighted_seq_sum(y, top_v[0, perm])
+    elif self.stacked is not None and T <= GROUPED_MAX_T and _fused_max_m() != 0:
+        # a few tokens (speculative verification, short prompts): every token's k experts through the grouped
+        # GEMV with its own input row: each token gets what the T == 1 branch above gives it
+        ids, perm = torch.sort(top_i, dim=1)
+        k, flat = top_i.shape[1], ids.reshape(-1)
+        mod, gu_st, dn_st = self.stacked
+        gu = mod.grouped_gemv(h.repeat_interleave(k, 0), gu_st, flat, 2 * inter, hidden)
+        y = mod.grouped_gemv(ops.silu_mul(gu), dn_st, flat, hidden, inter)
+        out = ops.weighted_seq_sum(y, top_v.gather(1, perm).reshape(-1), rows=T)
     elif T == 1:
         order = sorted(zip(top_i[0].tolist(), range(top_i.shape[1])))
         for e, slot in order:
@@ -581,6 +594,14 @@ class _Files:
 
 
 GROUPED = os.environ.get("LZLLM_MOE_GROUPED", "1") != "0"     # 0: per-expert decode loop (A/B, debugging)
+# up to this many tokens the stacked experts run as T x k grouped GEMVs (speculative verification, SPEC_46);
+# 0: the per-expert loop for T > 1. Not on the HF parity path (LZLLM_FUSED_MAX_M=0).
+GROUPED_MAX_T = int(os.environ.get("LZLLM_MOE_GROUPED_MAX_T", "16"))
+
+
+def _fused_max_m() -> int:
+    from .qlinear import FUSED_MAX_M
+    return FUSED_MAX_M
 
 
 def _expert_view(fmt: str, st: dict, e: int, n: int, k: int, rowbase: bool | None) -> QLinear:
@@ -658,6 +679,7 @@ def _pin_into(qs: list[QLinear]) -> None:
 class Engine35(Engine):
     """Engine for Qwen3.5-MoE (same public interface: prefill / step / generate_ids / reset).
     Qwen4-MoE (qwen4.Engine4) overrides CFG / LAYER and the _extra / _new_state / _load_tail hooks."""
+    SPEC = False        # the linear-attention state does not roll back (speculative decoding: spec/SPEC_46 §1)
 
     CFG = Config35
     LAYER = Layer35
@@ -767,6 +789,9 @@ class Engine35(Engine):
     def reset(self) -> None:
         self.tokens = []
         self._reset_state()
+
+    def seek(self, pos: int) -> None:
+        self.state_len = pos        # bench only: the fixed-size state's contents do not affect speed
 
     @torch.inference_mode()
     def forward(self, ids: list[int], pos0: int) -> torch.Tensor:

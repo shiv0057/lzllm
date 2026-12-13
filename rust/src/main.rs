@@ -49,6 +49,15 @@ struct LoadOpts {
 }
 
 #[derive(Args, Clone)]
+struct BenchOpts {
+    #[command(flatten)]
+    load: LoadOpts,
+    /// also the decode of the 256 tokens ending at these context positions, e.g. --at 4096,32768
+    #[arg(long, value_delimiter = ',')]
+    at: Vec<u32>,
+}
+
+#[derive(Args, Clone)]
 struct TuiOpts {
     /// port of the OpenAI-compatible API started with the TUI
     #[arg(long, global = true, default_value_t = 8000)]
@@ -96,7 +105,7 @@ enum Cmd {
         template_vars: Vec<(String, Value)>,
     },
     /// prefill / decode speed
-    Bench(LoadOpts),
+    Bench(BenchOpts),
     /// download a model from the Hugging Face Hub (into $LZLLM_HOME/hf)
     Pull { repo: String },
     /// register a local HF model directory (fetches missing tokenizer files from --repo)
@@ -408,10 +417,14 @@ fn cmd_run(eng: &Engine, load_opts: &LoadOpts, prompt: Option<String>, params: V
     Ok(())
 }
 
-fn cmd_bench(eng: &Engine, o: &LoadOpts) -> Result<()> {
+fn cmd_bench(eng: &Engine, b: &BenchOpts) -> Result<()> {
+    let o = &b.load;
     let (max_prompt, steps) = (512usize, 256u32);
     if (o.ctx as usize) < max_prompt + steps as usize {
         bail!("bench needs --ctx >= {} (prompt up to {max_prompt} + {steps} decode steps); got {}", max_prompt + steps as usize, o.ctx);
+    }
+    if let Some(p) = b.at.iter().find(|&&p| p < steps || p > o.ctx) {
+        bail!("bench --at {p}: positions must be in [{steps}, --ctx {}]", o.ctx);
     }
     let m = store::model(&o.model)?;
     let chat = Chat::open(&m.path)?;
@@ -423,12 +436,18 @@ fn cmd_bench(eng: &Engine, o: &LoadOpts) -> Result<()> {
     load(eng, o)?;
     let mut ids = chat.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40))?;
     ids.truncate(max_prompt);
-    let r = eng.call("bench", json!({"token_ids": ids, "steps": steps}))?;
+    let r = eng.call("bench", json!({"token_ids": ids, "steps": steps, "at": b.at}))?;
     println!(
         "  prefill {} tok: {:.0} tok/s | decode: {:.1} tok/s ({:.1} ms/token)",
         r["prompt_tokens"], r["prefill_tps"].as_f64().unwrap_or(0.0), r["decode_tps"].as_f64().unwrap_or(0.0),
         r["decode_ms"].as_f64().unwrap_or(0.0)
     );
+    for a in r["at"].as_array().into_iter().flatten() {
+        println!(
+            "  decode @ {}: {:.1} tok/s ({:.1} ms/token)",
+            a["pos"], a["decode_tps"].as_f64().unwrap_or(0.0), a["decode_ms"].as_f64().unwrap_or(0.0)
+        );
+    }
     Ok(())
 }
 

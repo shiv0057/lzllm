@@ -24,7 +24,7 @@ for dev in range(torch.cuda.device_count()):
             if not mod.supported(tuple(w.shape)): continue
             q = QLinear(fmt, tuple(w.shape), mod.encode(w))
             assert torch.equal(q.dense().view(torch.int16), w.view(torch.int16)), (dev, name, fmt)
-            for m in (1, 2, 8, 33):
+            for m in (1, 2, 8, 16, 33):
                 x = torch.randn(m, w.shape[1], dtype=torch.bfloat16, device=d)
                 ref = x.float() @ w.float().t()
                 y, yb = q(x), torch.nn.functional.linear(x, w)

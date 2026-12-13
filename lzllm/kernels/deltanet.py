@@ -21,6 +21,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .launch import on as _on
+
 ENABLED = os.environ.get("LZLLM_DELTANET_TRITON", "1") != "0"
 
 
@@ -106,7 +108,7 @@ def step(c, w: dict, qkv: torch.Tensor, z: torch.Tensor, a: torch.Tensor, b: tor
     csn = torch.empty_like(cs)
     o = torch.empty(Hv, DV, dtype=torch.float32, device=dev)
     bv = min(DV, 32)
-    with torch.cuda.device(dev):
+    with _on(dev):
         _step_kernel[(Hv, DV // bv)](qkv, cs, w["conv"], csn, a, b, w["A_log"], w["dt_bias"], st[1], o,
                                      KD=c.lk_heads * DK, DK=DK, DV=DV, BV=bv, KC=c.conv_k,
                                      REP=Hv // c.lk_heads, num_warps=4)
@@ -115,3 +117,9 @@ def step(c, w: dict, qkv: torch.Tensor, z: torch.Tensor, a: torch.Tensor, b: tor
                             num_warps=2)
     st[0] = csn
     return y
+
+
+# cheap launches in the decode loop (launch.py, LZLLM_FAST_LAUNCH)
+from .launch import fast as _fast  # noqa: E402
+_step_kernel = _fast(_step_kernel)
+_norm_kernel = _fast(_norm_kernel)
