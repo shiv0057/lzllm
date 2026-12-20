@@ -152,9 +152,11 @@ _TRSM = torch.linalg.solve_triangular     # the original, also when a caller (te
 
 
 # rocBLAS trsm on gfx12 (R9700, ROCm 7.2) takes ~80 ms for the [32, 7, 64, 64] chunk systems of a 400-token
-# prefill (0.3 ms on gfx1100): there, a = I + N is inverted by doubling, (I - N)(I + N^2)(I + N^4)..(I + N^32)
-# (N strictly lower, N^64 = 0), and multiplied (1.3 ms; rel. diff 3e-7). Off with LZLLM_FUSED_OPS=0 (the HF
+# prefill (0.3 ms on gfx1100): there, a = I + N is inverted blockwise (forward substitution in 16 x 16 diagonal
+# blocks, then [[A^-1, 0], [-B^-1 C A^-1, B^-1]] merges) and multiplied. Off with LZLLM_FUSED_OPS=0 (the HF
 # parity path keeps HF's call) or LZLLM_DN_INV=0; LZLLM_DN_INV=1 uses it on every GPU. SPEC_37.
+# (Not the doubling product (I - N)(I + N^2)..(I + N^32): with similar keys and slow decay, N^p grows to ~1e17
+# while a^-1 stays O(1), and the fp32 cancellation left a relative error of 1e9 -> NaN in Qwen4 prefill.)
 _DN_INV = os.environ.get("LZLLM_DN_INV", "auto")
 _inv_arch: dict = {}
 
@@ -171,19 +173,39 @@ def _use_inverse(x: torch.Tensor) -> bool:
     return _inv_arch[i]
 
 
+_INV_BLOCK = 16
+
+
 def _unit_lower_inverse(a: torch.Tensor) -> torch.Tensor:
-    """(I + tril(a, -1))^-1 for a [..., c, c] (c a power of two), by doubling: as solve_triangular with
-    unitriangular=True, the diagonal and upper part of a are not read."""
+    """(I + tril(a, -1))^-1 for a [..., c, c] (c a power of two), as solve_triangular with unitriangular=True
+    (the diagonal and upper part of a are not read). Numerically a forward substitution: HF's row recurrence
+    inside 16 x 16 diagonal blocks (all blocks at once), then blocks merged pairwise, 16 -> 32 -> .. -> c, by
+    [[A, 0], [C, B]]^-1 = [[A^-1, 0], [-B^-1 C A^-1, B^-1]]. Its error stays at trsm's (spec/SPEC_37 §5)."""
     c = a.shape[-1]
-    eye = torch.eye(c, dtype=a.dtype, device=a.device)
-    q = -a.tril(-1)                   # -N
-    r = eye + q                       # I - N
-    p = 2
-    while p < c:
-        q = q @ q                     # (-N)^p
-        r = r + r @ q
-        p *= 2
-    return r
+    lead = a.shape[:-2]
+    n = a.tril(-1)
+    b0 = min(_INV_BLOCK, c)
+    nb = c // b0
+    # diagonal blocks [..., nb, b0, b0]: x = -N; row i += row i of x @ x[:i, :i] (HF's loop, rows below i unused)
+    idx = torch.arange(nb, device=a.device)
+    x = -n.unflatten(-2, (nb, b0)).unflatten(-1, (nb, b0))[..., idx, :, idx, :]       # [nb, ..., b0, b0]
+    x = x.movedim(0, -3).clone()
+    for i in range(1, b0):
+        x[..., i, :i] = x[..., i, :i] + (x[..., i, :, None] * x[..., :, :i]).sum(-2)
+    inv = x + torch.eye(b0, dtype=a.dtype, device=a.device)                           # [..., nb, b0, b0]
+    s = b0
+    while s < c:
+        m = inv.shape[-3] // 2
+        A, B = inv[..., 0::2, :, :], inv[..., 1::2, :, :]                               # [..., m, s, s]
+        blocks = n.unflatten(-2, (c // (2 * s), 2 * s)).unflatten(-1, (c // (2 * s), 2 * s))
+        j = torch.arange(m, device=a.device)
+        C = blocks[..., j, :, j, :].movedim(0, -3)[..., s:, :s]                         # [..., m, s, s]
+        low = -(B @ C @ A)
+        top = torch.cat([A, torch.zeros_like(A)], -1)
+        bot = torch.cat([low, B], -1)
+        inv = torch.cat([top, bot], -2)                                                 # [..., m, 2s, 2s]
+        s *= 2
+    return inv.reshape(*lead, c, c)
 
 
 def _solve_unit_lower(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -229,8 +251,12 @@ def delta_rule_chunk(q, k, v, g, beta, state, chunk: int = 64):
     ut = (k_beta @ k.transpose(-1, -2)) * pair
     intra = (q @ k.transpose(-1, -2)) * pair
     dk_beta = k_beta * cg.exp()[..., None]
-    new_v = _solve_unit_lower(ut, v_beta)
-    k_cum = _solve_unit_lower(ut, dk_beta)
+    if _use_inverse(ut) and chunk & (chunk - 1) == 0:     # gfx12: one inverse for both systems (SPEC_37)
+        inv = _unit_lower_inverse(ut)
+        new_v, k_cum = inv @ v_beta, inv @ dk_beta
+    else:
+        new_v = _solve_unit_lower(ut, v_beta)
+        k_cum = _solve_unit_lower(ut, dk_beta)
     S = state.to(new_v)
     out = torch.zeros_like(new_v)
     q = q * cg.exp()[..., None]

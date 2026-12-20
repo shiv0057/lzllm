@@ -116,7 +116,7 @@ The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so 
 | `LZLLM_NGRAM_REF` | `0` | Set to `1` when compressing Qwen4-MoE to reference the n-gram table (~41 GB) in the source checkpoint instead of copying it (the source must then be kept) |
 | `LZLLM_KQ_GROUPED` | `1` | Set to `0` to run GGUF k-quant MoE experts one by one in decode instead of one grouped GEMV |
 | `LZLLM_GGUF_ZEROCOPY` | `1` | Qwen3-MoE / GLM-4-MoE GGUF import: the manifest references the .gguf bytes (no copy, no extra disk); `0` writes re-laid-out `weights-*.safetensors` as before ([spec](spec/SPEC_39_glm4_moe.md)) |
-| `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 prefill: solve DeltaNet's triangular systems with a doubling inverse instead of trsm. `auto`: on gfx12 only (R9700, where rocBLAS trsm is slow), `0`: always trsm, `1`: on every GPU ([spec](spec/SPEC_37_deltanet_inverse.md)) |
+| `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 prefill: solve DeltaNet's triangular systems with a blocked inverse (forward substitution in 16 x 16 blocks, then block merges) instead of trsm. `auto`: on gfx12 only (R9700, where rocBLAS trsm is slow), `0`: always trsm, `1`: on every GPU ([spec](spec/SPEC_37_deltanet_inverse.md)) |
 | `LZLLM_SPEC` | `1` | Set to `0` to disable speculative decoding with n-gram drafts (`LZLLM_SPEC_K`: most drafted tokens per step, default `7`; [spec](spec/SPEC_46_speculative_decoding.md)) |
 | `LZLLM_BATCH` | `1` | Set to `0` to stop decoding concurrent requests in one batched forward (KV slots still keep each conversation's cache; [spec](spec/SPEC_48_batched_decode.md)) |
 | `LZLLM_KQ_MM` | `1` | Set to `0` to disable the fused GGUF k-quant prefill GEMM (GEMV for decode, dequantize + GEMM above `LZLLM_FUSED_MAX_M`) |

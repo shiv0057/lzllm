@@ -398,17 +398,22 @@ class Server:
         if not ready:
             return False
         eng = self.engine
-        try:
-            if len(ready) > 1 and eng.batch_ok():
+        if len(ready) > 1 and eng.batch_ok():
+            try:
                 rows = [g.seq.batch_input() for g in ready]
                 L = eng.forward_batch([r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows])
-                for b, g in enumerate(ready):
-                    g.seq.batch_output(L[b])
-            else:
-                for g in ready:             # one at a time (speculative decoding; or no batched decode)
-                    g.seq.advance()
-        except Exception as e:
-            for g in ready:
+            except Exception as e:      # the shared forward failed: every row of it
+                for g in ready:
+                    self._gen_fail(g, e)
+                    active.remove(g)
+                return True
+            steps = [(g, lambda g=g, b=b: g.seq.batch_output(L[b])) for b, g in enumerate(ready)]
+        else:                           # one at a time (speculative decoding; or no batched decode)
+            steps = [(g, g.seq.advance) for g in ready]
+        for g, step in steps:
+            try:
+                step()
+            except Exception as e:      # e.g. spec.NonFiniteLogits: only this request fails
                 self._gen_fail(g, e)
                 active.remove(g)
         return True

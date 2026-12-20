@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +38,8 @@ pub struct Engine {
     next: AtomicU64,
     pending: Pending,
     child: Option<Child>,
+    /// the daemon closed the connection (exited or crashed) before we dropped it
+    lost: Arc<AtomicBool>,
 }
 
 /// The Python interpreter that has the `lzllm` package (torch + Triton):
@@ -142,6 +144,8 @@ impl Engine {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let mut r = s.try_clone()?;
         let p2 = pending.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost2 = lost.clone();
         std::thread::spawn(move || {
             let res = (|| -> Result<()> {
                 while let Some(msg) = recv_frame(&mut r)? {
@@ -161,11 +165,17 @@ impl Engine {
                 Ok(()) => "engine closed the connection".to_string(),
                 Err(e) => format!("engine connection: {e}"),
             };
+            lost2.store(true, Ordering::SeqCst);
             for (_, tx) in p2.lock().unwrap().drain() {
                 let _ = tx.send(json!({"ev": "error", "error": why, "kind": "ConnectionClosed"}));
             }
         });
-        Ok(Engine { writer: Mutex::new(s), next: AtomicU64::new(1), pending, child })
+        Ok(Engine { writer: Mutex::new(s), next: AtomicU64::new(1), pending, child, lost })
+    }
+
+    /// The daemon went away (exit or crash) while we were connected.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
     /// Send a request; its events (progress / token / done / error) arrive on the receiver.

@@ -10,6 +10,7 @@ usage: python tests/test_spec.py [model] [gpu]   (default: Qwen2.5-0.5B-Instruct
     top two logits are nearly tied (the verification forward rounds differently); drafts are accepted on a
     prompt the answer copies; max_new_tokens / stop ids end both the same way
   * logprobs: one entry per token, the chosen token's raw log-probability, close between the two runs
+  * NaN / inf logits: sample() and verify() raise NonFiniteLogits instead of tripping multinomial's device assert
 """
 import sys
 from pathlib import Path
@@ -77,6 +78,32 @@ pol = spec.Policy({1: 1.0, 2: 1.05, 4: 1.1, 8: 1.2})
 for _ in range(20):
     pol.update(3, 7, 7)
 check(pol.choose(3, 7) == 7, "policy: long drafts when they are accepted", f"alpha {pol.alpha(3):.2f}")
+
+# NaN / inf logits: a clear per-request error, never torch.multinomial's device-side assert (on ROCm that aborts
+# the whole daemon at the next sync: the Qwen4 prefill NaN of spec/SPEC_37 §5 took the engine down that way)
+raised = []
+for bad in (float("nan"), float("inf")):
+    lb = torch.randn(1000, device=dev)
+    lb[5] = bad
+    for t, tk, tp in ((0, 0, 1.0), (0.7, 0, 1.0), (0.7, 40, 0.9)):
+        try:
+            Engine.sample(lb, GenParams(temperature=t, top_k=tk, top_p=tp))
+            raised.append(False)
+        except spec.NonFiniteLogits:
+            raised.append(True)
+    lv = torch.randn(3, 1000, device=dev)
+    lv[2, 9] = bad
+    for t in (0, 0.7):
+        try:
+            spec.verify(lv, [1, 2], t, 0, 1.0)
+            raised.append(False)
+        except spec.NonFiniteLogits:
+            raised.append(True)
+torch.cuda.synchronize(dev)
+lf = torch.randn(1000, device=dev)
+check(all(raised) and Engine.sample(lf, GenParams(temperature=0)) == int(lf.argmax())
+      and 0 <= Engine.sample(lf, GenParams(temperature=0.7)) < 1000,
+      "NaN / inf logits raise NonFiniteLogits (no device assert); finite ones sample as before", str(raised))
 
 # ---------------------------------------------------------------- engine
 cm = CompressedModel.open(Path.home() / ".lzllm/models" / MODEL)

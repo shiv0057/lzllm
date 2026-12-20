@@ -358,7 +358,8 @@ class Engine:
             return None
         lim = len(ids) - 1                  # the last prompt token always runs (its logits are needed)
         com = [self._common(self.slot_tokens(s), ids, lim) for s in range(self.nslots)]
-        best = max(free, key=lambda s: (com[s], -self.slot_used[s]))
+        used = self.__dict__.get("slot_used") or [0] * self.nslots     # (one-slot engines: no _slots_init)
+        best = max(free, key=lambda s: (com[s], -used[s]))
         src = max(range(self.nslots), key=lambda s: com[s])
         if com[src] > com[best]:
             n = com[src]
@@ -498,8 +499,14 @@ class Engine:
     # ------------------------------------------------------------------ generation
     @staticmethod
     def sample(logits: torch.Tensor, p: GenParams, gen: torch.Generator | None = None) -> int:
+        """The next token; NaN / inf logits raise spec.NonFiniteLogits (checked in the same host fetch)."""
+        from .spec import NonFiniteLogits, finite, multinomial
+        ok = finite(logits)
         if p.temperature <= 0:
-            return int(logits.argmax())
+            t, ok = torch.stack([logits.argmax(), ok]).tolist()
+            if not ok:
+                raise NonFiniteLogits()
+            return t
         logits = logits / p.temperature
         if p.top_k > 0:
             v, i = torch.topk(logits, min(p.top_k, logits.numel()))
@@ -511,7 +518,10 @@ class Engine:
             keep = cum - probs < p.top_p
             probs = probs * keep
             probs = probs / probs.sum()
-        return int(i[torch.multinomial(probs, 1, generator=gen)])
+        t, ok = torch.stack([i[multinomial(probs, gen)], ok]).tolist()
+        if not ok:
+            raise NonFiniteLogits()
+        return t
 
     def token_mask(self, allow_hex: str, eos: bool, V: int, device) -> torch.Tensor:
         """Allowed tokens [V] bool from a bitmask in hex (bit t = byte t / 8, bit t % 8; spec/SPEC_50 §1), with the

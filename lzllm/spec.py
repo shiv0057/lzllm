@@ -92,6 +92,29 @@ class Policy:
             st[1] += accepted < k
 
 
+class NonFiniteLogits(FloatingPointError):
+    """The model produced NaN / inf logits: the request fails (the engine and its other requests go on)."""
+
+    def __init__(self):
+        super().__init__("the model produced NaN/inf logits (numerical failure in the forward pass)")
+
+
+def multinomial(P: torch.Tensor, gen: torch.Generator | None = None) -> torch.Tensor:
+    """torch.multinomial(P, 1)[..., 0] that never trips its device-side assert: on ROCm an invalid row (NaN, inf,
+    negative, zero sum: NaN logits) aborts the whole process at the next sync. Bad rows draw token 0; callers
+    check the logits (finite()) in the same host fetch and raise NonFiniteLogits."""
+    P = torch.nan_to_num(P, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0)
+    bad = (P.sum(-1) <= 0).to(P.dtype)
+    P = P.clone()
+    P[..., 0] += bad
+    return torch.multinomial(P, 1, generator=gen)[..., 0]
+
+
+def finite(logits: torch.Tensor) -> torch.Tensor:
+    """0-d long: 1 if every logit is finite (max propagates NaN; inf is not finite)."""
+    return torch.isfinite(logits.max()).long()
+
+
 def probs(logits: torch.Tensor, temperature: float, top_k: int, top_p: float) -> torch.Tensor:
     """Full-vocabulary sampling distribution of logits [T, V] (fp32), the same processing as Engine.sample:
     / temperature, the top_k largest, then the smallest set with cumulative probability >= top_p."""
@@ -117,7 +140,9 @@ def verify(logits: torch.Tensor, draft: list[int], temperature: float, top_k: in
     gen: the request's random generator (None: torch's global one)."""
     k = len(draft)
     if temperature <= 0:
-        g = logits.argmax(-1).tolist()
+        *g, ok = torch.cat([logits.argmax(-1), finite(logits).view(1)]).tolist()
+        if not ok:
+            raise NonFiniteLogits()
         a = 0
         while a < k and g[a] == draft[a]:
             a += 1
@@ -130,8 +155,10 @@ def verify(logits: torch.Tensor, draft: list[int], temperature: float, top_k: in
     R[rows, d] = 0.0
     s = R.sum(-1, keepdim=True)
     R = torch.where(s > 0, R / s.clamp_min(1e-30), P[:k])      # all mass on the draft: never rejected
-    r = torch.multinomial(R, 1, generator=gen)[:, 0]
-    f = torch.multinomial(P[k:], 1, generator=gen)[:, 0]
-    out = torch.cat([acc.long(), r, f]).tolist()
+    r = multinomial(R, gen)
+    f = multinomial(P[k:], gen)
+    *out, ok = torch.cat([acc.long(), r, f, finite(logits).view(1)]).tolist()
+    if not ok:
+        raise NonFiniteLogits()
     a = next((i for i in range(k) if not out[i]), k)
     return a, (out[k + a] if a < k else out[2 * k])

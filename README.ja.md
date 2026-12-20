@@ -116,7 +116,7 @@ cd rust && cargo build --release && cd ..
 | `LZLLM_NGRAM_REF` | `0` | Qwen4-MoE の圧縮時に `1` にすると、n-gram の表（約 41 GB）をコピーせず元のチェックポイントを参照する（元のファイルを消せなくなる） |
 | `LZLLM_KQ_GROUPED` | `1` | `0` にすると GGUF の k-quant の MoE の experts を decode で 1 つずつ計算する（grouped GEMV を使わない） |
 | `LZLLM_GGUF_ZEROCOPY` | `1` | Qwen3-MoE / GLM-4-MoE の GGUF の取り込みで、重みを書き直さず manifest から .gguf を直接参照する（ディスクを追加で使わない）。`0` で従来どおり `weights-*.safetensors` に並べ直す（[spec](spec/SPEC_39_glm4_moe.md)） |
-| `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 の prefill の DeltaNet で、下三角の求解を逆行列（倍々法）で行う。`auto` は gfx12（R9700 など、rocBLAS の trsm が遅い）だけ、`0` で常に trsm、`1` で全 GPU（[spec](spec/SPEC_37_deltanet_inverse.md)） |
+| `LZLLM_DN_INV` | `auto` | Qwen3.5 / Qwen4 の prefill の DeltaNet で、下三角の求解を逆行列（16 × 16 ブロックの前進代入とブロックの合成）で行う。`auto` は gfx12（R9700 など、rocBLAS の trsm が遅い）だけ、`0` で常に trsm、`1` で全 GPU（[spec](spec/SPEC_37_deltanet_inverse.md)） |
 | `LZLLM_SPEC` | `1` | `0` にすると n-gram の下書きによる先読みを使わない（`LZLLM_SPEC_K`: 1 回に確かめる下書きの上限、既定 `7`。[spec](spec/SPEC_46_speculative_decoding.md)） |
 | `LZLLM_BATCH` | `1` | `0` にすると同時に来たリクエストを 1 回の forward でまとめて decode しない（KV スロットで会話ごとのキャッシュは残す。[spec](spec/SPEC_48_batched_decode.md)） |
 | `LZLLM_KQ_MM` | `1` | `0` にすると GGUF の k-quant の融合 GEMM（prefill）を使わない（decode は GEMV、`LZLLM_FUSED_MAX_M` を超える M は伸長 + GEMM） |

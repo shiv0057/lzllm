@@ -361,6 +361,12 @@ impl App {
             }
             self.live.clear();
             self.print(err_line(ev["error"].as_str().unwrap_or("?")));
+            if ev["kind"] == "ConnectionClosed" {   // the daemon died: say where its stderr went (kept on exit)
+                let log = store::home().join("run").join(format!("engine-{}.log", std::process::id()));
+                if log.exists() {
+                    self.print(err_line(format!("engine log: {}", log.display())));
+                }
+            }
             return;
         }
         let done = kind == "done";
@@ -1401,10 +1407,13 @@ pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
     let _ = term.show_cursor();
     restore_terminal(alt);  // alternate screen: the shell's screen comes back as it was
     let _ = std::panic::take_hook();
-    let clean = res.is_ok() && app.engine_err.is_none();
+    let lost = app.engine.as_ref().is_some_and(|e| e.lost());
+    let clean = res.is_ok() && app.engine_err.is_none() && !lost;
     drop(app); // drops the engine: a private daemon exits with us
     if clean {
         let _ = std::fs::remove_file(&log); // keep the engine log only when something went wrong
+    } else if lost && log.exists() {
+        eprintln!("lzllm: the engine exited unexpectedly; its log: {}", log.display());
     }
     res
 }
