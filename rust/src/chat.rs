@@ -179,6 +179,11 @@ impl Chat {
         self.template.contains(s)
     }
 
+    /// The chat template's source (Ollama's `/api/show`, spec/SPEC_51).
+    pub fn template(&self) -> &str {
+        &self.template
+    }
+
     /// Render `messages` (+ extra template variables, e.g. {"enable_thinking": false}).
     pub fn render(&self, messages: &Value, add_generation_prompt: bool, extra: &Map<String, Value>) -> Result<String> {
         let mut ctx = self.specials.clone();

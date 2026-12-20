@@ -334,7 +334,7 @@
                 </tr>
                 <tr>
                   <td><code>/api</code></td>
-                  <td data-i18n-html="usage_tui_api">TUI と一緒に起動した OpenAI 互換 API（既定 <code>127.0.0.1:8000</code>、<code>--api-port</code> / <code>--no-api</code>）の URL・<code>/health</code> の到達確認・リクエスト数・最後のエラー</td>
+                  <td data-i18n-html="usage_tui_api">TUI と一緒に起動した OpenAI / Ollama 互換 API（既定 <code>127.0.0.1:8000</code>、<code>--api-port</code> / <code>--no-api</code>）の URL・<code>/health</code> の到達確認・リクエスト数・最後のエラー</td>
                 </tr>
                 <tr>
                   <td><code>/tune [--kernels]</code></td>
@@ -392,7 +392,7 @@
                 </tr>
                 <tr>
                   <td><code>lzllm api --model &lt;model&gt; [--port 8000] [--seqs auto] [--api-key KEY]</code></td>
-                  <td data-i18n-html="usage_cli_api">OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム、<code>logprobs</code>、<code>tools</code>、<code>response_format</code>（JSON スキーマ）、<code>n</code>）。同時リクエストは 1 回の forward でまとめて decode。<code>openai</code> SDK や Open WebUI から利用可能</td>
+                  <td data-i18n-html="usage_cli_api">OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム、<code>logprobs</code>、<code>tools</code>、<code>response_format</code>（JSON スキーマ）、<code>n</code>）。同時リクエストは 1 回の forward でまとめて decode。Ollama 互換の <code>/api/chat</code>・<code>/api/generate</code>・<code>/api/tags</code> にも対応。<code>openai</code> SDK・AnythingLLM・Open WebUI から利用可能</td>
                 </tr>
                 <tr>
                   <td><code>lzllm bench &lt;model&gt; [--gpus 0] [--ctx 4096] [--at 8192,32768]</code></td>

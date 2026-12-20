@@ -38,7 +38,7 @@
 
 > **GGUF は互換のための付属機能です。** lzllm の目的は BF16 の重みの無損失圧縮（ZN4-RS / EH v2）で、GGUF の対応は動く状態を保ちますが、新しい量子化形式やアーキテクチャは追加しません（[計画](spec/SPEC_32_model_roadmap.md)）。GGUF の重みはすでに（非可逆に）量子化されています。`lzllm import-gguf` はファイルをコピーせずに登録し、ブロックはそのまま（ゼロコピーで）ロードしてカーネルの中で展開します。無損失の保証（`export --check`、BF16 チェックポイントとのビット一致）は対象外です。`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では、同じ `.gguf` を読み込んだ `transformers` と隠れ状態・logits がビット単位で一致します（[spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)）。Qwen4-MoE の GGUF（分割ファイルは 1 つ目を指定、`--hf Qwen/Qwen4-35B-A3B`）は取り込み時に HF の並びへ戻して書き出し（約 20 GiB、n-gram の表は `.gguf` から読む）、llama.cpp の変換を通した `tests/test_gguf_qwen4.py` で確認（[spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)）。
 >
-> Granite 3.x・SmolLM3・Mixtral・GLM-4-MoE・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3`、`yarn`（[spec](spec/SPEC_33_yarn_rope.md)）、Gemma 3 の `linear` に対応しています。OpenAI 互換 API は `lzllm api` と TUI で使えます。
+> Granite 3.x・SmolLM3・Mixtral・GLM-4-MoE・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3`、`yarn`（[spec](spec/SPEC_33_yarn_rope.md)）、Gemma 3 の `linear` に対応しています。OpenAI / Ollama 互換 API は `lzllm api` と TUI で使えます。
 
 ---
 
@@ -154,7 +154,7 @@ cd rust && cargo build --release && cd ..
 | `/pull <org/name>` / `/import <dir> [org/name]` | Hugging Face から取得、またはローカルディレクトリを登録（不足トークナイザ補完） |
 | `/import-gguf <file> --hf <org/name\|dir> [--name N]` | GGUF ファイルを登録（config とトークナイザーは `--hf` から） |
 | `/estimate <src>` | 各方式（`raw` / `speed` / `capacity`）のサイズと `balanced` の予算の範囲を見積もり（任意）。`/tune` の後は、この PC での decode の予測で方式に順位を付ける |
-| `/api` | TUI と一緒に起動した OpenAI 互換 API（既定 `127.0.0.1:8000`）: URL、`/health` の到達確認、リクエスト数、最後のエラー |
+| `/api` | TUI と一緒に起動した OpenAI / Ollama 互換 API（既定 `127.0.0.1:8000`）: URL、`/health` の到達確認、リクエスト数、最後のエラー |
 | `/tune [--kernels]` | この PC を測る（[ハードウェアの自動チューニング](#ハードウェアの自動チューニング)） |
 | `/compress <src> [speed\|balanced\|capacity\|none] [--budget GiB] [--name N]` | 無損失圧縮を実行（`balanced` で `--budget` を省くと、この PC の GPU に載るように自動で決める） |
 | `/export <model> [--check] [--out DIR]` | 元 safetensors をバイト単位で完全復元（`--check` は書込なし SHA-256 検証） |
@@ -184,22 +184,23 @@ lzllm bench Qwen--Qwen3-8B-speed --ctx 32768 --at 8192,32768  # + 文脈のそ�
 lzllm selftest [--gpus 0,1]                                # カーネルのビット一致検証
 lzllm tune [--kernels] [--gpus 0] [--keys zn4.m1 eh.m1]    # この PC を測る。必要な GPU はカーネル設定も
 lzllm check-template [model...] [--dir DIR]                # Rust のチャットテンプレートと transformers の一致検証
-lzllm api --model Qwen--Qwen3-8B-speed --port 8000         # OpenAI 互換の HTTP API（/v1/chat/completions など）
+lzllm api --model Qwen--Qwen3-8B-speed --port 8000         # OpenAI / Ollama 互換の HTTP API（/v1/...、/api/...）
 ```
 
 ---
 
-### OpenAI 互換の API
+### OpenAI / Ollama 互換の API
 
 ```bash
 lzllm api --model Qwen--Qwen3-8B-speed [--port 8000] [--host 127.0.0.1] [--gpus 1,0] [--ctx 8192] [--seqs auto] [--api-key KEY]
 ```
 
-`GET /v1/models`、`POST /v1/chat/completions`（ストリームあり / なし、`usage`、`stop`、`seed`、`stream_options.include_usage`）、`POST /v1/completions`、`GET /health` に答えるので、`openai` SDK や Open WebUI、エディタの拡張から圧縮済みモデルを使えます（[spec](spec/SPEC_28_openai_api.md)）。リクエストの `model` が別の圧縮済みモデルなら、それを読み込み直します（同時に 1 つ）。`chat_template_kwargs` でテンプレートの変数（例: `{"enable_thinking": false}`）を渡せ、`top_k` も拡張として受け付けます。`logprobs`（chat は `logprobs` + `top_logprobs`、completions は `logprobs`、上位 20 まで、ストリームでも）は温度・top-p をかける前の対数確率です（[spec](spec/SPEC_47_logprobs.md)）。画像は未対応（400）。既定では `127.0.0.1` だけで待ち受けます。`--host 0.0.0.0` で外に出すときは `--api-key`（または `LZLLM_API_KEY`）を付けてください。
+OpenAI の API（`GET /v1/models`、`POST /v1/chat/completions`（ストリームあり / なし、`usage`、`stop`、`seed`、`stream_options.include_usage`）、`POST /v1/completions`、`GET /health`）と Ollama の API（下記）に答えるので、`openai` SDK や AnythingLLM、Open WebUI、エディタの拡張から圧縮済みモデルを使えます（[spec](spec/SPEC_28_openai_api.md)）。リクエストの `model` が別の圧縮済みモデルなら、それを読み込み直します（同時に 1 つ）。`chat_template_kwargs` でテンプレートの変数（例: `{"enable_thinking": false}`）を渡せ、`top_k` も拡張として受け付けます。`logprobs`（chat は `logprobs` + `top_logprobs`、completions は `logprobs`、上位 20 まで、ストリームでも）は温度・top-p をかける前の対数確率です（[spec](spec/SPEC_47_logprobs.md)）。画像は未対応（400）。既定では `127.0.0.1` だけで待ち受けます。`--host 0.0.0.0` で外に出すときは `--api-key`（または `LZLLM_API_KEY`）を付けてください。
 
 - **同時リクエスト** — モデルに `--seqs` 個の KV スロットを用意します（`auto`: ホストメモリへ追い出す量を増やさずに収まる 4 まで、`1`〜`16`）。リクエストはそれぞれスロットを取り、走っているものは 1 回の batched forward でまとめて decode するので、合計の速度はリクエスト数とともに伸びます（ベンチマーク §4）。スロットは会話の KV を保つので、交互に話す利用者が履歴を prefill し直すことはなく、別のスロットにあるプロンプトの先頭（共通の system プロンプト、`n > 1`）は計算し直さずにコピーします（[spec](spec/SPEC_48_batched_decode.md)）。batch の行は単独のリクエストと丸めが違うため、greedy や seed 付きの出力は同時に走る他のリクエストによって変わることがあります（分布は変わりません）。dense と MoE のモデルが対象。fused 経路のない Llama 系（OLMo-2・Granite・SmolLM3）は会話ごとの KV を保ちつつ batch せずに交代で進み、Qwen3.5 / Qwen4 はスロット 1 つです（線形 attention の状態が系列ごとのため）。
 - **`n` は 16 まで** — 選択肢ごとに 1 つ生成し（選択肢 k は `seed + k`）、プロンプトの KV を共有して batch します（[spec](spec/SPEC_49_api_tools_n.md)）。
 - **tools / function calling** — `tools`（または `functions`）をチャットテンプレートに渡し、出力を `tool_calls`（`finish_reason: "tool_calls"`、ストリームでは `delta.tool_calls`）に変換します。対応形式: Hermes / Qwen の `<tool_call>`、GLM、Mistral の `[TOOL_CALLS]`、gpt-oss の harmony、Llama 3.x の JSON。ツールの結果は `role: "tool"` のメッセージで返します。`tool_choice`: `auto`・`none`・`required`・関数名の指定（Hermes 形式では強制）（[spec](spec/SPEC_49_api_tools_n.md)）。
+- **Ollama の API** — 同じサーバーが Ollama のクライアント（AnythingLLM、Open WebUI の Ollama 接続、Continue、`ollama` パッケージ）にも答えます: `GET /api/tags`、`POST /api/show`（`context_length` は読み込んだ ctx、`capabilities`）、`GET /api/ps`、`GET /api/version`、`POST /api/chat` と `POST /api/generate`（既定で NDJSON のストリーム。最後の行に `eval_count` と所要時間）、`GET /` → `Ollama is running`。`options`（`temperature`・`top_p`・`top_k`・`seed`・`num_predict`・`stop`）、`format`（`"json"` かスキーマ）、`tools`、`think` は上の OpenAI の項目に対応します。`num_ctx` と `keep_alive` は無視します（ctx は読み込み時に決まります）。AnythingLLM では **Ollama** を選び、ベース URL を `http://127.0.0.1:8000` にします（末尾の `/` は付けない。Ollama の既定のまま使うなら `--port 11434` で起動）。**Generic OpenAI** なら `http://127.0.0.1:8000/v1` です。`--api-key` を付けたときは、その鍵を AnythingLLM の Ollama Auth Token に入れます。Docker の AnythingLLM からは `http://host.docker.internal:8000` になるので、`--host 0.0.0.0`（と `--api-key`）が必要です（[spec](spec/SPEC_51_ollama_api.md)）。
 - **構造化出力** — `response_format: {"type": "json_object"}` または `{"type": "json_schema", ...}` で、文法が許さない token をすべてマスクするので、出力は必ず JSON として読めます（オブジェクトのキーはスキーマの順、`required`、型、`enum` / `const`、`anyOf`、`$ref`。`pattern`・長さ・範囲の制約は見ません）。マスクは GPU が次の token を計算している間にフロントエンドで作るので、Qwen3-8B の decode はマスクなし 49.4 Tok/s に対し 49.0 Tok/s です（[spec](spec/SPEC_50_structured_output.md)）。
 
 TUI も起動と同時に同じ API を立ち上げます（`lzllm` で `127.0.0.1:8000`。`--api-port`、`--api-host`、`--api-key`、`--no-api` か `LZLLM_TUI_API=0` で変更・停止）。答えるのは `/load` で読み込んだモデルです（別のモデル名は 409、未読み込みは 503）。ステータスに `api` の行（URL、ready / no model、リクエスト数、最後のリクエスト、エラー）が出て、`/api` で実際に `GET /health` を送って確かめた結果を含む詳細を見られます（[spec](spec/SPEC_29_tui_api.md)）。

@@ -64,7 +64,7 @@ struct BenchOpts {
 
 #[derive(Args, Clone)]
 struct TuiOpts {
-    /// port of the OpenAI-compatible API started with the TUI
+    /// port of the OpenAI- and Ollama-compatible API started with the TUI
     #[arg(long, global = true, default_value_t = 8000)]
     api_port: u16,
     #[arg(long, global = true, default_value = "127.0.0.1")]
@@ -79,7 +79,7 @@ struct TuiOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// terminal UI (the default); also serves the OpenAI-compatible API on 127.0.0.1:8000 (spec/SPEC_29_tui_api.md)
+    /// terminal UI (the default); also serves the OpenAI- and Ollama-compatible API on 127.0.0.1:8000 (spec/SPEC_29_tui_api.md)
     Tui,
     /// sources and compressed models (reads $LZLLM_HOME, no engine needed)
     List,
@@ -180,7 +180,8 @@ enum Cmd {
         #[arg(long, num_args = 1..)]
         keys: Option<Vec<String>>,
     },
-    /// OpenAI-compatible HTTP API: /v1/chat/completions, /v1/completions, /v1/models (spec/SPEC_28_openai_api.md)
+    /// OpenAI-compatible HTTP API (/v1/chat/completions, /v1/completions, /v1/models; spec/SPEC_28_openai_api.md)
+    /// and Ollama-compatible (/api/chat, /api/generate, /api/tags, /api/show; spec/SPEC_51_ollama_api.md)
     Api {
         /// model to load at start (default: the first request's `model`)
         #[arg(long)]

@@ -1,6 +1,7 @@
 //! OpenAI-compatible HTTP API (spec/SPEC_28_openai_api.md): `lzllm api --model <m> [--port 8000]`.
 //!
-//! GET /v1/models, POST /v1/chat/completions (stream or not), POST /v1/completions, GET /health.
+//! GET /v1/models, POST /v1/chat/completions (stream or not), POST /v1/completions, GET /health; and Ollama's
+//! /api/tags, /api/show, /api/ps, /api/version, /api/chat, /api/generate (spec/SPEC_51_ollama_api.md).
 //! The chat template and tokenizer run here (chat.rs, as in the TUI); the engine daemon generates token ids.
 
 use std::io::Read;
@@ -97,6 +98,129 @@ fn json_response(status: u16, v: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
 
 fn error_response(e: &ApiErr) -> Response<std::io::Cursor<Vec<u8>>> {
     json_response(e.status, &json!({"error": {"message": e.message, "type": e.kind, "code": e.code, "param": null}}))
+}
+
+/// Which API a request came in on: OpenAI's `/v1/...` or Ollama's `/api/chat`, `/api/generate`
+/// (spec/SPEC_51_ollama_api.md). Generation is the same; requests are translated, answers shaped per wire.
+#[derive(Clone, Copy, PartialEq)]
+enum Wire {
+    OpenAi,
+    Ollama { generate: bool },
+}
+
+impl Wire {
+    fn error(self, e: &ApiErr) -> Response<std::io::Cursor<Vec<u8>>> {
+        match self {
+            Wire::OpenAi => error_response(e),
+            Wire::Ollama { .. } => json_response(e.status, &json!({"error": e.message})),
+        }
+    }
+}
+
+/// Ollama's `created_at`: RFC 3339, UTC, nanoseconds.
+fn rfc3339(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+fn nanos(d: std::time::Duration) -> u64 {
+    d.as_nanos() as u64
+}
+
+/// An Ollama model name to lzllm's: clients add the default tag `:latest`.
+fn ollama_name(s: &str) -> &str {
+    s.strip_suffix(":latest").unwrap_or(s)
+}
+
+/// An Ollama `/api/chat` or `/api/generate` body as the OpenAI body `completion` takes, and whether it goes
+/// through the chat template (spec/SPEC_51 §2).
+fn ollama_body(b: &Value, generate: bool) -> Result<(Value, bool), ApiErr> {
+    let opt = &b["options"];
+    let model = b["model"].as_str().or(b["name"].as_str()).unwrap_or("");
+    let mut o = json!({"model": ollama_name(model), "stream": b["stream"].as_bool().unwrap_or(true),
+                       "temperature": opt["temperature"].as_f64().unwrap_or(0.8),
+                       "top_p": opt["top_p"].as_f64().unwrap_or(0.9),
+                       "top_k": opt["top_k"].as_u64().unwrap_or(40)});
+    if let Some(s) = opt["seed"].as_u64() {
+        o["seed"] = s.into();
+    }
+    if let Some(n) = opt["num_predict"].as_i64().filter(|&n| n > 0) {
+        o["max_tokens"] = n.into();
+    }
+    if !opt["stop"].is_null() {
+        o["stop"] = opt["stop"].clone();
+    }
+    match &b["format"] {
+        Value::Null => {}
+        Value::String(s) if s.is_empty() => {}
+        Value::String(s) if s == "json" => o["response_format"] = json!({"type": "json_object"}),
+        f @ Value::Object(_) => o["response_format"] = json!({"type": "json_schema", "json_schema": {"schema": f}}),
+        _ => return Err(bad("format must be \"json\" or a JSON schema object")),
+    }
+    match &b["think"] {
+        Value::Bool(t) => o["chat_template_kwargs"] = json!({"enable_thinking": t}),
+        Value::String(s) => o["chat_template_kwargs"] = json!({"enable_thinking": true, "reasoning_effort": s}),
+        _ => {}
+    }
+    if b["tools"].is_array() {
+        o["tools"] = b["tools"].clone();
+    }
+    let no_images = |v: &Value| match v["images"].as_array() {
+        Some(a) if !a.is_empty() => Err(bad("images are not supported")),
+        _ => Ok(()),
+    };
+    no_images(b)?;
+    if !generate {
+        let mut msgs = vec![];
+        for m in b["messages"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+            no_images(m)?;
+            let mut m = m.clone();
+            if let Some(n) = m.get("tool_name").filter(|v| !v.is_null()).cloned() {
+                m["name"] = n;
+            }
+            msgs.push(m);
+        }
+        o["messages"] = msgs.into();
+        return Ok((o, true));
+    }
+    if b["suffix"].as_str().is_some_and(|s| !s.is_empty()) {
+        return Err(bad("suffix (fill-in-the-middle) is not supported"));
+    }
+    let prompt = b["prompt"].as_str().unwrap_or("");
+    if b["raw"] == true {
+        o["prompt"] = prompt.into();
+        return Ok((o, false));
+    }
+    let mut msgs = vec![];
+    if let Some(s) = b["system"].as_str().filter(|s| !s.is_empty()) {
+        msgs.push(json!({"role": "system", "content": s}));
+    }
+    msgs.push(json!({"role": "user", "content": prompt}));
+    o["messages"] = msgs.into();
+    Ok((o, true))
+}
+
+/// One Ollama answer object: a stream line, or (done) the last line / the whole non-streamed answer.
+fn ollama_chunk(generate: bool, model: &str, text: &str, calls: &[crate::tools::Call], done: bool) -> Value {
+    let mut v = json!({"model": model, "created_at": rfc3339(chrono::Utc::now())});
+    if generate {
+        v["response"] = text.into();
+    } else {
+        let mut m = json!({"role": "assistant", "content": text});
+        if !calls.is_empty() {
+            m["tool_calls"] = calls.iter().map(|c| json!({"function": {
+                "name": c.name,
+                "arguments": serde_json::from_str::<Value>(&c.args).unwrap_or_else(|_| json!(c.args))}})).collect();
+        }
+        v["message"] = m;
+    }
+    v["done"] = done.into();
+    v
+}
+
+fn ndjson(v: &Value) -> Vec<u8> {
+    let mut b = serde_json::to_vec(v).unwrap();
+    b.push(b'\n');
+    b
 }
 
 /// SSE body fed by the generating thread; when the client goes away, `respond` fails, this reader is dropped,
@@ -230,19 +354,21 @@ impl Api {
         let path = req.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
         let method = req.method().clone();
         let what = format!("{method} {path}");
+        // Ollama's paths answer in its shape (spec/SPEC_51)
+        let wire = if path.is_empty() || path.starts_with("/api/") { Wire::Ollama { generate: false } } else { Wire::OpenAi };
         if let Some(key) = &self.opts.api_key {
             let ok = req.headers().iter().any(|h| h.field.equiv("Authorization")
                 && h.value.as_str().strip_prefix("Bearer ").is_some_and(|k| k.trim() == key));
-            if !ok && path != "/health" {
-                let _ = req.respond(error_response(&err(401, "invalid_request_error", "invalid_api_key",
-                                                        "missing or wrong API key (Authorization: Bearer ...)")));
+            if !ok && !matches!(path.as_str(), "/health" | "" | "/api/version") {
+                let _ = req.respond(wire.error(&err(401, "invalid_request_error", "invalid_api_key",
+                                                    "missing or wrong API key (Authorization: Bearer ...)")));
                 self.record(what, 401, 0, Some("missing or wrong API key"));
                 return;
             }
         }
         let mut body = String::new();
         if method == Method::Post && req.as_reader().read_to_string(&mut body).is_err() {
-            let _ = req.respond(error_response(&bad("could not read the request body")));
+            let _ = req.respond(wire.error(&bad("could not read the request body")));
             self.record(what, 400, 0, Some("could not read the request body"));
             return;
         }
@@ -255,14 +381,57 @@ impl Api {
             (Method::Get, "/v1/models") => req.respond(json_response(200, &self.models())).map(|_| (200, 0, None)),
             (Method::Post, "/v1/chat/completions" | "/v1/completions") => {
                 // answers the request itself (a stream is written while generating)
-                Ok(match self.completion(req_json(&body), path.ends_with("chat/completions"), req) {
+                Ok(match self.completion(req_json(&body), path.ends_with("chat/completions"), Wire::OpenAi, req) {
                     Ok(n) => (200, n, None),
                     Err(e) => (e.status, 0, Some(e.message)),
                 })
             }
+            (Method::Get | Method::Head, "") => {
+                let _ = req.respond(Response::from_string("Ollama is running")
+                    .with_header(header("Content-Type", "text/plain; charset=utf-8")));
+                return;                  // a liveness probe: not counted as the last request
+            }
+            (Method::Get, "/api/version") => {
+                let _ = req.respond(json_response(200, &json!({"version": OLLAMA_VERSION})));
+                return;
+            }
+            (Method::Get, "/api/tags") => req.respond(json_response(200, &self.ollama_tags())).map(|_| (200, 0, None)),
+            (Method::Get, "/api/ps") => req.respond(json_response(200, &self.ollama_ps())).map(|_| (200, 0, None)),
+            (Method::Post, "/api/show") => {
+                let r = req_json(&body).and_then(|b| self.ollama_show(&b));
+                let st = r.as_ref().map_or_else(|e| e.status, |_| 200);
+                let e = r.as_ref().err().map(|e| e.message.clone());
+                req.respond(match &r { Ok(v) => json_response(200, v), Err(e) => wire.error(e) }).map(|_| (st, 0, e))
+            }
+            (Method::Post, "/api/chat" | "/api/generate") => {
+                let generate = path == "/api/generate";
+                let wire = Wire::Ollama { generate };
+                let b = req_json(&body).and_then(|b| ollama_body(&b, generate).map(|t| (b, t)));
+                Ok(match b {
+                    Err(e) => {
+                        let _ = req.respond(wire.error(&e));
+                        (e.status, 0, Some(e.message))
+                    }
+                    // nothing to generate: load the model, as Ollama does
+                    Ok((b, (o, _))) if (generate && b["prompt"].as_str().is_none_or(|p| p.is_empty()))
+                        || (!generate && o["messages"].as_array().is_none_or(|m| m.is_empty())) => {
+                        match self.ollama_load(&o, generate) {
+                            Ok(v) => { let _ = req.respond(json_response(200, &v)); (200, 0, None) }
+                            Err(e) => { let _ = req.respond(wire.error(&e)); (e.status, 0, Some(e.message)) }
+                        }
+                    }
+                    Ok((_, (o, chat_mode))) => match self.completion(Ok(o), chat_mode, wire, req) {
+                        Ok(n) => (200, n, None),
+                        Err(e) => (e.status, 0, Some(e.message)),
+                    },
+                })
+            }
             _ => {
-                let m = format!("{method} {path} is not served");
-                req.respond(error_response(&err(404, "invalid_request_error", "not_found", m.clone()))).map(|_| (404, 0, Some(m)))
+                let m = if wire == Wire::OpenAi { format!("{method} {path} is not served") } else {
+                    format!("{method} {path} is not served by lzllm (Ollama API: /api/tags, /api/show, /api/ps, \
+                             /api/version, /api/chat, /api/generate)")
+                };
+                req.respond(wire.error(&err(404, "invalid_request_error", "not_found", m.clone()))).map(|_| (404, 0, Some(m)))
             }
         };
         match r {
@@ -283,7 +452,86 @@ impl Api {
         json!({"object": "list", "data": names.iter().map(|n| json!({"id": n, "object": "model", "created": 0,
                                                                         "owned_by": "lzllm"})).collect::<Vec<_>>()})
     }
+
+    /// Ollama's `/api/tags` entry of a model (spec/SPEC_51 §3).
+    fn ollama_model(m: &store::Model) -> Value {
+        let cfg: Value = std::fs::read_to_string(m.path.join("config.json")).ok()
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        let family = cfg["model_type"].as_str().or(cfg["text_config"]["model_type"].as_str()).unwrap_or("").to_string();
+        let gguf = m.policy() == "gguf";
+        let modified = std::fs::metadata(m.path.join("manifest.json")).and_then(|x| x.modified()).ok()
+            .map(|t| rfc3339(t.into())).unwrap_or_default();
+        json!({"name": m.name, "model": m.name, "modified_at": modified, "size": m.size(), "digest": "",
+               "details": {"parent_model": "", "format": if gguf { "gguf" } else { "safetensors" }, "family": family,
+                           "families": [family], "parameter_size": "",
+                           "quantization_level": if gguf { "GGUF" } else { "BF16" }}})
+    }
+
+    fn ollama_tags(&self) -> Value {
+        let cur = self.loaded.read().unwrap().as_ref().map(|l| l.name.clone());
+        let mut ms = store::models();
+        ms.sort_by_key(|m| Some(&m.name) != cur.as_ref());
+        json!({"models": ms.iter().map(Self::ollama_model).collect::<Vec<_>>()})
+    }
+
+    fn ollama_ps(&self) -> Value {
+        let g = self.loaded.read().unwrap();
+        let ms: Vec<Value> = g.as_ref().and_then(|l| store::model(&l.name).ok().map(|m| (l, m))).map(|(l, m)| {
+            let mut v = Self::ollama_model(&m);
+            v["size_vram"] = v["size"].clone();
+            v["expires_at"] = json!("2099-01-01T00:00:00Z");
+            v["context_length"] = l.ctx.into();
+            v
+        }).into_iter().collect();
+        json!({"models": ms})
+    }
+
+    /// The context a request to `name` can use: the loaded one's, else what loading it would give.
+    fn ctx_of(&self, name: &str) -> u64 {
+        match self.loaded.read().unwrap().as_ref() {
+            Some(l) if l.name == name => l.ctx,
+            _ => self.opts.ctx as u64,
+        }
+    }
+
+    fn ollama_show(&self, b: &Value) -> Result<Value, ApiErr> {
+        let name = ollama_name(b["model"].as_str().or(b["name"].as_str()).unwrap_or(""));
+        let m = store::model(name).map_err(|_| err(404, "invalid_request_error", "model_not_found",
+                                                     format!("model '{name}' not found")))?;
+        let mut v = Self::ollama_model(&m);
+        let family = v["details"]["family"].as_str().unwrap_or("").to_string();
+        let arch = if family.is_empty() { "lzllm".to_string() } else { family };
+        let chat = Chat::open(&m.path).ok();
+        let mut caps = vec!["completion"];
+        if chat.as_ref().is_some_and(|c| c.template_has("tools")) {
+            caps.push("tools");
+        }
+        let mut info = Map::new();
+        info.insert("general.architecture".into(), json!(arch));
+        info.insert(format!("{arch}.context_length"), json!(self.ctx_of(&m.name)));
+        v["modelfile"] = json!("");
+        v["parameters"] = json!("");
+        v["template"] = json!(chat.as_ref().map(|c| c.template()).unwrap_or(""));
+        v["model_info"] = Value::Object(info);
+        v["capabilities"] = json!(caps);
+        Ok(v)
+    }
+
+    /// A chat with no messages / a generate with no prompt: load the model and say so (Ollama's preload).
+    fn ollama_load(&self, o: &Value, generate: bool) -> Result<Value, ApiErr> {
+        let name = match o["model"].as_str().filter(|m| !m.is_empty()) {
+            Some(m) => m.to_string(),
+            None => return Err(bad("model is required")),
+        };
+        self.ensure(&name)?;
+        let mut v = ollama_chunk(generate, &name, "", &[], true);
+        v["done_reason"] = json!("load");
+        Ok(v)
+    }
 }
+
+/// The Ollama version `/api/version` reports: the API level these endpoints follow (spec/SPEC_51).
+const OLLAMA_VERSION: &str = "0.9.0";
 
 fn req_json(body: &str) -> Result<Value, ApiErr> {
     let v: Value = serde_json::from_str(body).map_err(|e| bad(format!("invalid JSON body: {e}")))?;
@@ -392,6 +640,8 @@ struct Gen {
     reason: &'static str,
     lps: Vec<Lp>,
     calls: Vec<crate::tools::Call>,
+    /// when the first token arrived (Ollama's prompt / eval durations)
+    first: Option<Instant>,
 }
 
 /// Messages for the chat template: role, content text, and the tool fields (assistant tool_calls with their
@@ -480,7 +730,9 @@ fn response_format(b: &Value) -> Result<Option<Arc<crate::grammar::Grammar>>, Ap
 
 impl Api {
     /// Answers `req` itself; returns the number of generated tokens.
-    fn completion(&self, body: Result<Value, ApiErr>, chat_mode: bool, req: Request) -> Result<usize, ApiErr> {
+    fn completion(&self, body: Result<Value, ApiErr>, chat_mode: bool, wire: Wire, req: Request) -> Result<usize, ApiErr> {
+        let t0 = Instant::now();
+        let mut load = std::time::Duration::ZERO;
         let r = (|| -> Result<(Value, Arc<Chat>, String, Vec<u32>, Option<ToolReq>, std::sync::RwLockReadGuard<'_, Option<Loaded>>), ApiErr> {
             let b = body?;
             response_format(&b)?;
@@ -501,7 +753,9 @@ impl Api {
                     None => return Err(bad("model is required (no model is loaded)")),
                 },
             };
+            let tl = Instant::now();
             self.ensure(&name)?;
+            load = tl.elapsed();
             let g = self.loaded.read().unwrap();
             let l = g.as_ref().ok_or_else(|| err(500, "server_error", "engine_error", "model unloaded"))?;
             if l.name != name {
@@ -542,7 +796,7 @@ impl Api {
         let (b, chat, name, ids, tools, guard) = match r {
             Ok(x) => x,
             Err(e) => {
-                let _ = req.respond(error_response(&e));
+                let _ = req.respond(wire.error(&e));
                 return Err(e);
             }
         };
@@ -550,7 +804,7 @@ impl Api {
         let room = ctx.saturating_sub(ids.len() as u64);
         if room == 0 {
             let e = bad(format!("the prompt has {} tokens, the context is {ctx}", ids.len()));
-            let _ = req.respond(error_response(&e));
+            let _ = req.respond(wire.error(&e));
             return Err(e);
         }
         let max_new = b["max_completion_tokens"].as_u64().or(b["max_tokens"].as_u64()).unwrap_or(room).min(room);
@@ -578,6 +832,18 @@ impl Api {
         let (id, created) = (new_id(if chat_mode { "chatcmpl" } else { "cmpl" }), now());
         let object = if chat_mode { "chat.completion" } else { "text_completion" };
         let n_prompt = ids.len();
+        let t_sent = Instant::now();
+        // Ollama's closing stats (spec/SPEC_51 §3): durations in nanoseconds
+        let stats = |v: &mut Value, g: &Gen| {
+            let first = g.first.unwrap_or(t_sent);
+            v["done_reason"] = json!(if g.reason == "length" { "length" } else { "stop" });
+            v["total_duration"] = nanos(t0.elapsed()).into();
+            v["load_duration"] = nanos(load).into();
+            v["prompt_eval_count"] = n_prompt.into();
+            v["prompt_eval_duration"] = nanos(first.saturating_duration_since(t_sent)).into();
+            v["eval_count"] = g.n_out.into();
+            v["eval_duration"] = nanos(first.elapsed()).into();
+        };
         // one generate per choice: the daemon shares the prompt's KV and decodes them together (spec/SPEC_48)
         let mut sent = vec![];
         for k in 0..n {
@@ -588,7 +854,7 @@ impl Api {
                 Err(e) => {
                     for (rid, _) in &sent { let _ = self.eng.cancel(*rid); }
                     let e = ApiErr::from(e);
-                    let _ = req.respond(error_response(&e));
+                    let _ = req.respond(wire.error(&e));
                     return Err(e);
                 }
             }
@@ -607,13 +873,27 @@ impl Api {
                 hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(err(500, "server_error", "engine_error", "panic")))).collect()
             });
             drop(guard);
+            if let Wire::Ollama { generate } = wire {
+                let g = match res.into_iter().next() {
+                    Some(Ok(g)) => g,
+                    Some(Err(e)) => {
+                        let _ = req.respond(wire.error(&e));
+                        return Err(e);
+                    }
+                    None => unreachable!("n is 1"),
+                };
+                let mut v = ollama_chunk(generate, &name, &g.text, &g.calls, true);
+                stats(&mut v, &g);
+                let _ = req.respond(json_response(200, &v));
+                return Ok(g.n_out);
+            }
             let mut choices = vec![];
             let mut n_out = 0;
             for (k, r) in res.into_iter().enumerate() {
                 let g = match r {
                     Ok(g) => g,
                     Err(e) => {
-                        let _ = req.respond(error_response(&e));
+                        let _ = req.respond(wire.error(&e));
                         return Err(e);
                     }
                 };
@@ -650,15 +930,37 @@ impl Api {
             }
             format!("data: {}\n\n", serde_json::to_string(&v).unwrap()).into_bytes()
         };
-        let resp = Response::new(StatusCode(200), vec![header("Content-Type", "text/event-stream"),
+        let ollama = match wire { Wire::Ollama { generate } => Some(generate), Wire::OpenAi => None };
+        let ctype = if ollama.is_some() { "application/x-ndjson" } else { "text/event-stream" };
+        let resp = Response::new(StatusCode(200), vec![header("Content-Type", ctype),
                                                        header("Cache-Control", "no-cache")],
                                  ChannelReader { rx: brx, buf: vec![], pos: 0 }, None, None);
         let writer = std::thread::spawn(move || { let _ = req.respond(resp); });
         let res: Vec<Result<Gen, ApiErr>> = std::thread::scope(|s| {
             let hs: Vec<_> = sent.into_iter().enumerate().map(|(k, (rid, rx))| {
-                let (tx, chat, stops, event, lp_json) = (tx.clone(), &chat, &stops, &event, &lp_json);
+                let (tx, chat, stops, event, lp_json, stats, name) = (tx.clone(), &chat, &stops, &event, &lp_json, &stats, &name);
                 s.spawn(move || {
                     let mut alive = true;
+                    if let Some(generate) = ollama {
+                        let r = self.collect(chat, rid, &rx, stops, tp, gr, |piece, _| {
+                            alive &= tx.send(ndjson(&ollama_chunk(generate, name, piece, &[], false))).is_ok();
+                            alive
+                        });
+                        match &r {
+                            Ok(g) => {
+                                if !g.calls.is_empty() {
+                                    let _ = tx.send(ndjson(&ollama_chunk(generate, name, "", &g.calls, false)));
+                                }
+                                let mut v = ollama_chunk(generate, name, "", &[], true);
+                                stats(&mut v, g);
+                                let _ = tx.send(ndjson(&v));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(ndjson(&json!({"error": e.message})));
+                            }
+                        }
+                        return r;
+                    }
                     if chat_mode {
                         alive &= tx.send(event(k, json!({"role": "assistant", "content": ""}), Value::Null, Value::Null)).is_ok();
                     }
@@ -686,12 +988,14 @@ impl Api {
         });
         drop(guard);
         let n_gen: usize = res.iter().map(|r| r.as_ref().map(|g| g.n_out).unwrap_or(0)).sum();
-        if usage_in_stream && res.iter().all(|r| r.is_ok()) {
+        if usage_in_stream && ollama.is_none() && res.iter().all(|r| r.is_ok()) {
             let u = json!({"id": id, "object": chunk_obj, "created": created, "model": name, "choices": [],
                            "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen}});
             let _ = tx.send(format!("data: {}\n\n", u).into_bytes());
         }
-        let _ = tx.send(b"data: [DONE]\n\n".to_vec());
+        if ollama.is_none() {
+            let _ = tx.send(b"data: [DONE]\n\n".to_vec());
+        }
         drop(tx);
         let _ = writer.join();
         Ok(n_gen)
@@ -726,6 +1030,7 @@ impl Api {
         let mut offs: Vec<(usize, usize)> = vec![];
         let mut stopped = false;
         let mut cancelled = false;
+        let mut first = None;
         let done = loop {
             let ev = Engine::next_event(rx)?;
             if ev["ev"] == "done" {
@@ -735,6 +1040,7 @@ impl Api {
                 return Err(err(500, "server_error", "engine_error", ev["error"].as_str().unwrap_or("engine error").to_string()));
             }
             let Some(t) = ev["t"].as_u64() else { continue };
+            first.get_or_insert_with(Instant::now);
             if stopped || cancelled {
                 continue;              // tokens already on their way after the cancel
             }
@@ -807,7 +1113,7 @@ impl Api {
                 _ => "stop",
             }
         };
-        Ok(Gen { text, n_out, reason, lps, calls })
+        Ok(Gen { text, n_out, reason, lps, calls, first })
     }
 }
 

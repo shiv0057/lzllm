@@ -129,9 +129,9 @@
       usage_cli_gguf: 'llama.cpp の GGUF（llama 系（Mistral を含む）・Qwen2 / Qwen3 / Qwen3-MoE・Gemma 3・Qwen3.5-MoE・Qwen4-MoE・GLM-4-MoE、Q2_K〜Q6_K / Q8_0 / Q5_1 / IQ4_XS / IQ4_NL）を登録し、そのまま実行（無損失圧縮の対象外）',
       usage_cli_1: 'GPU 配置・オフロード見積もり、端末チャットまたは単発プロンプト実行',
       usage_cli_2: 'Prefill / Decode（256 トークン連続）の実測ベンチマーク。<code>--at</code> で文脈のその位置での Decode も',
-      usage_cli_api: 'OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム、<code>logprobs</code>、<code>tools</code>、<code>response_format</code>（JSON スキーマ）、<code>n</code>）。同時リクエストは 1 回の forward でまとめて decode。<code>openai</code> SDK や Open WebUI から利用可能',
+      usage_cli_api: 'OpenAI 互換の HTTP API（<code>/v1/chat/completions</code>・<code>/v1/completions</code>・<code>/v1/models</code>、ストリーム、<code>logprobs</code>、<code>tools</code>、<code>response_format</code>（JSON スキーマ）、<code>n</code>）。同時リクエストは 1 回の forward でまとめて decode。Ollama 互換の <code>/api/chat</code>・<code>/api/generate</code>・<code>/api/tags</code> にも対応。<code>openai</code> SDK・AnythingLLM・Open WebUI から利用可能',
       usage_cli_4: 'カーネルのビット一致検証（モデル不要）と、この PC の計測（GPU の順番・転送方式・方式の推奨、必要ならカーネル設定）',
-      usage_tui_api: 'TUI と一緒に起動した OpenAI 互換 API（既定 <code>127.0.0.1:8000</code>、<code>--api-port</code> / <code>--no-api</code>）の URL・<code>/health</code> の到達確認・リクエスト数・最後のエラー',
+      usage_tui_api: 'TUI と一緒に起動した OpenAI / Ollama 互換 API（既定 <code>127.0.0.1:8000</code>、<code>--api-port</code> / <code>--no-api</code>）の URL・<code>/health</code> の到達確認・リクエスト数・最後のエラー',
       usage_tui_tune: 'この PC を測って <code>~/.lzllm/hardware.json</code> に保存（GPU の順番・PCIe の転送方式・<code>/estimate</code> の方式の順位・未測定 GPU のカーネル設定に使用）',
       usage_cli_5: 'Rust フロントエンド用常駐デーモン起動、<code>transformers</code> とのテンプレート一致検証',
 
@@ -322,9 +322,9 @@ Mount Fuji is approximately 3,776 meters tall...
       usage_cli_gguf: 'Register a llama.cpp GGUF file (llama family incl. Mistral, Qwen2 / Qwen3 / Qwen3-MoE, Gemma 3, Qwen3.5-MoE, Qwen4-MoE, GLM-4-MoE; Q2_K–Q6_K / Q8_0 / Q5_1 / IQ4_XS / IQ4_NL) and run it as is (not losslessly compressed)',
       usage_cli_1: 'Inspect GPU/offload placement, or run chat / one-shot prompt',
       usage_cli_2: 'Benchmark prefill &amp; continuous 256-token decode throughput; <code>--at</code> adds decode at those context positions',
-      usage_cli_api: 'OpenAI-compatible HTTP API (<code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/models</code>, streaming, <code>logprobs</code>, <code>tools</code>, <code>response_format</code> JSON schema, <code>n</code>); concurrent requests decode together in one forward. For the <code>openai</code> SDK, Open WebUI and more',
+      usage_cli_api: 'OpenAI-compatible HTTP API (<code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/models</code>, streaming, <code>logprobs</code>, <code>tools</code>, <code>response_format</code> JSON schema, <code>n</code>); concurrent requests decode together in one forward. Ollama-compatible <code>/api/chat</code>, <code>/api/generate</code>, <code>/api/tags</code> too. For the <code>openai</code> SDK, AnythingLLM, Open WebUI and more',
       usage_cli_4: 'Verify bit-exact kernel correctness (no model files needed) and measure this machine (GPU order, offload streaming, policy ranking; kernel configs where needed)',
-      usage_tui_api: 'The OpenAI-compatible API started with the TUI (default <code>127.0.0.1:8000</code>, <code>--api-port</code> / <code>--no-api</code>): URL, live <code>/health</code> check, requests, last error',
+      usage_tui_api: 'The OpenAI- and Ollama-compatible API started with the TUI (default <code>127.0.0.1:8000</code>, <code>--api-port</code> / <code>--no-api</code>): URL, live <code>/health</code> check, requests, last error',
       usage_tui_tune: 'Measure this machine into <code>~/.lzllm/hardware.json</code> (GPU order, PCIe offload streaming, <code>/estimate</code> policy ranking, kernel configs for unmeasured GPUs)',
       usage_cli_5: 'Run background engine daemon for Rust frontend, or verify <code>transformers</code> template parity',
 
