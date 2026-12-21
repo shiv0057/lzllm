@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-                       KeyModifiers};
+use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+                       KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
@@ -117,6 +117,7 @@ struct App {
     model_names: Vec<String>,
     source_names: Vec<String>,
     out: Vec<Vec<Span<'static>>>, // lines to print above the viewport
+    tr: Transcript,                 // alternate screen: the transcript the TUI keeps and scrolls itself
     pending_rm: Option<(Vec<String>, bool)>, // /rm waiting for y/N: names, --force
     api_opts: Option<api::Opts>,           // taken when the engine is ready (None: --no-api)
     api: Option<Arc<Api>>,
@@ -245,6 +246,80 @@ fn wrap(spans: &[Span<'static>], w: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// The transcript on the alternate screen, which has no terminal scrollback: the printed lines, wrapped to the
+/// terminal width, and how many rows the view is scrolled up from the bottom (mouse wheel, PageUp / PageDown;
+/// spec/SPEC_rust_frontend.md). ↑↓ stay the input history.
+#[derive(Default)]
+struct Transcript {
+    lines: Vec<Vec<Span<'static>>>,
+    rows: Vec<Line<'static>>,
+    width: usize,
+    /// rows of the transcript area (set by the main loop each frame)
+    height: usize,
+    scroll: usize,
+}
+
+/// Logical lines the transcript keeps (the oldest tenth is dropped past this).
+const TRANSCRIPT_MAX: usize = 20_000;
+/// Rows per mouse-wheel step.
+const WHEEL_ROWS: isize = 3;
+
+impl Transcript {
+    fn push(&mut self, spans: Vec<Span<'static>>) {
+        let new = if self.width > 0 { wrap(&spans, self.width) } else { vec![] };
+        if self.scroll > 0 {
+            self.scroll += new.len(); // scrolled up: the view stays on what the reader is looking at
+        }
+        self.rows.extend(new);
+        self.lines.push(spans);
+        if self.lines.len() > TRANSCRIPT_MAX {
+            self.lines.drain(..TRANSCRIPT_MAX / 10);
+            self.rewrap(self.width);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.lines.clear();
+        self.rows.clear();
+        self.scroll = 0;
+    }
+
+    fn rewrap(&mut self, w: usize) {
+        self.width = w;
+        self.rows = self.lines.iter().flat_map(|l| wrap(l, w)).collect();
+        self.scroll_by(0);
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.rows.len().saturating_sub(self.height)
+    }
+
+    fn scroll_by(&mut self, d: isize) {
+        self.scroll = (self.scroll as isize + d).clamp(0, self.max_scroll() as isize) as usize;
+    }
+
+    /// The rows to show in an area of `h` rows (bottom-aligned) and how many rows are below them.
+    fn view(&self, h: usize) -> (&[Line<'static>], usize) {
+        let end = self.rows.len() - self.scroll.min(self.rows.len());
+        let h = if self.scroll > 0 { h.saturating_sub(1) } else { h }; // the last row says how much is below
+        (&self.rows[end.saturating_sub(h)..end], self.rows.len() - end)
+    }
+
+    fn render(&self, area: ratatui::layout::Rect, buf: &mut ratatui::buffer::Buffer) {
+        let (rows, below) = self.view(area.height as usize);
+        let used = rows.len() as u16 + (below > 0) as u16;
+        let mut y = area.y + area.height.saturating_sub(used);
+        for r in rows {
+            buf.set_line(area.x, y, r, area.width);
+            y += 1;
+        }
+        if below > 0 {
+            let note = format!("↓ {below} more rows · wheel down / PgDn (Enter: back to the end)");
+            buf.set_line(area.x, y, &Line::from(dim(note)), area.width);
+        }
+    }
+}
+
 fn ago(secs: f64) -> String {
     match secs as u64 {
         s if s < 60 => format!("{s}s ago"),
@@ -285,7 +360,7 @@ impl App {
         let mut a = App {
             engine: None, engine_err: None, tx, jobs: HashMap::new(), next_job: 1, loaded: None, messages: vec![],
             params, tvars: Map::new(), last_tps: String::new(), gpu_devs: None, gpu_load: vec![], live: vec![], input: String::new(), cursor: 0,
-            history: vec![], hpos: 0, model_names: vec![], source_names: vec![], out: vec![], pending_rm: None, api_opts: None, api: None, api_err: None, quit: false,
+            history: vec![], hpos: 0, model_names: vec![], source_names: vec![], out: vec![], tr: Transcript::default(), pending_rm: None, api_opts: None, api: None, api_err: None, quit: false,
         };
         a.refresh_names();
         a
@@ -554,6 +629,7 @@ impl App {
 
     // -------------------------------------------------------------- input
     fn submit(&mut self) {
+        self.tr.scroll = 0; // back to the end of the transcript
         let line = self.input.trim().to_string();
         self.input.clear();
         self.cursor = 0;
@@ -1053,6 +1129,8 @@ impl App {
                 }
             }
             KeyCode::Char('l') if ctrl => self.out.push(vec![Span::raw("\x00clear")]),
+            KeyCode::PageUp => self.tr.scroll_by(self.tr.height.saturating_sub(1).max(1) as isize),
+            KeyCode::PageDown => self.tr.scroll_by(-(self.tr.height.saturating_sub(1).max(1) as isize)),
             KeyCode::Char('a') if ctrl => self.cursor = 0,
             KeyCode::Char('e') if ctrl => self.cursor = n,
             KeyCode::Char('u') if ctrl => {
@@ -1140,7 +1218,8 @@ impl App {
         let busy: Vec<Span<'static>> =
             [Group::Gpu, Group::Io].into_iter().filter_map(|g| self.busy(g)).map(|b| Span::raw(format!("{b}…")).yellow()).collect();
         let state = if busy.is_empty() {
-            row("keys", ["Enter send", "Tab complete", "↑↓ history", "/help", "Ctrl+D quit"].into_iter().map(dim).collect())
+            row("keys", ["Enter send", "Tab complete", "↑↓ history", "wheel / PgUp scroll", "/help", "Ctrl+D quit"]
+                .into_iter().map(dim).collect())
         } else {
             row("busy", busy.into_iter().chain([dim("Esc stops generation")]).collect())
         };
@@ -1167,9 +1246,16 @@ impl App {
         (1 + 3 + 4 + n) as u16
     }
 
-    fn draw(&self, frame: &mut ratatui::Frame) {
+    /// Alternate screen: the transcript above, the rows of the inline viewport below.
+    fn draw_full(&self, frame: &mut ratatui::Frame) {
+        let [top, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Length(self.view_rows())]).areas(frame.area());
+        self.tr.render(top, frame.buffer_mut());
+        self.draw(frame, bottom);
+    }
+
+    fn draw(&self, frame: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         let [live, boxed, status] =
-            Layout::vertical([Constraint::Length(1), Constraint::Length(3), Constraint::Fill(1)]).areas(frame.area());
+            Layout::vertical([Constraint::Length(1), Constraint::Length(3), Constraint::Fill(1)]).areas(area);
         let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::DarkGray));
         let prompt = block.inner(boxed).inner(Margin { horizontal: 1, vertical: 0 });
         block.render(boxed, frame.buffer_mut());
@@ -1222,6 +1308,11 @@ fn new_term(rows: u16) -> Result<Term> {
     Ok(Terminal::with_options(CrosstermBackend::new(std::io::stdout()), TerminalOptions { viewport: Viewport::Inline(rows) })?)
 }
 
+/// Alternate screen: the whole screen is the TUI's (the transcript is drawn from App::tr).
+fn full_term() -> Result<Term> {
+    Ok(Terminal::with_options(CrosstermBackend::new(std::io::stdout()), TerminalOptions { viewport: Viewport::Fullscreen })?)
+}
+
 /// Move the cursor to the last row first, so the input box sits at the bottom of the terminal from the start
 /// (as Claude Code does) and the transcript is inserted above it, instead of following the shell's last line.
 fn to_bottom() {
@@ -1234,8 +1325,23 @@ fn to_bottom() {
     }
 }
 
-fn flush_out(term: &mut Term, app: &mut App) -> Result<()> {
+fn flush_out(term: &mut Term, app: &mut App, alt: bool) -> Result<()> {
     let w = term.size()?.width as usize;
+    if alt {
+        if app.tr.width != w {
+            app.tr.rewrap(w);
+        }
+        app.tr.height = (term.size()?.height as usize).saturating_sub(app.view_rows() as usize);
+        for spans in std::mem::take(&mut app.out) {
+            if spans.len() == 1 && spans[0].content == "\x00clear" {
+                app.tr.clear();
+            } else {
+                app.tr.push(spans);
+            }
+        }
+        app.tr.scroll_by(0);
+        return Ok(());
+    }
     for spans in std::mem::take(&mut app.out) {
         if spans.len() == 1 && spans[0].content == "\x00clear" {
             term.clear()?;
@@ -1272,10 +1378,20 @@ fn alt_screen() -> bool {
     std::env::var("LZLLM_TUI_ALTSCREEN").map_or(true, |v| v != "0")
 }
 
+/// On the alternate screen the mouse is captured, so the wheel scrolls the transcript (terminals otherwise turn
+/// it into ↑↓ there, which walked the input history); selecting text then needs Shift + drag in most terminals.
+/// LZLLM_TUI_MOUSE=0: no capture.
+fn mouse_capture(alt: bool) -> bool {
+    alt && std::env::var("LZLLM_TUI_MOUSE").map_or(true, |v| v != "0")
+}
+
 /// Undo the terminal setup (also from the panic hook, so a crash does not leave the shell in raw mode / on the
 /// alternate screen).
 fn restore_terminal(alt: bool) {
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    if mouse_capture(alt) {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    }
     if alt {
         let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
     }
@@ -1299,12 +1415,16 @@ pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
     let alt = alt_screen();
     enable_raw_mode()?;
     let setup = (|| -> Result<Term> {
+        execute!(std::io::stdout(), EnableBracketedPaste)?;
         if alt {
             use crossterm::{cursor::MoveTo, terminal::{Clear, ClearType}};
             execute!(std::io::stdout(), EnterAlternateScreen, Clear(ClearType::All), MoveTo(0, 0))?;
+            if mouse_capture(alt) {
+                execute!(std::io::stdout(), EnableMouseCapture)?;
+            }
+            return full_term();
         }
         to_bottom();
-        execute!(std::io::stdout(), EnableBracketedPaste)?;
         new_term(app.view_rows())
     })();
     let mut term = match setup {
@@ -1325,8 +1445,8 @@ pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
             app.print(l);
         }
         loop {
-            flush_out(&mut term, &mut app)?;
-            if app.view_rows() != rows {
+            flush_out(&mut term, &mut app, alt)?;
+            if !alt && app.view_rows() != rows {
                 // the GPU count is known: rebuild the viewport with one status row per GPU, from its top row
                 term.clear()?;
                 let top = term.get_frame().area().y;
@@ -1334,7 +1454,11 @@ pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
                 rows = app.view_rows();
                 term = new_term(rows)?;
             }
-            term.draw(|f| app.draw(f))?;
+            if alt {
+                term.draw(|f| app.draw_full(f))?;
+            } else {
+                term.draw(|f| app.draw(f, f.area()))?;
+            }
             if app.quit {
                 break;
             }
@@ -1364,6 +1488,11 @@ pub fn run(socket: Option<PathBuf>, api_opts: Option<api::Opts>) -> Result<()> {
                     Ev::Term(Event::Key(k)) if k.kind != KeyEventKind::Release => app.on_key(k),
                     Ev::Term(Event::Paste(s)) => app.insert(&s.replace(['\r', '\n'], " ")),
                     Ev::Term(Event::Resize(..)) => term.autoresize()?,
+                    Ev::Term(Event::Mouse(m)) => match m.kind {
+                        MouseEventKind::ScrollUp => app.tr.scroll_by(WHEEL_ROWS),
+                        MouseEventKind::ScrollDown => app.tr.scroll_by(-WHEEL_ROWS),
+                        _ => {}
+                    },
                     Ev::Term(_) => {}
                     Ev::Eng(id, v) => app.on_engine(id, v, width),
                     Ev::EngineReady(Ok(e)) => {
@@ -1424,6 +1553,37 @@ mod tests {
 
     fn plain(l: &[Span]) -> String {
         l.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn lines(t: &Transcript, h: usize) -> (Vec<String>, usize) {
+        let (rows, below) = t.view(h);
+        (rows.iter().map(|l| plain(&l.spans)).collect(), below)
+    }
+
+    // the alternate screen's transcript: wheel / PgUp scroll it, new output keeps a scrolled view in place
+    #[test]
+    fn transcript_scroll() {
+        let mut t = Transcript { height: 3, ..Default::default() };
+        t.rewrap(10);
+        for i in 0..6 {
+            t.push(vec![Span::raw(format!("line {i}"))]);
+        }
+        assert_eq!(lines(&t, 3), (vec!["line 3".into(), "line 4".into(), "line 5".into()], 0));
+        t.scroll_by(2);
+        // scrolled: the last row is the "more rows below" note, so two rows of text
+        assert_eq!(lines(&t, 3), (vec!["line 2".into(), "line 3".into()], 2));
+        t.push(vec![Span::raw("line 6")]);
+        assert_eq!(lines(&t, 3).0, vec!["line 2", "line 3"], "new output does not move a scrolled view");
+        t.scroll_by(100);
+        assert_eq!(t.scroll, 4, "clamped at the top (7 rows, 3 shown)");
+        t.scroll_by(-100);
+        assert_eq!(t.scroll, 0);
+        t.push(vec![Span::raw("a long line that wraps")]);
+        assert_eq!(lines(&t, 3).0, vec!["a long", "line that", "wraps"]);
+        t.rewrap(40);
+        assert_eq!(lines(&t, 3).0.last().unwrap(), "a long line that wraps", "re-wrapped to the new width");
+        t.clear();
+        assert_eq!(lines(&t, 3), (vec![], 0));
     }
 
     // spec/SPEC_23_tui_logo.md: five lines, 3 x 3 dots in a rounded box, colours of assets/logo.svg

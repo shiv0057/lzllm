@@ -110,6 +110,7 @@ The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so 
 | `LZLLM_GPU_MEM_FRACTION` | `0.85` | Usable VRAM fraction per GPU (can raise to `0.95` on headless servers) |
 | `LZLLM_FUSED_MAX_M` | `16` | Set to `0` (with `LZLLM_FUSED_OPS=0`) to disable fused paths for bit-exact HF parity checks |
 | `LZLLM_OFFLOAD_DUAL` | `1` | Dense models offloaded on two or more GPUs: offloaded layers take turns on the last two GPUs so both PCIe links stream at once; `0` runs them all on the last GPU. When unset, `lzllm tune` decides from the measured PCIe speed |
+| `LZLLM_TUI_MOUSE` | `1` | Set to `0` not to capture the mouse on the alternate screen (plain drag selects text; the wheel no longer scrolls the transcript, `PgUp` / `PgDn` still do) |
 | `LZLLM_TUI_ALTSCREEN` | `1` | Set to `0` to draw the TUI inline below the shell's output instead of on the alternate screen: the transcript then stays in the terminal's scrollback (scroll, search and copy after exit) |
 | `LZLLM_HWPROFILE` | `1` | Set to `0` to ignore `~/.lzllm/hardware.json` from `lzllm tune` (GPUs in index order, no predictions) |
 | `LZLLM_EH_COMPACT` | `1` | Compression time: set to `0` to write `EH v2` lane lengths as `int16` (older layout, for A/B); both layouts load |
@@ -127,7 +128,7 @@ The binary finds the engine environment (`.venv` + `lzllm/`) next to itself, so 
 
 ### Basic Workflow (TUI)
 
-Run `lzllm` with no arguments to open the inline TUI (3×3 dot startup banner, live per-GPU utilization/VRAM status). Plain text goes to the loaded model; lines starting with `/` run commands (`Tab / →` completes, `↑↓` walks history, `Esc / Ctrl+C` stops generation, `Ctrl+D` exits).
+Run `lzllm` with no arguments to open the inline TUI (3×3 dot startup banner, live per-GPU utilization/VRAM status). Plain text goes to the loaded model; lines starting with `/` run commands (`Tab / →` completes, `↑↓` walks history, mouse wheel / `PgUp` `PgDn` scroll the transcript and `Enter` returns to its end, `Esc / Ctrl+C` stops generation, `Ctrl+D` exits). On the alternate screen the TUI captures the mouse so the wheel scrolls the transcript instead of arriving as `↑↓`; select text with `Shift` + drag.
 
 ```text
 > /pull Qwen/Qwen3-8B

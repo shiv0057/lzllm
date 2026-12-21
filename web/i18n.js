@@ -97,7 +97,7 @@
       usage_tui_exp_h3: '予算圧縮（balanced）・完全復元・安全な削除',
       usage_tui_exp_p: '<code>/compress &lt;src&gt; balanced</code> で、この PC の GPU に載る最も速い組み合わせを自動で選んで無損失圧縮（<code>--budget GiB</code> で指定も可）。<code>/export --check</code> で元 safetensors の SHA-256 一致を検証でき、<code>/rm</code> は復元可能なソースのみ安全に削除します。',
       usage_wf_title: '基本ワークフロー（TUI）',
-      usage_wf_keys: 'Tab / →: 補完 · ↑↓: 履歴 · Esc / Ctrl+C: 停止 · Ctrl+D: 終了',
+      usage_wf_keys: 'Tab / →: 補完 · ↑↓: 履歴 · ホイール / PgUp: スクロール · Esc / Ctrl+C: 停止 · Ctrl+D: 終了',
       usage_wf_code: `<span class="c-prompt">&gt;</span> /pull Qwen/Qwen3-8B
   <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 <span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B
@@ -290,7 +290,7 @@
       usage_tui_exp_h3: 'Budget Compression (balanced), Export & Safe RM',
       usage_tui_exp_p: '<code>/compress &lt;src&gt; balanced</code> picks the fastest mix that fits the GPUs on this machine (or give <code>--budget GiB</code>). <code>/export --check</code> verifies byte-for-byte SHA-256 against source safetensors, and <code>/rm</code> protects non-restorable sources unless <code>--force</code> is given.',
       usage_wf_title: 'Basic Workflow (TUI)',
-      usage_wf_keys: 'Tab / →: Complete · ↑↓: History · Esc / Ctrl+C: Stop · Ctrl+D: Quit',
+      usage_wf_keys: 'Tab / →: Complete · ↑↓: History · Wheel / PgUp: Scroll · Esc / Ctrl+C: Stop · Ctrl+D: Quit',
       usage_wf_code: `<span class="c-prompt">&gt;</span> /pull Qwen/Qwen3-8B
   <span class="c-sky">━━━━━━━━━━━━━━━━━━──────────</span>  64%  9.80 GiB / 15.26 GiB  412 MiB/s
 <span class="c-prompt">&gt;</span> /estimate Qwen--Qwen3-8B

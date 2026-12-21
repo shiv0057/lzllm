@@ -52,6 +52,9 @@ class Tui:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.environ["TERM"] = "xterm-256color"
+            # inline drawing: rows are written whole, so text() can match them in the byte stream (on the
+            # alternate screen the full-screen diff rewrites only changed cells; tests/test_tui_scroll.py covers it)
+            os.environ["LZLLM_TUI_ALTSCREEN"] = "0"
             os.execv(str(EXE), [str(EXE), *args])
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 220, 0, 0))
         self.buf = b""
