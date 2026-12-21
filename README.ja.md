@@ -32,13 +32,13 @@
 
 | 種別 | 対応アーキテクチャ | 実モデル検証済み |
 | :--- | :--- | :--- |
-| **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
+| **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 / Muse-Glimmer 1.5（テキスト、[spec](spec/SPEC_52_muse_glimmer.md)） | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct, Muse-Glimmer-1.5-30B |
 | **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral / gpt-oss（MXFP4 の experts はそのまま、[spec](spec/SPEC_38_gpt_oss.md)）/ GLM-4-MoE（[spec](spec/SPEC_39_glm4_moe.md)） | gpt-oss-20b、Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
 | **GGUF**（付属機能：llama.cpp のファイルをそのまま実行、無損失圧縮の対象外） | Llama 系（Mistral を含む）、Qwen2 / Qwen3 / Qwen3-MoE（[spec](spec/SPEC_34_gguf_qwen3.md)）、Gemma 3、Qwen3.5-MoE（[spec](spec/SPEC_36_gguf_gemma3_qwen35.md)）、Qwen4-MoE（`qwen4exp`）、GLM-4-MoE（`glm4moe`、[spec](spec/SPEC_39_glm4_moe.md)） · `Q2_K` / `Q3_K` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q5_1` / `IQ4_XS` / `IQ4_NL`（`Q2_K`、`Q3_K_M`、`Q4_K_M`、`Q5_K_M`、`Q6_K`、`Q8_0`、`IQ4_XS` のファイル、[spec](spec/SPEC_35_gguf_lowbit.md)） | Llama-3.2-1B-Instruct `Q4_K_M`、Llama-3.3-70B-Instruct `Q4_K_M`、Qwen4-35B-A3B `Q4_K_M`（ggml-org）、Mistral-7B-Instruct-v0.3 / Gemma 3 12B it / Qwen3.5-35B-A3B `Q4_K_M`、GLM-4.5-Air `Q2_K`（bartowski） |
 
 > **GGUF は互換のための付属機能です。** lzllm の目的は BF16 の重みの無損失圧縮（ZN4-RS / EH v2）で、GGUF の対応は動く状態を保ちますが、新しい量子化形式やアーキテクチャは追加しません（[計画](spec/SPEC_32_model_roadmap.md)）。GGUF の重みはすでに（非可逆に）量子化されています。`lzllm import-gguf` はファイルをコピーせずに登録し、ブロックはそのまま（ゼロコピーで）ロードしてカーネルの中で展開します。無損失の保証（`export --check`、BF16 チェックポイントとのビット一致）は対象外です。`LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0` では、同じ `.gguf` を読み込んだ `transformers` と隠れ状態・logits がビット単位で一致します（[spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)）。Qwen4-MoE の GGUF（分割ファイルは 1 つ目を指定、`--hf Qwen/Qwen4-35B-A3B`）は取り込み時に HF の並びへ戻して書き出し（約 20 GiB、n-gram の表は `.gguf` から読む）、llama.cpp の変換を通した `tests/test_gguf_qwen4.py` で確認（[spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)）。
 >
-> Granite 3.x・SmolLM3・Mixtral・GLM-4-MoE・Gemma 3 (4B+ マルチモーダル) は小型モデルで HF ビット一致を検証済みです。RoPE スケーリングは `llama3`、`yarn`（[spec](spec/SPEC_33_yarn_rope.md)）、Gemma 3 の `linear` に対応しています。OpenAI / Ollama 互換 API は `lzllm api` と TUI で使えます。
+> Granite 3.x・SmolLM3・Mixtral・GLM-4-MoE・Gemma 3 (4B+ マルチモーダル)・Muse-Glimmer 1.5 は小型モデルで HF ビット一致を検証済みです（Muse-Glimmer は実際の重みでも、層を減らしたチェックポイントで確認。`tests/test_muse_glimmer_real.py`）。マルチモーダルのチェックポイント（Gemma 3・Muse-Glimmer）はテキストモデルを動かし、vision の重みは `lzllm export` 用に残すだけです。RoPE スケーリングは `llama3`、`yarn`（[spec](spec/SPEC_33_yarn_rope.md)）、Gemma 3 の `linear` に対応しています。OpenAI / Ollama 互換 API は `lzllm api` と TUI で使えます。
 
 ---
 
@@ -247,6 +247,7 @@ R9700 + RX 7900 XTX での測定: GEMV の `ZN4-RS` は 599 / 712 GB/s、PCIe �
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
 | **OLMo-2-1B-Instruct** (16層, Dense) | AMD R9700 | `ZN4-RS` | — | 1.27× | **77.6** | 17,271 |
 | **Gemma-3-1B-it** (26層, Dense) | AMD R9700 | `ZN4-RS` | — | 1.25× | **66.1** | 19,456 |
+| **Muse-Glimmer-1.5-30B** (52層, Dense・テキスト) | R9700 + 7900 XTX | `ZN4-RS` | 38.9 | 1.31× | **16.3** | 886 |
 | **gpt-oss-20b** (24層, MoE · MXFP4 の専門家はそのまま) | AMD R9700 | `ZN4-RS` | 13.3 | — | **71.1** | 1,822 |
 | **Qwen3-30B-A3B** (48層, MoE) | R9700 + 7900 XTX | `ZN4-RS` | 42.9 | 1.33× | **17.5** | 344 |
 | **Qwen3-30B-A3B** (48層, MoE · `--budget-gb 41`) | R9700 + 7900 XTX | `balanced`（`EH v2` + `ZN4-RS`） | 41.0 | 1.39× | **17.3** | 349 |
@@ -256,6 +257,8 @@ R9700 + RX 7900 XTX での測定: GEMV の `ZN4-RS` は 599 / 712 GB/s、PCIe �
 | **Qwen3.5-MoE (35B-A3B)** (4層オフロード, 2026-12-04) | R9700 + 7900 XTX | `ZN4-RS` | 49.1 | 1.31× | **14.9** | 91 |
 | **Qwen3.5-MoE (35B-A3B)** (全層 VRAM, 2026-12-04) | R9700 + 7900 XTX | `balanced`（`EH v2` エキスパート + `ZN4-RS`） | 44.4 | 1.45× | **18.9** | 78 |
 
+> Muse-Glimmer-1.5-30B（2026-12-21、`lzllm bench`、`ctx 16384`）の圧縮後のサイズは、エンジンがロードするテキストモデルの重みです。文脈位置 8192 での decode は 14.4 Tok/s。export 用に残すビジョン部を含めると 42.4 GiB で、`export --check` で元の 12 ファイルすべてが一致します（[spec](spec/SPEC_52_muse_glimmer.md)）。
+>
 > 2026-12-04 の 2 行は、同じ日に別々に `lzllm bench`（`ctx 4096`）で測った値です。圧縮後のサイズはエンジンがロードする重みです（2 行目は `--policy balanced --budget-gb 44.4` で、ルーティングされるエキスパートは全部レーン長圧縮の `EH v2`、アテンションと `lm_head` は `ZN4-RS`。このモデルは `lzllm export` 用に MTP・ビジョン部 1.9 GiB も保存。`export --check` で元の 16 ファイルすべてが一致）。レーン長の圧縮により、Qwen3-30B-A3B を `EH v2` にした場合は `38.6 GiB`（`1.474×`、同じテンソルで以前は `1.450×`）と見積もられます。
 >
 > Qwen3.5-MoE では選択された 8 個の専門家を 1 回のカーネル起動にまとめる grouped GEMV により、`EH v2` で `1.93×`（`7.85 → 15.1 Tok/s`）、`ZN4-RS` で `1.69×`（`7.63 → 12.9 Tok/s`）の高速化を達成しています。また、2 枚以上の GPU での dense オフロード時はデュアル PCIe 並列転送（`LZLLM_OFFLOAD_DUAL=1`、[spec/SPEC_22_dual_pcie_offload.md](spec/SPEC_22_dual_pcie_offload.md)）により decode が **1.5×〜2.0×** 高速化します（Qwen2.5-14B `speed`・R9700 + RX 7900 XTX、12 層オフロード時 `2.7 → 5.4 Tok/s`）。

@@ -13,7 +13,7 @@ lzllm の目的は、BF16 の重みを可逆圧縮（ZN4-RS / EH v2）したま�
 ## 1. 前提
 
 * ハードウェア: R9700 32 GB + RX 7900 XTX 24 GB（VRAM 合計 約 47 GB、P2P なし）、メモリ 31 GB。
-* 対応済み（可逆圧縮）: Dense（Qwen2 / Qwen3 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3）、MoE（Qwen3-MoE / Mixtral / Qwen3.5-MoE / Qwen4-MoE / gpt-oss / GLM-4-MoE）。
+* 対応済み（可逆圧縮）: Dense（Qwen2 / Qwen3 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 / Muse-Glimmer 1.5（テキスト、SPEC_52））、MoE（Qwen3-MoE / Mixtral / Qwen3.5-MoE / Qwen4-MoE / gpt-oss / GLM-4-MoE）。
 * 付属機能（GGUF）: `llama`、`qwen2`、`qwen3`、`qwen3moe`、`gemma3`、`qwen35moe`、`qwen4exp`、`glm4moe`（Q2_K〜Q8_0、Q5_1、IQ4_XS、IQ4_NL）。保守のみ。
 * 同じ構造で大きさや学習が違うモデル（派生、ファインチューン）は実装の追加なしで動く。
 * 重要度 = 可逆圧縮の目的に効くか × 使われ方 × このマシンで動かせるか × 手間の小ささ。
@@ -28,7 +28,7 @@ lzllm の目的は、BF16 の重みを可逆圧縮（ZN4-RS / EH v2）したま�
 | 4 | Phi-3 / Phi-4 | 小さく性能のよい dense | 小 | まとまった qkv / gate_up の分割、LongRoPE |
 | 5 | MTP による先読み（speculative decoding） | Qwen3.5 / Qwen4 / GLM は MTP の重みを持つ（圧縮して保存できる）。decode 1.5〜2 倍の見込み | 中〜大 | MTP 層、検証付きデコード、線形 attention の状態の巻き戻し |
 | 6 | ハイブリッド SSM（Nemotron-H、Granite 4 など、Mamba2 系） | 増えている系統 | 大 | Mamba2 の scan（chunk と step）、状態 |
-| 7 | 画像の入力（Qwen3.5 / Qwen4 / Gemma 3 の vision） | 需要はあるが範囲が広い | 大 | vision tower、mRoPE の位置、TUI / API の入力 |
+| 7 | 画像の入力（Qwen3.5 / Qwen4 / Gemma 3 / Muse-Glimmer の vision） | 需要はあるが範囲が広い | 大 | vision tower、mRoPE の位置、TUI / API の入力 |
 | 8 | DeepSeek V3 / R1、Kimi K2 | 671B〜1T。BF16 の圧縮でもこのマシンには載らない | 大 | ハードウェアが増えるまで保留 |
 | — | GGUF の新しい形式・アーキテクチャ | 方針により追加しない（既存の保守のみ） | — | — |
 

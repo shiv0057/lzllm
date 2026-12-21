@@ -39,6 +39,12 @@ GEMMA3 = dict(sliding_window=16, query_pre_attn_scalar=64, final_logit_softcappi
                                "sliding_attention": {"rope_type": "default", "rope_theta": 1e4}})
 GEMMA3_VISION = dict(hidden_size=64, intermediate_size=128, num_hidden_layers=1, num_attention_heads=2,
                      image_size=56, patch_size=14)
+# Muse-Glimmer (spec/SPEC_52_muse_glimmer.md): layers 0-2 sliding with RoPE, layer 3 full attention without RoPE
+# (HF's default pattern); a tiny vision tower that compress keeps out of the engine
+MUSE = dict(sliding_window=16, final_logit_softcapping=20.0, qk_scale_factor=3.87, output_multiplier=0.25,
+            post_norm_eps=1e-8, rope_parameters={"rope_type": "default", "rope_theta": 5e5})
+MUSE_VISION = dict(hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=2,
+                   layer_types=["window_attention", "full_attention"])
 YARN = {"rope_type": "yarn", "rope_theta": 1e6, "factor": 4.0, "original_max_position_embeddings": 32}
 ARCHS = {
     "llama": ("LlamaConfig", "LlamaForCausalLM", {}),
@@ -61,6 +67,9 @@ ARCHS = {
     "gemma3": ("Gemma3TextConfig", "Gemma3ForCausalLM", GEMMA3),        # 40 tokens > window 16: masks exercised
     "gemma3_mm": (lambda **kw: tf.Gemma3Config(text_config=kw, vision_config=GEMMA3_VISION, mm_tokens_per_image=4),
                   "Gemma3ForConditionalGeneration", GEMMA3),
+    "muse_glimmer": (lambda **kw: tf.MuseGlimmerConfig(text_config=kw, vision_config=MUSE_VISION, out_hidden_size=256,
+                                                       projector_hidden_size=128),
+                     "MuseGlimmerForConditionalGeneration", MUSE),
 }
 
 ap = argparse.ArgumentParser()

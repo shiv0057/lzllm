@@ -158,7 +158,8 @@ class _BiasSrc(_Src):
         return torch.cat([t[0::2], t[1::2]]) if self.deint else t
 
 
-GEMMA_DROP = ("vision_tower.", "multi_modal_projector.", "model.vision_tower.", "model.multi_modal_projector.")
+GEMMA_DROP = ("vision_tower.", "multi_modal_projector.", "model.vision_tower.", "model.multi_modal_projector.",
+              "model.vision_adapter.", "model.vision_projection.")     # + Muse-Glimmer's (spec/SPEC_52)
 GEMMA_RENAME = (("language_model.model.", "model."), ("model.language_model.", "model."), ("language_model.lm_head.", "lm_head."))
 
 
@@ -182,7 +183,8 @@ def _iter_tensors(src: Path):
     cfg = json.loads((src / "config.json").read_text()) if (src / "config.json").exists() else {}
     q35 = is_qwen35(cfg)
     is_moe = moe.is_moe(cfg)
-    gemma_mm = (cfg.get("architectures") or ["?"])[0] == "Gemma3ForConditionalGeneration"
+    from .model import TEXT_OF_MM
+    gemma_mm = (cfg.get("architectures") or ["?"])[0] in TEXT_OF_MM       # Gemma 3 / Muse-Glimmer multimodal
     ex_re = re.compile(r"(.*\.mlp\.experts)\.(\d+)\.(\w+)\.weight$")
     mtp_re = re.compile(r"model\.layers\.(\d+)\.")
     n_main = cfg.get("num_hidden_layers", 1 << 30) if cfg.get("num_nextn_predict_layers") else 1 << 30
@@ -227,7 +229,7 @@ def _iter_tensors(src: Path):
                 else:
                     out.append((name, _Src(f, k), p))
                 continue
-            if gemma_mm:        # Gemma 3 multimodal checkpoint: the text model only
+            if gemma_mm:        # Gemma 3 / Muse-Glimmer multimodal checkpoint: the text model only
                 if k.startswith(GEMMA_DROP):
                     out.append((DROPPED + k, _Src(f, k), p)); continue
                 name = k

@@ -8,7 +8,7 @@ from typing import Callable, Iterator
 import torch
 
 from . import gpu
-from .model import LAYER_KEYS, NORM_KEYS, Config, Layer, Rope, embed_scale, final_norm, logits_out, rms_norm
+from .model import LAYER_KEYS, NORM_KEYS, OPTIONAL_KEYS, Config, Layer, Rope, embed_scale, final_norm, logits_out, rms_norm
 from .placement import Plan
 from .kernels import zn4
 from .qlinear import QLinear, Scratch, load_embedding
@@ -242,6 +242,8 @@ class Engine:
                     w[gname] = q.to(dev)
                 merged.update(keys)
             for key, sub in LAYER_KEYS.items():
+                if key in OPTIONAL_KEYS and pre + sub + ".weight" not in T:
+                    continue
                 if key not in merged:
                     w[key] = load_linear(pre + sub, dev, pin=host, run_dev=run_dev)
             for key, sub in NORM_KEYS.items():

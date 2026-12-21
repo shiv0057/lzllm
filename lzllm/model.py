@@ -1,5 +1,6 @@
 """Minimal decoder-only transformer for Qwen2 / Qwen3 / Llama / Mistral families (batch 1, chat use),
-plus the Llama variants Granite (multipliers), SmolLM3 (NoPE layers) and OLMo-2 (post-norm, full-width QK norm).
+plus the Llama variants Granite (multipliers), SmolLM3 (NoPE layers) and OLMo-2 (post-norm, full-width QK norm),
+Gemma 3 and Muse-Glimmer (text model; spec/SPEC_52_muse_glimmer.md).
 
 Every linear layer is a QLinear (raw / ZN4-RS / EH). Layers may live on different GPUs (pipeline
 split) or in pinned host memory (offload, staged to a GPU slot before use, see offload.py).
@@ -16,7 +17,10 @@ from .qlinear import QLinear
 
 PLAIN = {"Qwen2ForCausalLM", "Qwen3ForCausalLM", "LlamaForCausalLM", "MistralForCausalLM"}
 VARIANTS = {"GraniteForCausalLM", "SmolLM3ForCausalLM", "Olmo2ForCausalLM",
-            "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration"}     # Gemma 3: text model only
+            "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration",     # Gemma 3: text model only
+            "MuseGlimmerForConditionalGeneration"}                     # Muse-Glimmer: text model only (SPEC_52)
+# multimodal checkpoints whose text model lzllm runs (text_config; vision weights kept for export only)
+TEXT_OF_MM = {"Gemma3ForConditionalGeneration", "MuseGlimmerForConditionalGeneration"}
 MOE = {"Qwen3MoeForCausalLM", "MixtralForCausalLM", "GptOssForCausalLM", "Glm4MoeForCausalLM"}        # attention as Qwen3 / Llama, routed experts (lzllm.moe)
 # forward_fused with the routed experts as the MLP (GLM: partial RoPE in qkv_rope); gpt-oss: forward_gptoss_fused
 FUSED_MOE = {"Qwen3MoeForCausalLM", "MixtralForCausalLM", "Glm4MoeForCausalLM", "GptOssForCausalLM"}
@@ -72,6 +76,14 @@ class Config:
     gptoss: bool = False
     swiglu_alpha: float = 1.702
     swiglu_limit: float = 7.0
+    # Muse-Glimmer (spec/SPEC_52_muse_glimmer.md): Gemma 3's sandwich (1 + w) norms (the two after attention /
+    # MLP with post_eps), weightless pow(-0.5) RMSNorm on the embeddings and per head on q, k (q then * qk_scale),
+    # output gate o_proj(attn * sigmoid(agate(h))), SiLU, NoPE layers (rope_layers), final norm w (not 1 + w),
+    # logits * out_mult before the soft-cap
+    muse: bool = False
+    post_eps: float | None = None
+    qk_scale: float = 1.0
+    out_mult: float | None = None
 
     def act(self, x: torch.Tensor) -> torch.Tensor:
         return F.gelu(x, approximate="tanh") if self.gemma3 else F.silu(x)
@@ -88,6 +100,8 @@ class Config:
             raise ValueError(f"unsupported architecture {arch} (supported: {', '.join(sorted(SUPPORTED))})")
         if arch == "Gemma3ForConditionalGeneration":
             c = {"tie_word_embeddings": c.get("tie_word_embeddings", True), **c["text_config"]}
+        elif arch in TEXT_OF_MM:
+            c = {"tie_word_embeddings": c.get("tie_word_embeddings", False), **c["text_config"]}
         heads = c["num_attention_heads"]
         rp = c.get("rope_parameters") or {}
         extra = {}
@@ -114,6 +128,8 @@ class Config:
             extra = _gemma3(c)
             if arch == "Gemma3ForConditionalGeneration":    # HF applies final_logit_softcapping only in the
                 extra["softcap"] = None                     # text-only class (real configs: null anyway)
+        elif arch == "MuseGlimmerForConditionalGeneration":
+            extra = _muse(c)
         elif arch == "GptOssForCausalLM":
             n = c["num_hidden_layers"]
             lt = c.get("layer_types") or ["sliding_attention" if (i + 1) % 2 else "full_attention" for i in range(n)]
@@ -182,6 +198,30 @@ def _gemma3(c: dict) -> dict:
                 qk_norm=True, tie=c.get("tie_word_embeddings") is not False)      # null in the hub configs = HF default True
 
 
+def _muse(c: dict) -> dict:
+    """Muse-Glimmer text config; layer_types / layer_rope_theta default as MuseGlimmerTextConfig does (every 4th
+    layer counted back from the last is full attention without RoPE)."""
+    n = c["num_hidden_layers"]
+    full = [(n - 1 - i) % 4 == 0 for i in range(n)]
+    lt = c.get("layer_types") or ["full_attention" if f else "sliding_attention" for f in full]
+    rp = c.get("rope_parameters") or {}
+    if rp.get("rope_type", "default") != "default":
+        raise ValueError(f"Muse-Glimmer rope type {rp.get('rope_type')} not supported yet")
+    theta = float(rp.get("rope_theta", c.get("rope_theta", 10000.0)))
+    lrt = c.get("layer_rope_theta") or [0 if f else theta for f in full]
+    if c.get("hidden_activation", "silu") != "silu":
+        raise ValueError(f"Muse-Glimmer activation {c.get('hidden_activation')} not supported")
+    if c.get("attention_bias"):
+        raise ValueError("Muse-Glimmer with attention bias is not supported")
+    hd = c.get("head_dim") or c["hidden_size"] // c["num_attention_heads"]
+    # HF applies one rotary table (rope_parameters) on every layer whose layer_rope_theta is non-zero
+    return dict(muse=True, windows=[c["sliding_window"] if t == "sliding_attention" else None for t in lt],
+                rope_layers=[bool(t) for t in lrt], rope_theta=theta, rope_scaling=None,
+                attn_scale=hd ** -0.5, softcap=c.get("final_logit_softcapping"),
+                post_eps=float(c.get("post_norm_eps", 1e-8)), qk_scale=float(c.get("qk_scale_factor", 1.0)),
+                out_mult=c.get("output_multiplier"), eps=float(c.get("rms_norm_eps", 1e-5)))
+
+
 def gemma_inv_freq(theta: float, dim: int, scaling: dict | None = None) -> torch.Tensor:
     """HF's computation exactly (fp32 on the CPU); `linear` scaling divides by the factor."""
     f = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
@@ -209,18 +249,33 @@ def gemma_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     return rms_norm_f32w(x, 1.0 + w.float(), eps)
 
 
+def pow_norm(x: torch.Tensor, eps: float, w: torch.Tensor | None = None) -> torch.Tensor:
+    """MuseGlimmerRMSNorm: x * pow(mean(x^2) + eps, -0.5) in fp32 (written as HF does; torch computes it as rsqrt),
+    times the fp32 weight if given, one rounding to x's dtype."""
+    xf = x.float()
+    xf = xf * torch.pow(xf.pow(2).mean(-1, keepdim=True) + eps, -0.5)
+    return (xf * w.float() if w is not None else xf).to(x.dtype)
+
+
 def final_norm(cfg: "Config", x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     if cfg.gemma3:
         return gemma_norm(x, w, cfg.eps)
+    if cfg.muse:
+        return pow_norm(x, cfg.eps, w)
     return (rms_norm_f32w if cfg.olmo2 else rms_norm)(x, w, cfg.eps)
 
 
 def embed_scale(cfg: "Config", x: torch.Tensor) -> torch.Tensor:
+    if cfg.muse:                # weightless norm on the looked-up rows (MuseGlimmerTextNormedEmbedding)
+        return pow_norm(x, cfg.eps)
     return x * cfg.emb_mult if cfg.emb_mult is not None else x
 
 
 def logits_out(cfg: "Config", logits: torch.Tensor) -> torch.Tensor:
-    """bf16 logits of the output layer -> what the model returns (Granite divides, Gemma soft-caps, in bf16)."""
+    """bf16 logits of the output layer -> what the model returns (Granite divides, Gemma soft-caps, Muse-Glimmer
+    multiplies then soft-caps; all in bf16 as HF)."""
+    if cfg.out_mult is not None:
+        logits = logits * cfg.out_mult
     if cfg.softcap:
         return torch.tanh(logits / cfg.softcap) * cfg.softcap
     return logits / cfg.logits_div if cfg.logits_div is not None else logits
@@ -387,6 +442,8 @@ class Layer:
             return self.forward_fused(x, pos0, kv, rope, w)
         if c.gemma3:
             return self.forward_gemma3(x, pos0, kv, rope, w)
+        if c.muse:
+            return self.forward_muse(x, pos0, kv, rope, w)
         if c.gptoss:
             return self.forward_gptoss(x, pos0, kv, rope, w)
         T = x.shape[0]
@@ -442,6 +499,17 @@ class Layer:
         v = w["v"](h).view(T, c.kv_heads, c.head_dim).transpose(0, 1)
         local = self.window is not None
         q, k = rope.apply(q, pos0, local), rope.apply(k, pos0, local)
+        o = self.attn_windowed(q, k, v, pos0, kv)
+        x = x + gemma_norm(w["o"](o), w["post_norm"], c.eps)
+        h = gemma_norm(x, w["pre_ff_norm"], c.eps)
+        m = w["down"](F.gelu(w["gate"](h), approximate="tanh") * w["up"](h))
+        return x + gemma_norm(m, w["post_ff_norm"], c.eps)
+
+    def attn_windowed(self, q, k, v, pos0: int, kv) -> torch.Tensor:
+        """q [H, T, hd], k / v [KV, T, hd] (written to the caches) -> o [T, H * hd]: causal attention, over the
+        layer's sliding window if it has one, with the masks HF's sdpa path uses (Gemma 3, Muse-Glimmer)."""
+        c = self.cfg
+        T = q.shape[1]
         kc, vc = kv
         kc[:, pos0: pos0 + T] = k
         vc[:, pos0: pos0 + T] = v
@@ -458,17 +526,33 @@ class Layer:
                 # HF decodes a sliding layer over its window cache (the last W tokens, all visible, mask given)
                 j0 = L - W
                 kk, vv = kk[:, :, j0:], vv[:, :, j0:]
-            i = torch.arange(T, device=x.device)[:, None] + pos0
-            j = torch.arange(j0, L, device=x.device)[None, :]
+            i = torch.arange(T, device=q.device)[:, None] + pos0
+            j = torch.arange(j0, L, device=q.device)[None, :]
             m = (j <= i) & (j > i - W) if W is not None else j <= i
             rep = c.heads // c.kv_heads
             o = F.scaled_dot_product_attention(q[None], kk.repeat_interleave(rep, 1), vv.repeat_interleave(rep, 1),
                                                attn_mask=m, scale=c.attn_scale)
-        o = o[0].transpose(0, 1).reshape(T, c.heads * c.head_dim)
-        x = x + gemma_norm(w["o"](o), w["post_norm"], c.eps)
+        return o[0].transpose(0, 1).reshape(T, c.heads * c.head_dim)
+
+    def forward_muse(self, x, pos0, kv, rope, w):
+        """Muse-Glimmer (spec/SPEC_52_muse_glimmer.md), HF's rounding steps: weightless pow-norm per head on q, k,
+        q * qk_scale in bf16, RoPE only on rope layers, output gated by sigmoid(agate(h)), sandwich norms."""
+        c = self.cfg
+        T = x.shape[0]
+        h = gemma_norm(x, w["in_norm"], c.eps)
+        q = w["q"](h).view(T, c.heads, c.head_dim).transpose(0, 1)
+        k = w["k"](h).view(T, c.kv_heads, c.head_dim).transpose(0, 1)
+        v = w["v"](h).view(T, c.kv_heads, c.head_dim).transpose(0, 1)
+        q = pow_norm(q, c.eps) * c.qk_scale
+        k = pow_norm(k, c.eps)
+        if self.rope:
+            q, k = rope.apply(q, pos0), rope.apply(k, pos0)
+        o = self.attn_windowed(q, k, v, pos0, kv)
+        o = o * torch.sigmoid(w["agate"](h))
+        x = x + gemma_norm(w["o"](o), w["post_norm"], c.post_eps)
         h = gemma_norm(x, w["pre_ff_norm"], c.eps)
-        m = w["down"](F.gelu(w["gate"](h), approximate="tanh") * w["up"](h))
-        return x + gemma_norm(m, w["post_ff_norm"], c.eps)
+        m = w["down"](F.silu(w["gate"](h)) * w["up"](h))
+        return x + gemma_norm(m, w["post_ff_norm"], c.post_eps)
 
     def forward_gemma3_fused(self, x, pos0, kv, rope, w):
         """forward_gemma3 with fused kernels: ~12 launches per layer instead of ~90 (same rounding steps; fp32
@@ -621,7 +705,9 @@ class Layer:
 
 
 LAYER_KEYS = {"q": "self_attn.q_proj", "k": "self_attn.k_proj", "v": "self_attn.v_proj", "o": "self_attn.o_proj",
-              "gate": "mlp.gate_proj", "up": "mlp.up_proj", "down": "mlp.down_proj"}
+              "gate": "mlp.gate_proj", "up": "mlp.up_proj", "down": "mlp.down_proj",
+              "agate": "self_attn.gate_proj"}         # Muse-Glimmer's attention output gate
+OPTIONAL_KEYS = {"agate"}                              # loaded only where the checkpoint has them
 NORM_KEYS = {"in_norm": "input_layernorm.weight", "post_norm": "post_attention_layernorm.weight",
              "q_norm": "self_attn.q_norm.weight", "k_norm": "self_attn.k_norm.weight",
              "post_ff_norm": "post_feedforward_layernorm.weight",           # OLMo-2, Gemma 3

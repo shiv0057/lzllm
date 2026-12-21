@@ -530,6 +530,17 @@
                 <td class="num raw-val">—</td>
               </tr>
               <tr>
+                <td><strong>Muse-Glimmer-1.5-30B</strong><span class="sub">52 layers · Dense · text</span></td>
+                <td>R9700 + 7900 XTX</td>
+                <td><code>ZN4-RS</code></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num comp-val">38.9</td>
+                <td class="num"><span class="delta-badge fit">1.31×</span></td>
+                <td class="num raw-val group-sep">—</td>
+                <td class="num speed-val">16.3</td>
+                <td class="num raw-val">—</td>
+              </tr>
+              <tr>
                 <td><strong>gpt-oss-20b</strong><span class="sub">24 layers · MoE · MXFP4 experts</span></td>
                 <td>AMD R9700</td>
                 <td><code>ZN4-RS</code></td>
@@ -969,6 +980,7 @@
               <span class="chip ok">OLMo-2</span>
               <span class="chip ok">Granite 3.x</span>
               <span class="chip ok">SmolLM3</span>
+              <span class="chip ok">Muse-Glimmer 1.5</span>
               <span class="chip ok">Qwen3-MoE</span>
               <span class="chip ok">Qwen3.5-MoE</span>
               <span class="chip ok">Qwen4-MoE</span>
@@ -990,6 +1002,7 @@
               <span class="chip">Qwen2.5-0.5B</span>
               <span class="chip">Gemma-3-1B-it</span>
               <span class="chip">OLMo-2-1B-Instruct</span>
+              <span class="chip">Muse-Glimmer-1.5-30B</span>
               <span class="chip">Qwen3-30B-A3B</span>
               <span class="chip">Qwen3.5-MoE (35B-A3B)</span>
             </div>
@@ -1010,7 +1023,7 @@
             <h3 data-i18n="models_c4_h3">動作要件・現在の制限</h3>
             <ul class="plain-list">
               <li data-i18n-html="models_lim_1"><strong>GPU 要件：</strong>AMD ROCm 7.2（gfx1100 / gfx1201 検証済）、または NVIDIA Ampere（sm_80）以降の BF16 対応 GPU</li>
-              <li data-i18n-html="models_lim_2"><strong>追加アーキテクチャ：</strong>Gemma 3 / OLMo-2 / Granite / SmolLM3 は融合 ops 未適用のため既存 4 系統より低速。Granite・SmolLM3・Mixtral・Gemma 3 (4B+) は小型モデルでの検証のみ</li>
+              <li data-i18n-html="models_lim_2"><strong>追加アーキテクチャ：</strong>Gemma 3 / OLMo-2 / Granite / SmolLM3 / Muse-Glimmer は融合 ops 未適用のため既存 4 系統より低速（Muse-Glimmer はテキストのみ）。Granite・SmolLM3・Mixtral・Gemma 3 (4B+) は小型モデルでの検証のみ</li>
               <li data-i18n-html="models_lim_3"><strong>未対応・備考：</strong><code>llama3</code> / <code>yarn</code> / Gemma 3 linear 以外の RoPE スケーリング（dynamic、LongRoPE 等）は未実装。Embedding 層は幅が 256 の倍数なら <code>ZN4-RS</code> で圧縮（それ以外は非圧縮）</li>
               <li data-i18n-html="models_lim_4"><strong>GGUF（llama.cpp、付属機能）：</strong>本体は BF16 の無損失圧縮で、GGUF は互換のための付属機能（既存の対応を保守し、拡張はしない）。llama 系（Mistral を含む）・Qwen2 / Qwen3 / Qwen3-MoE・Gemma 3・Qwen3.5-MoE・Qwen4-MoE・GLM-4-MoE の Q2_K〜Q8_0 / IQ4_XS / IQ4_NL を <code>lzllm import-gguf</code> で登録し、量子化済みのまま実行（無損失圧縮の対象外）。Llama 3.3 70B Q4_K_M が R9700 + RX 7900 XTX の VRAM に収まり 8.2 Tok/s、Qwen4-35B-A3B Q4_K_M は R9700 で 13.8 Tok/s、GLM-4.5-Air（106B）Q2_K は 2 枚で 16.6 Tok/s</li>
             </ul>

@@ -32,13 +32,13 @@ Conventional INT4 / INT8 quantization reduces VRAM usage by discarding weight pr
 
 | Type | Supported Architectures | Real-Weight Verified |
 | :--- | :--- | :--- |
-| **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct |
+| **Dense** | Qwen3 / Qwen2 / Llama / Mistral / Gemma 3 / OLMo-2 / Granite 3.x / SmolLM3 / Muse-Glimmer 1.5 (text, [spec](spec/SPEC_52_muse_glimmer.md)) | Qwen3 (0.6B / 4B / 8B), Qwen2.5 (0.5B / 14B), Gemma-3-1B-it, OLMo-2-1B-Instruct, Muse-Glimmer-1.5-30B |
 | **MoE** | Qwen3-MoE / Qwen3.5-MoE (Gated DeltaNet + MoE) / Qwen4-MoE (+ hyper-connections, PLE, indexed attention) / Mixtral / gpt-oss (MXFP4 experts kept as is, [spec](spec/SPEC_38_gpt_oss.md)) / GLM-4-MoE ([spec](spec/SPEC_39_glm4_moe.md)) | gpt-oss-20b, Qwen3-30B-A3B, Qwen3.5-MoE (Ornith-1.5-35B-A3B), Qwen4-35B-A3B ([spec](spec/SPEC_30_qwen4_moe.md)) |
 | **GGUF** (auxiliary: llama.cpp files run as is, not losslessly compressed) | Llama family incl. Mistral, Qwen2 / Qwen3 / Qwen3-MoE ([spec](spec/SPEC_34_gguf_qwen3.md)), Gemma 3, Qwen3.5-MoE ([spec](spec/SPEC_36_gguf_gemma3_qwen35.md)), Qwen4-MoE (`qwen4exp`), GLM-4-MoE (`glm4moe`, [spec](spec/SPEC_39_glm4_moe.md)) · `Q2_K` / `Q3_K` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q5_1` / `IQ4_XS` / `IQ4_NL` (`Q2_K`, `Q3_K_M`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS` files, [spec](spec/SPEC_35_gguf_lowbit.md)) | Llama-3.2-1B-Instruct `Q4_K_M`, Llama-3.3-70B-Instruct `Q4_K_M`, Qwen4-35B-A3B `Q4_K_M` (ggml-org), Mistral-7B-Instruct-v0.3 / Gemma 3 12B it / Qwen3.5-35B-A3B `Q4_K_M`, GLM-4.5-Air `Q2_K` (bartowski) |
 
 > **GGUF is an auxiliary compatibility feature.** lzllm's purpose is lossless compression of BF16 weights (ZN4-RS / EH v2); GGUF support is kept working but not extended with new quantization types or architectures ([roadmap](spec/SPEC_32_model_roadmap.md)). GGUF weights are already (lossily) quantized: `lzllm import-gguf` registers the file without copying it, the blocks are loaded zero-copy and unpacked inside the kernels, and the lossless invariants (`export --check`, bit-exact vs the BF16 checkpoint) do not apply. With `LZLLM_FUSED_MAX_M=0 LZLLM_FUSED_OPS=0`, hidden states and logits match `transformers` loading the same `.gguf` bit-for-bit ([spec/SPEC_19_gguf_kquant.md](spec/SPEC_19_gguf_kquant.md)). A Qwen4-MoE GGUF (split files: pass the first, `--hf Qwen/Qwen4-35B-A3B`) is re-laid out to HF order on import (~20 GiB written; the n-gram table is read from the `.gguf`), checked with `tests/test_gguf_qwen4.py` against llama.cpp's converter ([spec/SPEC_31_gguf_qwen4.md](spec/SPEC_31_gguf_qwen4.md)).
 >
-> Granite 3.x, SmolLM3, Mixtral, GLM-4-MoE, and Gemma 3 (4B+ multimodal) are verified against Hugging Face `transformers` on synthetic models. RoPE scaling supports `llama3`, `yarn` ([spec](spec/SPEC_33_yarn_rope.md)) and Gemma 3 `linear`. An OpenAI- and Ollama-compatible API is available via `lzllm api` and the TUI.
+> Granite 3.x, SmolLM3, Mixtral, GLM-4-MoE, Gemma 3 (4B+ multimodal) and Muse-Glimmer 1.5 are verified against Hugging Face `transformers` on synthetic models (Muse-Glimmer also with its real weights on a truncated checkpoint, `tests/test_muse_glimmer_real.py`). Multimodal checkpoints (Gemma 3, Muse-Glimmer) run their text model; the vision weights are kept for `lzllm export` only. RoPE scaling supports `llama3`, `yarn` ([spec](spec/SPEC_33_yarn_rope.md)) and Gemma 3 `linear`. An OpenAI- and Ollama-compatible API is available via `lzllm api` and the TUI.
 
 ---
 
@@ -247,6 +247,7 @@ All numbers are measured with `lzllm bench` (continuous 256-token decode). Units
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
 | **OLMo-2-1B-Instruct** (16L, Dense) | AMD R9700 | `ZN4-RS` | — | 1.27× | **77.6** | 17,271 |
 | **Gemma-3-1B-it** (26L, Dense) | AMD R9700 | `ZN4-RS` | — | 1.25× | **66.1** | 19,456 |
+| **Muse-Glimmer-1.5-30B** (52L, Dense · text model) | R9700 + 7900 XTX | `ZN4-RS` | 38.9 | 1.31× | **16.3** | 886 |
 | **gpt-oss-20b** (24L, MoE · MXFP4 experts as is) | AMD R9700 | `ZN4-RS` | 13.3 | — | **71.1** | 1,822 |
 | **Qwen3-30B-A3B** (48L, MoE) | R9700 + 7900 XTX | `ZN4-RS` | 42.9 | 1.33× | **17.5** | 344 |
 | **Qwen3-30B-A3B** (48L, MoE · `--budget-gb 41`) | R9700 + 7900 XTX | `balanced` (`EH v2` + `ZN4-RS`) | 41.0 | 1.39× | **17.3** | 349 |
@@ -256,6 +257,8 @@ All numbers are measured with `lzllm bench` (continuous 256-token decode). Units
 | **Qwen3.5-MoE (35B-A3B)** (4L offload, 2026-12-04) | R9700 + 7900 XTX | `ZN4-RS` | 49.1 | 1.31× | **14.9** | 91 |
 | **Qwen3.5-MoE (35B-A3B)** (all VRAM, 2026-12-04) | R9700 + 7900 XTX | `balanced` (`EH v2` experts + `ZN4-RS`) | 44.4 | 1.45× | **18.9** | 78 |
 
+> Muse-Glimmer-1.5-30B (2026-12-21, `lzllm bench`, `ctx 16384`): the text model's weights the engine loads; 14.4 Tok/s at context position 8192; the vision tensors (kept for export) bring the model to 42.4 GiB, and `export --check` reproduces all 12 source files ([spec](spec/SPEC_52_muse_glimmer.md)).
+>
 > The two 2026-12-04 rows were measured with `lzllm bench` (`ctx 4096`) on the same day, in separate runs. Compressed size is the weights the engine loads (the balanced model, `--policy balanced --budget-gb 44.4`: every routed expert in `EH v2` with compact lane lengths, attention and `lm_head` in `ZN4-RS`; it also stores 1.9 GiB of MTP / vision tensors for `lzllm export`; `export --check` reproduces all 16 source files). With compact lane lengths, Qwen3-30B-A3B in `EH v2` is estimated at `38.6 GiB` (`1.474×`, previously `1.450×` for the same tensors).
 >
 > On Qwen3.5-MoE, grouping the 8 routed experts into a single grouped GEMV launch sped up decode by `1.93×` on `EH v2` (`7.85 → 15.1 Tok/s`) and `1.69×` on `ZN4-RS` (`7.63 → 12.9 Tok/s`). For multi-GPU host-offloaded dense models, dual-PCIe parallel streaming (`LZLLM_OFFLOAD_DUAL=1`, [spec/SPEC_22_dual_pcie_offload.md](spec/SPEC_22_dual_pcie_offload.md)) speeds up decode by **1.5×–2.0×** (Qwen2.5-14B `speed`, R9700 + RX 7900 XTX: `2.7 → 5.4 Tok/s` at 12 offloaded layers).
